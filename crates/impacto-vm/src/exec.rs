@@ -809,14 +809,37 @@ impl Vm {
                 (ctx.events)(VmEvent::Screen { op: ins.op, kind });
             }
 
+            // 0x47DB00: the table's strings start at the number in the label's first word,
+            // in the thread's script. The game does not bound the table.
+            SetTextTable => {
+                let table = self.eval(id, o.expr()?)?;
+                let label = o.label()?;
+                let buffer = self.threads[id].buffer();
+                let script = self.script(buffer)?;
+                let at = script.label(label).ok_or(Fault::BadLabel(label))? as usize;
+                let base = match script.bytes().get(at..at + 2) {
+                    Some(&[lo, hi]) => u16::from_le_bytes([lo, hi]),
+                    _ => return Err(Fault::BadLabel(label)),
+                };
+                let slot = usize::try_from(table)
+                    .ok()
+                    .and_then(|t| self.text_tables.get_mut(t))
+                    .ok_or(Fault::OutOfRange {
+                        what: "text table",
+                        index: table,
+                    })?;
+                // Lossless: `script` found the buffer, below MAX_BUFFERS.
+                *slot = Some((buffer as u8, base));
+            }
+
             // Effects for a renderer, platform services and bookkeeping that do not change
             // what the scripts do next.
             BGsetLink | BGeffectWave | CharaLayerLoad | CreateSurf | SetMesModeFormat
-            | SetNGmoji | SetTextTable | SetRevMes | SysSel | LoadMovie | PlayMovieMemory
-            | SFDpause | VoiceTableLoad | SNDloadStop | SysSeload | SetCutin | SetPlayMode
-            | Presence | SetAchievement | SetPlayer | SignIn | UPLmenuUI | PadAct
-            | SetPadCustom | PackFileAddBind | SetX360SysMesPos | GlobalSystemMessage
-            | AchChkTitle | DebugPrint | ScreenChange | ExitGame => {
+            | SetNGmoji | SetRevMes | SysSel | LoadMovie | PlayMovieMemory | SFDpause
+            | VoiceTableLoad | SNDloadStop | SysSeload | SetCutin | SetPlayMode | Presence
+            | SetAchievement | SetPlayer | SignIn | UPLmenuUI | PadAct | SetPadCustom
+            | PackFileAddBind | SetX360SysMesPos | GlobalSystemMessage | AchChkTitle
+            | DebugPrint | ScreenChange | ExitGame => {
                 self.eval_all(id, ins)?;
                 tracing::trace!(op = %ins.op, "skipped");
             }

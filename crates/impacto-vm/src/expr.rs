@@ -104,6 +104,8 @@ pub enum ExprError {
     BadFarLabel { buffer: i32, label: i32 },
     #[error("data read at {address} + 4 * {index} is out of the script")]
     BadData { address: i32, index: i32 },
+    #[error("expression writes or draws a random number where it may only read")]
+    ReadOnly,
 }
 
 /// What an expression reads and writes: the VM's memory, seen from one thread.
@@ -127,7 +129,7 @@ pub trait Env {
     /// The `i32` at `address + 4 * index` in the thread's script, `address` being positive.
     fn data(&self, address: i32, index: i32) -> Result<i32, ExprError>;
     /// 15 random bits.
-    fn random15(&mut self) -> u32;
+    fn random15(&mut self) -> Result<u32, ExprError>;
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -384,7 +386,7 @@ impl<E: Env> Reduction<'_, E> {
                     // `(rand() & 0x7FFF) * max >> 15` on 32 bits, shifted unsigned
                     // (`Game.exe` 0x4304B1); impacto shifts signed.
                     _ => {
-                        let r = (self.env.random15() & 0x7FFF) as i32;
+                        let r = (self.env.random15()? & 0x7FFF) as i32;
                         (r.wrapping_mul(arg) as u32 >> 15) as i32
                     }
                 };
@@ -768,8 +770,8 @@ pub(crate) mod tests {
         fn data(&self, address: i32, index: i32) -> Result<i32, ExprError> {
             Ok(address * 100 + index)
         }
-        fn random15(&mut self) -> u32 {
-            0x4000
+        fn random15(&mut self) -> Result<u32, ExprError> {
+            Ok(0x4000)
         }
     }
 

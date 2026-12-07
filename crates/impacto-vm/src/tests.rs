@@ -768,3 +768,37 @@ fn rand_draws_the_c_runtimes_sequence() {
     // srand(1) then rand(), as the Microsoft C runtime gives them.
     assert_eq!([0; 3].map(|_| run.vm.rand()), [41, 18467, 6334]);
 }
+
+#[test]
+fn a_hosts_text_reads_text_tables_and_colour_codes_from_the_scripts() {
+    let mut a = Asm::default();
+    a.label();
+    // SetTextTable(3, label 1), $W[5] = 7, Halt; label 1: the table starts at string 1.
+    a.ins(0x01, 0x21, &[&e(3), &w(1)]);
+    a.set_global(5, 7).ins(0x00, 0x06, &[]);
+    a.label();
+    a.code.extend_from_slice(&[1, 0]);
+    // Colour $W[5], then colour ($W[5] = 1), which may not be read.
+    let colour = [
+        &[0x04][..],
+        &expr(&[op(0x28, 9), imm(5)]),
+        &[0x81, 0x00, 0xFF],
+    ]
+    .concat();
+    let write = [
+        &[0x04][..],
+        &expr(&[op(0x28, 9), imm(5), op(0x14, 1), imm(1)]),
+        &[0xFF],
+    ]
+    .concat();
+    let mut run = Run::new(vec![(6, a.script(&[&[0xFF], &colour, &write]))]);
+    run.frame(Input::default());
+    assert_eq!(run.vm.text_table(3, 1), Some((0, 2)));
+    assert_eq!(run.vm.text_table(4, 0), None);
+    let (buffer, string) = run.vm.text_table(3, 0).unwrap();
+    let bytes = run.vm.string(usize::from(buffer), string).unwrap();
+    assert_eq!(&bytes[..colour.len()], colour);
+    assert_eq!(run.vm.string_expr(0, 1, 1).unwrap(), 7);
+    assert!(run.vm.string_expr(0, 2, 1).is_err());
+    assert_eq!(run.global(5), 7);
+}

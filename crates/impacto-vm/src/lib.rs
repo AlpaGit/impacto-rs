@@ -45,7 +45,8 @@ pub use native::{Native, NativeCall, NativeHost};
 pub use script::{Script, ScriptError, ScriptId};
 pub use text::{Text, TextError};
 pub use vm::{
-    DrawItem, Fault, MAX_BUFFERS, MAX_GROUPS, MAX_PAGES, MAX_THREADS, ScriptSource, Vm, VmError,
+    DrawItem, Fault, MAX_BUFFERS, MAX_GROUPS, MAX_PAGES, MAX_THREADS, ScriptSource, TEXT_TABLES,
+    Vm, VmError,
 };
 
 /// The script STEINS;GATE 0 (Windows) boots from: `_Startup_win.scx`.

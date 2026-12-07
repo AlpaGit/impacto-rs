@@ -395,7 +395,13 @@ pub struct Vm {
     pub(crate) movie_shown: bool,
     /// Per channel, `PlayMovie`'s cancel operand (0x2ED1380).
     pub(crate) movie_cancel: [bool; 2],
+    /// `SetTextTable`'s tables: a script buffer and the string number entry 0 names
+    /// (0x2EE6FEC, 0x2EE7014); none until a script sets one.
+    pub(crate) text_tables: [Option<(u8, u16)>; TEXT_TABLES],
 }
+
+/// Text tables of `SetTextTable` (0x2EE6FEC to 0x2EE7014).
+pub const TEXT_TABLES: usize = 10;
 
 impl Vm {
     /// Loads `start` into buffer 0 and creates the first thread at its label 0, as the
@@ -441,6 +447,7 @@ impl Vm {
             movie_channel: None,
             movie_shown: false,
             movie_cancel: [false; 2],
+            text_tables: [None; TEXT_TABLES],
         };
         for (slot, id) in vm.free.iter_mut().rev().zip(0u8..) {
             *slot = id;
@@ -509,6 +516,50 @@ impl Vm {
     /// The phone's data, for the phone screens.
     pub fn phone(&self) -> &crate::phone::Phone {
         &self.phone
+    }
+
+    /// String `index` of the script in `buffer`, from its first byte to the script's end;
+    /// the string ends at its 0xFF. [`NativeCall::string`](crate::NativeCall::string) and
+    /// [`Vm::text_table`] name strings this way.
+    pub fn string(&self, buffer: usize, index: u16) -> Option<&[u8]> {
+        let script = self.buffers.get(buffer)?.script.as_ref()?;
+        let at = script.string(index)?;
+        script.bytes().get(at as usize..)
+    }
+
+    /// The value of the expression at byte `at` of string `index` of the script in
+    /// `buffer`, as the game's text layout reads a colour code (0x04): on a scratch thread
+    /// (0x45D17D), so without a thread's locals. SG0's colour codes are numbers and global
+    /// words.
+    ///
+    /// # Errors
+    /// The string or the expression is not there, or the expression writes, draws a random
+    /// number or reads a thread's locals.
+    pub fn string_expr(&self, buffer: usize, index: u16, at: usize) -> Result<i32, Fault> {
+        let script = self
+            .buffers
+            .get(buffer)
+            .and_then(|b| b.script.as_ref())
+            // Only the error's text: a buffer past i32 reads as the largest.
+            .ok_or(Fault::BadBuffer(i32::try_from(buffer).unwrap_or(i32::MAX)))?;
+        let start = script.string(index).ok_or(Fault::BadString(index))?;
+        let mut reads = Reads {
+            globals: &self.globals,
+            flags: &self.flags,
+            threads: &self.threads,
+            id: None,
+            buffers: &self.buffers,
+            script,
+        };
+        Ok(expr::eval(script.bytes(), start as usize + at, &mut reads)?.0)
+    }
+
+    /// Entry `index` of text table `table`, as `SetTextTable` set it (`Game.exe` 0x47DB00,
+    /// read by 0x4645A0): the script buffer and the number of the string. None while no
+    /// script has set the table.
+    pub fn text_table(&self, table: usize, index: u16) -> Option<(u8, u16)> {
+        let (buffer, base) = (*self.text_tables.get(table)?)?;
+        Some((buffer, base.checked_add(index)?))
     }
 
     /// The threads the frame draws, in the game's order (`Game.exe` 0x48BE50): those shown
@@ -1057,19 +1108,21 @@ struct Env<'a> {
 }
 
 impl Env<'_> {
-    fn far(&self, thread: i32, index: i32) -> Result<(usize, usize), ExprError> {
-        let t = (thread & 0x7FFF_FFFF) as usize;
-        record_word(self.threads, t, index)
-            .ok_or(ExprError::FarThreadVarOutOfRange { thread, index })
+    fn reads(&self) -> Reads<'_> {
+        Reads {
+            globals: self.globals,
+            flags: self.flags,
+            threads: self.threads,
+            id: self.id,
+            buffers: self.buffers,
+            script: self.script,
+        }
     }
 }
 
 impl expr::Env for Env<'_> {
     fn global(&self, index: i32) -> Result<i32, ExprError> {
-        usize::try_from(index)
-            .ok()
-            .and_then(|i| self.globals.get(i).copied())
-            .ok_or(ExprError::GlobalOutOfRange(index))
+        expr::Env::global(&self.reads(), index)
     }
 
     fn set_global(&mut self, index: i32, value: i32) -> Result<(), ExprError> {
@@ -1085,25 +1138,100 @@ impl expr::Env for Env<'_> {
         write_flag(self.flags, index, value)
     }
 
+    fn thread_var(&self, index: i32) -> Result<i32, ExprError> {
+        expr::Env::thread_var(&self.reads(), index)
+    }
+
+    fn set_thread_var(&mut self, index: i32, value: i32) -> Result<(), ExprError> {
+        let (t, w) = self.reads().local(index)?;
+        self.threads[t].words[w] = value;
+        Ok(())
+    }
+
+    fn far_thread_var(&self, thread: i32, index: i32) -> Result<i32, ExprError> {
+        expr::Env::far_thread_var(&self.reads(), thread, index)
+    }
+
+    fn set_far_thread_var(&mut self, thread: i32, index: i32, value: i32) -> Result<(), ExprError> {
+        let (t, w) = self.reads().far(thread, index)?;
+        self.threads[t].words[w] = value;
+        Ok(())
+    }
+
+    fn label_address(&self, label: i32) -> Result<i32, ExprError> {
+        expr::Env::label_address(&self.reads(), label)
+    }
+
+    fn far_label_address(&self, buffer: i32, label: i32) -> Result<i32, ExprError> {
+        expr::Env::far_label_address(&self.reads(), buffer, label)
+    }
+
+    fn data(&self, address: i32, index: i32) -> Result<i32, ExprError> {
+        expr::Env::data(&self.reads(), address, index)
+    }
+
+    /// impacto calls the host's random numbers; the game its C runtime's, shared.
+    fn random15(&mut self) -> Result<u32, ExprError> {
+        Ok(msvc_rand(self.rng))
+    }
+}
+
+/// The memory an expression reads. Evaluated on it alone, an expression may not write nor
+/// draw a random number: the host's text layout reads colour codes this way.
+struct Reads<'a> {
+    globals: &'a [i32],
+    flags: &'a [u8],
+    threads: &'a [Thread],
+    id: Option<usize>,
+    buffers: &'a [Buffer],
+    script: &'a Script,
+}
+
+impl Reads<'_> {
     /// As in the game, an index past the record reads the next records: SG0's macrosys.scx
     /// reads `$T[1022]` (a typo of `$W[1022]`), word 14 of the thread 12 ids further, a
     /// return id that is 0 unless that thread is three calls deep. impacto reads past its
     /// thread object (undefined behavior).
-    fn thread_var(&self, index: i32) -> Result<i32, ExprError> {
-        let (t, w) = self
-            .id
+    fn local(&self, index: i32) -> Result<(usize, usize), ExprError> {
+        self.id
             .and_then(|id| record_word(self.threads, id, index))
-            .ok_or(ExprError::ThreadVarOutOfRange(index))?;
+            .ok_or(ExprError::ThreadVarOutOfRange(index))
+    }
+
+    fn far(&self, thread: i32, index: i32) -> Result<(usize, usize), ExprError> {
+        let t = (thread & 0x7FFF_FFFF) as usize;
+        record_word(self.threads, t, index)
+            .ok_or(ExprError::FarThreadVarOutOfRange { thread, index })
+    }
+}
+
+impl expr::Env for Reads<'_> {
+    fn global(&self, index: i32) -> Result<i32, ExprError> {
+        usize::try_from(index)
+            .ok()
+            .and_then(|i| self.globals.get(i).copied())
+            .ok_or(ExprError::GlobalOutOfRange(index))
+    }
+
+    fn set_global(&mut self, _: i32, _: i32) -> Result<(), ExprError> {
+        Err(ExprError::ReadOnly)
+    }
+
+    fn flag(&self, index: i32) -> Result<bool, ExprError> {
+        read_flag(self.flags, index)
+    }
+
+    fn set_flag(&mut self, _: i32, _: bool) -> Result<(), ExprError> {
+        Err(ExprError::ReadOnly)
+    }
+
+    fn thread_var(&self, index: i32) -> Result<i32, ExprError> {
+        let (t, w) = self.local(index)?;
         Ok(self.threads[t].words[w])
     }
 
-    fn set_thread_var(&mut self, index: i32, value: i32) -> Result<(), ExprError> {
-        let (t, w) = self
-            .id
-            .and_then(|id| record_word(self.threads, id, index))
-            .ok_or(ExprError::ThreadVarOutOfRange(index))?;
-        self.threads[t].words[w] = value;
-        Ok(())
+    fn set_thread_var(&mut self, _: i32, _: i32) -> Result<(), ExprError> {
+        Err(ExprError::ReadOnly)
     }
 
     fn far_thread_var(&self, thread: i32, index: i32) -> Result<i32, ExprError> {
@@ -1111,10 +1239,8 @@ impl expr::Env for Env<'_> {
         Ok(self.threads[t].words[w])
     }
 
-    fn set_far_thread_var(&mut self, thread: i32, index: i32, value: i32) -> Result<(), ExprError> {
-        let (t, w) = self.far(thread, index)?;
-        self.threads[t].words[w] = value;
-        Ok(())
+    fn set_far_thread_var(&mut self, _: i32, _: i32, _: i32) -> Result<(), ExprError> {
+        Err(ExprError::ReadOnly)
     }
 
     fn label_address(&self, label: i32) -> Result<i32, ExprError> {
@@ -1144,9 +1270,8 @@ impl expr::Env for Env<'_> {
             .ok_or(ExprError::BadData { address, index })
     }
 
-    /// impacto calls the host's random numbers; the game its C runtime's, shared.
-    fn random15(&mut self) -> u32 {
-        msvc_rand(self.rng)
+    fn random15(&mut self) -> Result<u32, ExprError> {
+        Err(ExprError::ReadOnly)
     }
 }
 
