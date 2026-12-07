@@ -373,6 +373,8 @@ pub struct Vm {
     pub(crate) title_choice: Option<(i32, i32)>,
     /// Player channel of the movie the host plays, between `PlayMovie` and its end.
     pub(crate) movie_channel: Option<usize>,
+    /// The host has shown the movie's first frame.
+    pub(crate) movie_shown: bool,
     /// Per channel, `PlayMovie`'s cancel operand (0x2ED1380).
     pub(crate) movie_cancel: [bool; 2],
 }
@@ -419,6 +421,7 @@ impl Vm {
             title_mode: -1,
             title_choice: None,
             movie_channel: None,
+            movie_shown: false,
             movie_cancel: [false; 2],
         };
         for (slot, id) in vm.free.iter_mut().rev().zip(0u8..) {
@@ -605,20 +608,25 @@ impl Vm {
     }
 
     /// The video player's side of a movie: its first frame drawn, its position, its end.
+    /// The game clears the draw wait once the player has its first frame (0x43F790,
+    /// 0x42E9E0): until the host reports a position the movie has not started, and it ends
+    /// when the host stops reporting one.
     fn follow_movie(&mut self) {
         let Some(channel) = self.movie_channel else {
             return;
         };
-        self.set_engine_flag(vars::SF_MOVIE_DRAWWAIT + channel, false);
         match self.input.movie {
             Some(position) => {
+                self.set_engine_flag(vars::SF_MOVIE_DRAWWAIT + channel, false);
+                self.movie_shown = true;
                 self.globals[vars::SW_MOVIEFRAME] = position.frame;
                 self.globals[vars::SW_MOVIETOTALFRAME] = position.frames;
             }
-            None => {
+            None if self.movie_shown => {
                 self.set_engine_flag(vars::SF_MOVIEPLAY + channel, false);
                 self.movie_channel = None;
             }
+            None => {}
         }
     }
 

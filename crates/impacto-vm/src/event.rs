@@ -103,8 +103,10 @@ pub struct Input {
     /// The item picked in the menu shown: a choice index ([`VmEvent::Choices`],
     /// [`VmEvent::SystemMessage`]) or a title menu item id ([`VmEvent::TitleMenu`]).
     pub answer: Option<i32>,
-    /// Where the movie started by [`VmEvent::Movie`] is; `None` once it has ended (or
-    /// when none plays). The scripts follow its frames.
+    /// Where the movie started by [`VmEvent::Movie`] is, from its first decoded frame;
+    /// `None` before that (the scripts wait for the first frame) and again once it has
+    /// ended, which ends it for the scripts. A movie the host cannot play: report one
+    /// position, then `None`.
     pub movie: Option<MoviePosition>,
     /// Auto mode is on: the scripts' own waits (phone messages) go on by themselves
     /// (`GetSystemStatus(10)`).

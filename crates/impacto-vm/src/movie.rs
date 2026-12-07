@@ -61,6 +61,7 @@ impl Vm {
         self.set_engine_flag(vars::SF_MOVIE_DRAWWAIT + channel, true);
         self.set_engine_flag(vars::SF_MOVIECANCEL + channel, false);
         self.movie_channel = Some(channel);
+        self.movie_shown = false;
         (ctx.events)(VmEvent::Movie {
             id: movie,
             // Modes in use are below 40, views below 11.

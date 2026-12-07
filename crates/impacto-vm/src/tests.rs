@@ -321,6 +321,10 @@ fn movies_follow_the_player() {
         ]
     );
     assert_eq!(run.vm.flag(vars::SF_MOVIEPLAY), Some(true));
+    // No frame decoded yet: the movie waits to be drawn, it has not ended.
+    run.frame(Input::default());
+    assert_eq!(run.vm.flag(vars::SF_MOVIE_DRAWWAIT), Some(true));
+    assert_eq!(run.vm.flag(vars::SF_MOVIEPLAY), Some(true));
     let playing = Input {
         movie: Some(MoviePosition {
             frame: 300,
@@ -329,6 +333,7 @@ fn movies_follow_the_player() {
         ..Input::default()
     };
     run.frame(playing);
+    assert_eq!(run.vm.flag(vars::SF_MOVIE_DRAWWAIT), Some(false));
     assert_eq!(run.global(7), 0, "still waiting for the end");
     run.frame(Input::default());
     assert_eq!(run.vm.flag(vars::SF_MOVIEPLAY), Some(false));

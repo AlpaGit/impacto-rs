@@ -10,7 +10,9 @@ use impacto_vm::analysis::{self, BlockKind};
 use impacto_vm::save::{SaveKind, SlotStatus};
 use impacto_vm::text::Token;
 use impacto_vm::vars::{self, TITLE_MAIN, TITLE_PRESS_TO_START};
-use impacto_vm::{Input, START_SCRIPT, Script, ScriptId, ScriptSource, Vm, VmEvent, charset, pad};
+use impacto_vm::{
+    Input, MoviePosition, START_SCRIPT, Script, ScriptId, ScriptSource, Vm, VmEvent, charset, pad,
+};
 
 struct Archive(MpkArchive<BufReader<File>>);
 
@@ -125,6 +127,13 @@ fn boots_through_the_title_into_the_prologue() {
                 next.advance = true;
             }
             VmEvent::SlotWritten { kind, slot, .. } => slots.push((kind, slot)),
+            // No player here: one frame shown, then over.
+            VmEvent::Movie { .. } => {
+                next.movie = Some(MoviePosition {
+                    frame: 1,
+                    frames: 1,
+                });
+            }
             VmEvent::TitleMenu { mode } => {
                 title_modes.push(mode);
                 if mode == TITLE_PRESS_TO_START {
