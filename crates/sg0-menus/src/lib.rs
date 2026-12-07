@@ -15,10 +15,12 @@
 //! pad buttons plus a pointer ([`MenuInput`]): the mouse, or a finger on Android and the web,
 //! hit-tested against the rectangles registered by the previous draw, as the game does.
 //!
-//! The menus so far: [`title::TitleMenu`], [`sysmes::SysMes`] (message boxes) and
-//! [`sysmenu::SystemMenu`].
+//! The menus: [`title::TitleMenu`], [`sysmes::SysMes`] (message boxes),
+//! [`sysmenu::SystemMenu`], [`save::SaveMenu`], [`options::OptionsMenu`],
+//! [`backlog::Backlog`], [`tips::TipsMenu`] and [`clearlist::ClearList`].
 
 pub mod backlog;
+pub mod clearlist;
 pub mod draw;
 pub mod emblem;
 pub mod input;
@@ -34,3 +36,14 @@ pub mod title;
 pub use draw::{DrawCmd, DrawList, HitRect, Rect, Surface};
 pub use input::MenuInput;
 pub use script::{GameRand, ScriptVars};
+
+/// The language `Game.exe` was started in, from its command line (`Game.exe` 0x490E60 reads
+/// it, 0x5909xx names them). The Steam build starts in English (`launcher.exe EN`), which the
+/// French patch keeps; a few screens lay out differently in Japanese.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Language {
+    Japanese,
+    English,
+    SimplifiedChinese,
+    TraditionalChinese,
+}

@@ -24,8 +24,6 @@ pub const MAX_ENTRIES: usize = 400;
 /// Height of the view.
 const VIEW: i32 = 0x1FA;
 const SCALE: f32 = 1.5;
-/// The backlog's opacity, 0 to 256.
-pub const SW_BACKLOGALPHA: usize = 2149;
 /// Character of a voice to voice setting (`$W[2068 + character]`, `Game.exe` 0x4651C8).
 const SW_VOICECHARACTER: usize = 2068;
 
@@ -315,7 +313,7 @@ impl Backlog {
     /// `Game.exe` 0x451FE0: draws the backlog at `$W[2149]` and registers its hit
     /// rectangles.
     pub fn draw(&mut self, vars: &impl ScriptVars, lines: &impl BacklogData, out: &mut DrawList) {
-        let alpha = vars.work(SW_BACKLOGALPHA);
+        let alpha = vars.work(crate::script::SW_LAYERALPHA);
         let full = Rect::new(0.0, 0.0, 1920.0, 1080.0);
         out.sprite(Surface::SYSM_SAVEMENU, full, 0.0, 0.0, alpha);
         out.push(DrawCmd::Masked {

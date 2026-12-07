@@ -1,12 +1,13 @@
 //! TIPS: the glossary, `Tips`, ported from `Game.exe` (handler 0x486540; table 0x458CB0,
 //! open 0x459A90, update 0x459EB0, states 0x45A9B0, draw 0x458D30).
 //!
-//! `_tips.scx` describes every TIP (`Tips(0, label)`): a category, a title, a subtitle, a
-//! reading that sorts them, and its body. Four tabs list them: all TIPS in reading order,
-//! the unlocked ones, the unread ones, and the ones unlocked since last looked at, newest
-//! first (the screen opens on that tab when it has any). Twenty rows show at a time; a new
-//! TIP wears a mark until its row has been drawn once. Picking a TIP shows it on the right,
-//! marks it read and saves the system data; its body scrolls.
+//! `_tips.scx` describes every TIP (`Tips(0, label)`): a category, a title, a subtitle (shown
+//! in Japanese only), a reading that sorts them, and its body. Four tabs list them: all TIPS
+//! in reading order, the unlocked ones, the unread ones, and the ones unlocked since last
+//! looked at, newest first (the screen opens on that tab when it has any). Twenty rows show
+//! at a time; a new TIP wears a mark until the screen is opened again after its row was
+//! drawn. Picking a TIP shows it on the right, marks it read and saves the system data; its
+//! body scrolls.
 //!
 //! TIP states are three bits each in the system data (`Game.exe` 0x2EE7188): unlocked
 //! (3k), seen in a list (3k + 1), read (3k + 2).
@@ -14,7 +15,9 @@
 //! Rows with numbers from 10000 (section headers in the game's code) never occur in SG0's
 //! lists, which only hold TIP numbers (0x459A90); they are not ported.
 
+use crate::Language;
 use crate::backlog::BacklogGlyph;
+use crate::clearlist::Progress;
 use crate::draw::{Alpha, Blend, DrawCmd, DrawList, HitRect, Rect, Surface};
 use crate::emblem::{Emblem, Which};
 use crate::input::{ACCEPT, CANCEL, MenuInput};
@@ -73,6 +76,15 @@ impl TipsTable {
             buffer: self.buffer,
             index: self.entries[tip].first + offset,
         }
+    }
+}
+
+/// The TIPS read out of all (`Game.exe` 0x458A30), for the clear list.
+pub fn read_progress(table: &TipsTable, tips: &impl TipsState) -> Progress {
+    let n = table.len();
+    Progress {
+        done: (0..n).filter(|k| tips.bit(3 * k + 2)).count() as u32,
+        total: n as u32,
     }
 }
 
@@ -137,10 +149,11 @@ pub struct TipsMenu {
     drag_list: Option<(usize, f32)>,
     drag_text: Option<(i32, f32)>,
     emblem: Emblem,
+    language: Language,
 }
 
-impl Default for TipsMenu {
-    fn default() -> Self {
+impl TipsMenu {
+    pub fn new(language: Language) -> Self {
         Self {
             state: Vec::new(),
             position: Vec::new(),
@@ -155,11 +168,10 @@ impl Default for TipsMenu {
             drag_list: None,
             drag_text: None,
             emblem: Emblem::default(),
+            language,
         }
     }
-}
 
-impl TipsMenu {
     /// `Tips(1)` (`Game.exe` 0x459A90): sorts the TIPS, builds the lists, and shows the TIP
     /// in `$W[2316]` at once if it is unlocked.
     pub fn open(
@@ -636,15 +648,17 @@ impl TipsMenu {
         let number = text::number_glyphs(i64::from(self.position[tip]) + 1, 3, false, &mut digits);
         text::draw_glyphs(out, number, [0x249, 0x35], 20, 0, a);
         text::draw_glyphs(out, number, [0x248, 0x34], 20, 0xFF_FFFF, a);
-        // The game hides the subtitle on one build (0x490E60); it shows on Steam.
-        let subtitle = table.string(tip, 2);
-        text::draw(out, strings, subtitle, run(0x21D, 0x89, 0x290, 0, 20));
-        text::draw(
-            out,
-            strings,
-            subtitle,
-            run(0x21C, 0x88, 0x290, 0xFF_3D00, 20),
-        );
+        // Only in Japanese (`Game.exe` 0x4597CF), where it gives the title's reading.
+        if self.language == Language::Japanese {
+            let subtitle = table.string(tip, 2);
+            text::draw(out, strings, subtitle, run(0x21D, 0x89, 0x290, 0, 20));
+            text::draw(
+                out,
+                strings,
+                subtitle,
+                run(0x21C, 0x88, 0x290, 0xFF_3D00, 20),
+            );
+        }
         let title = table.string(tip, 1);
         text::draw(out, strings, title, run(0x219, 0x59, 0x298, 0, 0x24));
         text::draw(
@@ -816,7 +830,7 @@ mod tests {
     }
 
     fn open(f: &Fixture, state: &mut State) -> TipsMenu {
-        let mut menu = TipsMenu::default();
+        let mut menu = TipsMenu::new(Language::English);
         let mut vars = Vars::new();
         vars.set_work(SW_TIPSHOWN, NONE as i32);
         menu.open(&vars, &f.table, &f.strings, state, &mut Body);

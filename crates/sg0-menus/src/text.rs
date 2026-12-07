@@ -258,9 +258,19 @@ pub fn draw(out: &mut DrawList, strings: &impl Strings, s: StrRef, run: TextRun)
 /// [`draw`] from byte `skip` of the string, as the game passes a string's address plus an
 /// offset (the TIPS list skips the first two glyphs of its number label).
 pub fn draw_from(out: &mut DrawList, strings: &impl Strings, s: StrRef, skip: usize, run: TextRun) {
-    let Some(text) = strings.bytes(s).and_then(|b| b.get(skip..)).map(Text::new) else {
-        return;
-    };
+    if let Some(text) = strings.bytes(s).and_then(|b| b.get(skip..)).map(Text::new) {
+        draw_evaluated(out, text, run, |at| strings.eval(s, at));
+    }
+}
+
+/// [`draw`] of a string the game builds, such as one [`number_text`] wrote: it has no colour
+/// codes, which would keep the colour here.
+pub fn draw_text(out: &mut DrawList, text: Text<'_>, run: TextRun) {
+    draw_evaluated(out, text, run, |_| -1);
+}
+
+/// [`draw`], with `eval` giving the value of the colour code expression at a byte offset.
+fn draw_evaluated(out: &mut DrawList, text: Text<'_>, run: TextRun, eval: impl Fn(usize) -> i32) {
     let max_width = if run.max_width == 0 {
         DEFAULT_MAX_WIDTH
     } else {
@@ -308,7 +318,7 @@ pub fn draw_from(out: &mut DrawList, strings: &impl Strings, s: StrRef, skip: us
                 drawn += 1;
             }
             Ok(Token::Color(at)) => {
-                let code = strings.eval(s, at);
+                let code = eval(at);
                 if let Some(pair) = usize::try_from(code).ok().and_then(|i| COLORS.get(i)) {
                     color = pair[usize::from(shadow)];
                 }
@@ -424,6 +434,18 @@ pub fn number_glyphs(n: i64, digits: usize, zeros: bool, out: &mut [u16; 10]) ->
         };
     }
     &out[..len]
+}
+
+/// `Game.exe` 0x4648D0 as the game writes it: [`number_glyphs`] as a string (two bytes per
+/// glyph, then 0xFF), for [`draw_text`] and [`width`].
+pub fn number_text(n: i64, digits: usize, zeros: bool, out: &mut [u8; 21]) -> Text<'_> {
+    let mut glyphs = [0; 10];
+    let glyphs = number_glyphs(n, digits, zeros, &mut glyphs);
+    for (pair, &g) in out.chunks_exact_mut(2).zip(glyphs) {
+        pair.copy_from_slice(&(g | 0x8000).to_be_bytes());
+    }
+    out[glyphs.len() * 2] = 0xFF;
+    Text::new(&out[..=glyphs.len() * 2])
 }
 
 /// The characters the ASCII routines know, in the order of the font's first cells

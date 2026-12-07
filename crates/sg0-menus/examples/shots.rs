@@ -35,6 +35,7 @@ impl From<RgbaImage> for Tex {
 use impacto_io::MpkArchive;
 use impacto_vm::{Script, Text};
 use sg0_menus::backlog::{Backlog, BacklogData, BacklogGlyph, LineVoice};
+use sg0_menus::clearlist::{ClearList, Progress};
 use sg0_menus::draw::Blend;
 use sg0_menus::input::{ACCEPT, DOWN};
 use sg0_menus::options::{Config, OptionsMenu};
@@ -270,7 +271,7 @@ fn main() -> Result<()> {
     let lines = Lines::lay_out(&story, 40);
     let mut backlog = Backlog::default();
     backlog.open(&lines);
-    vars.set_work(sg0_menus::backlog::SW_BACKLOGALPHA, 256);
+    vars.set_work(vars::SW_LAYERALPHA, 256);
     for frame in 0..3 {
         let mut input = MenuInput::default();
         if frame == 1 {
@@ -301,7 +302,7 @@ fn main() -> Result<()> {
         script: tips_script,
         glyphs: Vec::new(),
     };
-    let mut tips = TipsMenu::default();
+    let mut tips = TipsMenu::new(sg0_menus::Language::English);
     vars.set_work(2316, 99999);
     vars.set_work(vars::SW_SCREENCT, 32);
     tips.open(&vars, &table, &strings, &mut state, &mut body);
@@ -343,6 +344,29 @@ fn main() -> Result<()> {
         tips.draw(&vars, &table, &strings, &mut state, &body, &mut list);
     }
     shots.save("tips-shown", &list)?;
+
+    // The clear list with three routes cleared, 4 h 05 min 09 s played.
+    let mut clear = ClearList::new(sg0_menus::Language::English);
+    let tips_read = sg0_menus::tips::read_progress(&table, &state);
+    clear.init(
+        Progress {
+            done: 37,
+            total: 112,
+        },
+        tips_read,
+    );
+    let mut vars = Vars::new();
+    for flag in [801, 803, 805] {
+        vars.set_flag(flag, true);
+    }
+    vars.set_work(vars::SW_LAYERALPHA, 256);
+    vars.set_work(vars::SW_PLAYTIME, 4 * 3600 + 5 * 60 + 9);
+    for (count, name) in [(30, "clearlist-opening"), (64, "clearlist")] {
+        vars.set_work(vars::SW_SCREENCT, count);
+        list.clear();
+        clear.draw(&vars, &strings, &mut list);
+        shots.save(name, &list)?;
+    }
     Ok(())
 }
 
@@ -826,7 +850,9 @@ fn read(mpk: &mut Archive, name: &str) -> Result<Vec<u8>> {
 fn load_textures(usrdir: &Path) -> Result<HashMap<Surface, Tex>> {
     let mut mpk = open(usrdir, "system.mpk")?;
     let mut textures = HashMap::new();
-    for slot in [4, 5, 6, 7, 76, 77, 80, 96, 153, 154, 155, 156, 157, 159] {
+    for slot in [
+        4, 5, 6, 7, 76, 77, 80, 96, 153, 154, 155, 156, 157, 159, 164,
+    ] {
         let surface = Surface(slot);
         let name = surface.system_file().ok_or("unnamed slot")?;
         let data = read(&mut mpk, name)?;

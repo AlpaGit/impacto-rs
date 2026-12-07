@@ -59,6 +59,8 @@ commenté dans le code (« impacto fait X ; le jeu fait Y, vérifié sur … »)
   ajoute (le jeu y laisse une case pleine, que la DLL du patch corrige en mémoire). Écarts : un toucher ouvre l'élément touché du menu
   système (le jeu lirait l'élément survolé avant) ; le moniteur du menu système est dessiné
   directement à l'échelle au lieu de passer par une cible de rendu.
+  Quelques écrans changent de mise en page en japonais ; le jeu Steam démarre en anglais
+  (`launcher.exe EN`), le patch français aussi, et c'est la mise en page anglaise qui sert.
 
 ## Compiler
 
@@ -104,7 +106,7 @@ sg0 verify  <USRDIR>                           # décompresse tout et vérifie l
    entrées avec winit.
 6. **Interface de SG0** : boîte de dialogue, historique, sauvegardes, menus, téléphone.
    Menus (`sg0-menus`) : écran titre, menu système, boîtes de message, sauvegarde,
-   chargement, options, historique et TIPS faits ; restent les bonus. `cargo run --release -p sg0-menus
+   chargement, options, historique, TIPS et liste des fins faits ; restent les bonus. `cargo run --release -p sg0-menus
    --example shots -- <USRDIR> <dossier>` les dessine en PNG sans fenêtre.
 7. **Android** : APK arm64 (`cargo-ndk`), commandes tactiles, données dans le stockage de l'appli.
 8. **Vidéos** : conversion des `.bk2` en un format libre, puis lecture.

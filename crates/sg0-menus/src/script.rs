@@ -42,6 +42,10 @@ pub const SW_SYSMENUCT: usize = 2142;
 pub const SW_SYSMENUSHOW: usize = 2143;
 /// Fade counter of the screen opened over the system menu (save, backlog, options...).
 pub const SW_SCREENCT: usize = 2147;
+/// Opacity of the screen of layer `$W[2148]` (backlog, clear list), 0 to 256.
+pub const SW_LAYERALPHA: usize = 2149;
+/// Play time in seconds.
+pub const SW_PLAYTIME: usize = 2001;
 /// The system menu item under the cursor, 0 to 11.
 pub const SW_SYSMENUCUR: usize = 3338;
 /// Opacity of the message box (0 to 256).
