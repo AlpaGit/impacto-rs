@@ -44,6 +44,7 @@ impl Surface {
     pub const GSYSMES: Self = Self(141);
     pub const SYSM_SAVEMENU: Self = Self(155);
     pub const SAVEMENU: Self = Self(159);
+    pub const TIPSCHIPS: Self = Self(156);
     pub const SYSM_TIPS: Self = Self(157);
     /// Render target 6: the title's emblem is drawn into it, then masked onto the screen.
     pub const TARGET6: Self = Self(206);

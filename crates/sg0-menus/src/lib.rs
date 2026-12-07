@@ -28,6 +28,7 @@ pub mod script;
 pub mod sysmenu;
 pub mod sysmes;
 pub mod text;
+pub mod tips;
 pub mod title;
 
 pub use draw::{DrawCmd, DrawList, HitRect, Rect, Surface};

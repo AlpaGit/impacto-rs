@@ -443,7 +443,7 @@ impl SysMes {
 
 /// The width of `s` at `size`, 0 if it does not exist.
 fn measure(strings: &impl Strings, s: StrRef, size: u32) -> u32 {
-    strings.text(s).map_or(0, |t| text::width(t, size))
+    text::text_of(strings, s).map_or(0, |t| text::width(t, size))
 }
 
 /// A string as the box draws it: black at (-1, -1) and (+1, +1), then white.

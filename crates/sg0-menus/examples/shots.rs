@@ -43,6 +43,7 @@ use sg0_menus::script::{self as vars, GameRand, ScriptVars};
 use sg0_menus::sysmenu::{SaveState, SystemMenu};
 use sg0_menus::sysmes::{Step, SysMes, SysMesOp};
 use sg0_menus::text::{StrRef, Strings};
+use sg0_menus::tips::{TipBody, TipsMenu, TipsState, TipsTable};
 use sg0_menus::title::TitleMenu;
 use sg0_menus::{DrawCmd, DrawList, MenuInput, Rect, Surface};
 
@@ -281,6 +282,67 @@ fn main() -> Result<()> {
         backlog.draw(&vars, &lines, &mut list);
     }
     shots.save("backlog", &list)?;
+
+    // TIPS: a few unlocked, one read, two new; then one shown.
+    let tips_script = &strings.scripts[2];
+    let at = tips_script.label(2).ok_or("no TIPS label")? as usize;
+    let table = TipsTable::load(2, &tips_script.bytes()[at..]);
+    println!("{} TIPS", table.len());
+    let mut state = Bits::default();
+    for k in [0, 1, 2, 3, 5, 8, 13, 21, 34, 40, 41, 42] {
+        state.set_bit(3 * k);
+        state.set_bit(3 * k + 1);
+    }
+    state.set_bit(3 + 2);
+    state.order = vec![40, 41, 42];
+    state.bits[3 * 41 + 1] = false;
+    state.bits[3 * 42 + 1] = false;
+    let mut body = TipLines {
+        script: tips_script,
+        glyphs: Vec::new(),
+    };
+    let mut tips = TipsMenu::default();
+    vars.set_work(2316, 99999);
+    vars.set_work(vars::SW_SCREENCT, 32);
+    tips.open(&vars, &table, &strings, &mut state, &mut body);
+    for frame in 0..4 {
+        let mut input = MenuInput::default();
+        if frame == 1 {
+            input.pressed = impacto_vm::pad::L1;
+            input.repeated = impacto_vm::pad::L1;
+        }
+        tips.update(
+            &mut vars,
+            &table,
+            &mut state,
+            &mut body,
+            &mut input,
+            list.hits(),
+        );
+        list.clear();
+        tips.draw(&vars, &table, &strings, &mut state, &body, &mut list);
+    }
+    shots.save("tips", &list)?;
+    for frame in 0..6 {
+        let mut input = MenuInput::default();
+        if frame < 3 {
+            input.repeated = sg0_menus::input::DOWN | impacto_vm::pad::CUSTOM[29];
+        }
+        if frame == 3 {
+            input.pressed = ACCEPT;
+        }
+        tips.update(
+            &mut vars,
+            &table,
+            &mut state,
+            &mut body,
+            &mut input,
+            list.hits(),
+        );
+        list.clear();
+        tips.draw(&vars, &table, &strings, &mut state, &body, &mut list);
+    }
+    shots.save("tips-shown", &list)?;
     Ok(())
 }
 
@@ -299,40 +361,47 @@ impl Lines {
                 break;
             };
             let text = Text::new(&script.bytes()[at as usize..]);
-            let (mut line, mut x, mut y) = (Vec::new(), 0i32, 0i32);
-            for token in text.tokens() {
-                match token {
-                    Ok(impacto_vm::text::Token::NameStart) => line.push(BacklogGlyph::Marker(1)),
-                    Ok(impacto_vm::text::Token::LineStart) => {
-                        line.push(BacklogGlyph::Marker(2));
-                        x = 0;
-                        y += 32;
-                    }
-                    Ok(impacto_vm::text::Token::Glyph(code)) => {
-                        let w = sg0_menus::text::glyph_width(code);
-                        let advance = ((w * 28) >> 5) as i32;
-                        if x + advance > 900 {
-                            x = 0;
-                            y += 32;
-                        }
-                        line.push(BacklogGlyph::Glyph {
-                            code,
-                            x: x as i16,
-                            y: y as i16,
-                            src: [w as u8, 30],
-                            size: [advance as u8, 28],
-                            color: 0,
-                        });
-                        x += advance;
-                    }
-                    _ => {}
-                }
-            }
-            heights.push(y + 30);
+            let mut line = Vec::new();
+            heights.push(lay_out(&text, 28, 900, &mut line));
             glyphs.push(line);
         }
         Self { glyphs, heights }
     }
+}
+
+/// Lays `text` out at `size`, wrapped at `wrap` units, into `out`; returns its height.
+fn lay_out(text: &Text, size: u32, wrap: i32, out: &mut Vec<BacklogGlyph>) -> i32 {
+    let (mut x, mut y) = (0i32, 0i32);
+    let step = size as i32 + 4;
+    for token in text.tokens() {
+        match token {
+            Ok(impacto_vm::text::Token::NameStart) => out.push(BacklogGlyph::Marker(1)),
+            Ok(impacto_vm::text::Token::LineStart) => {
+                out.push(BacklogGlyph::Marker(2));
+                x = 0;
+                y += step;
+            }
+            Ok(impacto_vm::text::Token::Glyph(code)) => {
+                let w = sg0_menus::text::glyph_width(code);
+                let advance = ((w * size) >> 5) as i32;
+                if x + advance > wrap {
+                    x = 0;
+                    y += step;
+                }
+                out.push(BacklogGlyph::Glyph {
+                    code,
+                    x: x as i16,
+                    y: y as i16,
+                    src: [w as u8, 30],
+                    size: [advance as u8, size as u8],
+                    color: 0,
+                });
+                x += advance;
+            }
+            _ => {}
+        }
+    }
+    y + step
 }
 
 impl BacklogData for Lines {
@@ -361,6 +430,52 @@ impl BacklogData for Lines {
     fn gap(&self) -> i32 {
         12
     }
+}
+
+/// A TIP's body laid out by [`lay_out`], a stand-in for the message engine.
+struct TipLines<'a> {
+    script: &'a Script,
+    glyphs: Vec<BacklogGlyph>,
+}
+
+impl TipBody for TipLines<'_> {
+    fn lay_out(&mut self, body: StrRef) -> i32 {
+        self.glyphs.clear();
+        let Some(at) = self.script.string(body.index) else {
+            return 0;
+        };
+        let text = Text::new(&self.script.bytes()[at as usize..]);
+        lay_out(&text, 24, 640, &mut self.glyphs)
+    }
+    fn glyph_count(&self) -> usize {
+        self.glyphs.len()
+    }
+    fn glyph(&self, i: usize) -> BacklogGlyph {
+        self.glyphs[i]
+    }
+}
+
+/// TIPS state bits in memory.
+#[derive(Default)]
+struct Bits {
+    bits: Vec<bool>,
+    order: Vec<u16>,
+}
+
+impl TipsState for Bits {
+    fn bit(&self, n: usize) -> bool {
+        self.bits.get(n).copied().unwrap_or(false)
+    }
+    fn set_bit(&mut self, n: usize) {
+        if self.bits.len() <= n {
+            self.bits.resize(n + 1, false);
+        }
+        self.bits[n] = true;
+    }
+    fn unlock_order(&self) -> &[u16] {
+        &self.order
+    }
+    fn save(&mut self) {}
 }
 
 /// Save slots in memory.
@@ -711,7 +826,7 @@ fn read(mpk: &mut Archive, name: &str) -> Result<Vec<u8>> {
 fn load_textures(usrdir: &Path) -> Result<HashMap<Surface, Tex>> {
     let mut mpk = open(usrdir, "system.mpk")?;
     let mut textures = HashMap::new();
-    for slot in [4, 5, 6, 7, 76, 77, 80, 96, 153, 154, 155, 157, 159] {
+    for slot in [4, 5, 6, 7, 76, 77, 80, 96, 153, 154, 155, 156, 157, 159] {
         let surface = Surface(slot);
         let name = surface.system_file().ok_or("unnamed slot")?;
         let data = read(&mut mpk, name)?;
@@ -768,10 +883,10 @@ impl ScriptStrings {
 }
 
 impl Strings for ScriptStrings {
-    fn text(&self, s: StrRef) -> Option<Text<'_>> {
+    fn bytes(&self, s: StrRef) -> Option<&[u8]> {
         let script = self.scripts.get(usize::from(s.buffer))?;
         let at = script.string(s.index)? as usize;
-        Some(Text::new(&script.bytes()[at..]))
+        script.bytes().get(at..)
     }
     fn eval(&self, _: StrRef, _: usize) -> i32 {
         0

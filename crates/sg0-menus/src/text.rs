@@ -18,14 +18,20 @@ pub struct StrRef {
 
 /// Where strings come from: the VM's loaded scripts.
 pub trait Strings {
-    /// The string, or `None` if `s` names none.
-    fn text(&self, s: StrRef) -> Option<Text<'_>>;
+    /// The bytes of the string from its start (it ends at its 0xFF), or `None` if `s`
+    /// names none.
+    fn bytes(&self, s: StrRef) -> Option<&[u8]>;
     /// The value of the expression at byte `at` of the string (colour codes).
     fn eval(&self, s: StrRef, at: usize) -> i32;
     /// Entry `index` of text table `table`, as `SetTextTable(table, label)` set it: the
     /// string numbered the label's first word plus `index`, in that script (`Game.exe`
     /// 0x47DB00 sets, 0x4645A0 reads).
     fn table(&self, table: usize, index: u16) -> Option<StrRef>;
+}
+
+/// String `s` as SC3 text.
+pub fn text_of(strings: &impl Strings, s: StrRef) -> Option<Text<'_>> {
+    strings.bytes(s).map(Text::new)
 }
 
 /// The 1280x720 layout space to the 1920x1080 screen.
@@ -246,7 +252,13 @@ pub struct TextRun {
 /// `Game.exe` 0x462F30: draws string `s` as glyph sprites of `font_a` (or `font_b` for the
 /// last rows). Two passes over the string instead of the game's 4 KB of stack arrays.
 pub fn draw(out: &mut DrawList, strings: &impl Strings, s: StrRef, run: TextRun) {
-    let Some(text) = strings.text(s) else {
+    draw_from(out, strings, s, 0, run);
+}
+
+/// [`draw`] from byte `skip` of the string, as the game passes a string's address plus an
+/// offset (the TIPS list skips the first two glyphs of its number label).
+pub fn draw_from(out: &mut DrawList, strings: &impl Strings, s: StrRef, skip: usize, run: TextRun) {
+    let Some(text) = strings.bytes(s).and_then(|b| b.get(skip..)).map(Text::new) else {
         return;
     };
     let max_width = if run.max_width == 0 {
@@ -497,8 +509,8 @@ pub(crate) mod testing {
     }
 
     impl Strings for Glyphs {
-        fn text(&self, s: StrRef) -> Option<Text<'_>> {
-            self.0.get(usize::from(s.index)).map(|b| Text::new(b))
+        fn bytes(&self, s: StrRef) -> Option<&[u8]> {
+            self.0.get(usize::from(s.index)).map(Vec::as_slice)
         }
         fn eval(&self, _: StrRef, _: usize) -> i32 {
             0
@@ -526,12 +538,14 @@ mod tests {
     #[test]
     fn width_follows_the_table_and_full_width_glyphs() {
         let s = Glyphs::of(&[&[A, W, KANJI]]);
-        let text = s
-            .text(StrRef {
+        let text = text_of(
+            &s,
+            StrRef {
                 buffer: 0,
                 index: 0,
-            })
-            .unwrap();
+            },
+        )
+        .unwrap();
         assert_eq!(width(text, 28), ((17 * 28) >> 5) + ((32 * 28) >> 5) + 28);
     }
 
