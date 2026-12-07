@@ -8,6 +8,7 @@
 mod app;
 pub mod assets;
 mod chara;
+mod controls;
 mod dialogue;
 mod font;
 mod layout;

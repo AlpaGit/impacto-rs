@@ -20,6 +20,7 @@ use crate::app::App;
 use crate::assets::http::PackSource;
 use crate::assets::range::{RangeRead, RangeSource};
 use crate::assets::{Archive, EntryInfo, FileId, Loaded, Loader, Request, RgbaImage, Source};
+use crate::controls::Button;
 use crate::render;
 
 /// The rate the sound is mixed at; the page opens its `AudioContext` at it (`web/main.js`),
@@ -175,25 +176,48 @@ impl WebApp {
         }
     }
 
-    /// A click or a tap at (`x`, `y`) device pixels of the canvas.
-    pub fn click(&mut self, x: f32, y: f32) {
-        if self.app.click(x, y, self.config.width, self.config.height) {
+    /// A key went down or up; `code` is the event's `code` ("KeyW", "Enter").
+    pub fn key(&mut self, code: &str, down: bool) {
+        if self.app.key(code, down) {
             self.render();
         }
     }
 
-    /// Enter or Space.
-    pub fn advance(&mut self) {
-        if self.app.advance() {
+    /// The pointer is at (`x`, `y`) device pixels of the canvas.
+    pub fn point(&mut self, x: f32, y: f32) {
+        let (width, height) = (self.config.width, self.config.height);
+        self.app.point(Some((x, y)), width, height);
+    }
+
+    /// The pointer left the canvas.
+    pub fn leave(&mut self) {
+        let (width, height) = (self.config.width, self.config.height);
+        self.app.point(None, width, height);
+    }
+
+    /// Mouse button `button` (the DOM's numbers: 0 primary, 1 middle, 2 secondary) or a
+    /// finger went down or up.
+    pub fn button(&mut self, button: i16, down: bool) {
+        let button = match button {
+            0 => Button::Primary,
+            1 => Button::Middle,
+            2 => Button::Secondary,
+            _ => return,
+        };
+        if self.app.button(button, down) {
             self.render();
         }
     }
 
-    /// Arrow keys: the next or previous choice.
-    pub fn select(&mut self, down: bool) {
-        if self.app.select(down) {
-            self.render();
-        }
+    /// Mouse wheel notches, positive away from the player.
+    pub fn wheel(&mut self, notches: i32) {
+        self.app.wheel(notches);
+    }
+
+    /// The page lost the focus: nothing stays held.
+    #[wasm_bindgen(js_name = releaseAll)]
+    pub fn release_all(&mut self) {
+        self.app.release_all();
     }
 
     /// Renders the next `frames` stereo frames of the game's sound (at most 16384), for the

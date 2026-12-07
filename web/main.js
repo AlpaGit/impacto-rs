@@ -88,21 +88,50 @@ function startAudio() {
   }).catch((error) => console.warn('no sound:', error));
 }
 
-canvas.addEventListener('pointerdown', (event) => {
-  startAudio();
-  // Device pixels of the canvas, as the engine draws in.
+// The pointer in device pixels of the canvas, as the engine draws in.
+function point(event) {
   const box = canvas.getBoundingClientRect();
   const x = (event.clientX - box.left) * devicePixelRatio;
   const y = (event.clientY - box.top) * devicePixelRatio;
-  worker.postMessage({ type: 'click', x, y });
-});
-addEventListener('keydown', (event) => {
-  if (event.repeat) return;
+  worker.postMessage({ type: 'point', x, y });
+}
+canvas.addEventListener('pointerdown', (event) => {
   startAudio();
-  if (event.key === ' ' || event.key === 'Enter') worker.postMessage({ type: 'advance' });
-  else if (event.key === 'ArrowUp') worker.postMessage({ type: 'select', down: false });
-  else if (event.key === 'ArrowDown') worker.postMessage({ type: 'select', down: true });
+  point(event);
+  worker.postMessage({ type: 'button', button: event.button, down: true });
 });
+canvas.addEventListener('pointerup', (event) => {
+  point(event);
+  worker.postMessage({ type: 'button', button: event.button, down: false });
+});
+canvas.addEventListener('pointermove', point);
+canvas.addEventListener('pointerleave', () => worker.postMessage({ type: 'leave' }));
+canvas.addEventListener('pointercancel', (event) => {
+  worker.postMessage({ type: 'button', button: event.button, down: false });
+  worker.postMessage({ type: 'leave' });
+});
+// The right button belongs to the game (it cancels, as the pad's B).
+canvas.addEventListener('contextmenu', (event) => event.preventDefault());
+canvas.addEventListener('wheel', (event) => {
+  event.preventDefault();
+  // A notch is about 100 pixels in browsers; up is away from the player.
+  const notches = event.deltaMode === WheelEvent.DOM_DELTA_PIXEL
+    ? Math.round(-event.deltaY / 100) : Math.round(-event.deltaY);
+  if (notches) worker.postMessage({ type: 'wheel', notches });
+}, { passive: false });
+// The keys that would scroll the page or go back.
+const PAGE_KEYS = new Set(['Space', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Backspace']);
+function key(event, down) {
+  if (PAGE_KEYS.has(event.code)) event.preventDefault();
+  if (event.repeat) return;
+  worker.postMessage({ type: 'key', code: event.code, down });
+}
+addEventListener('keydown', (event) => {
+  startAudio();
+  key(event, true);
+});
+addEventListener('keyup', (event) => key(event, false));
+addEventListener('blur', () => worker.postMessage({ type: 'blur' }));
 new ResizeObserver(() => {
   if (started) worker.postMessage({ type: 'resize', ...pixelSize() });
 }).observe(canvas);

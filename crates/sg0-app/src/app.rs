@@ -9,6 +9,7 @@ use impacto_vm::{START_SCRIPT, ScriptId, ScriptSource, Vm};
 
 use crate::assets::{Archive, Asset, Chara, EntryInfo, FileId, Loaded, Loader, Request};
 use crate::chara::Sprite;
+use crate::controls::{Action, Button, Controls};
 use crate::font::{self, Font, Sheet};
 use crate::layout;
 use crate::render::{Filter, QuadBatch, Renderer};
@@ -91,6 +92,7 @@ pub struct App<L> {
     seed: u32,
     /// The sound output's controls, handed to the scene when the game starts.
     sound: Option<sg0_audio::Controller>,
+    controls: Controls,
     dirty: bool,
 }
 
@@ -134,6 +136,7 @@ impl<L: Loader> App<L> {
             hint,
             seed,
             sound,
+            controls: Controls::default(),
             dirty: true,
         };
         app.compose();
@@ -203,7 +206,11 @@ impl<L: Loader> App<L> {
         if let Some(State::Running(game)) = &mut self.state {
             let Running { scene, vm } = &mut **game;
             for _ in 0..frames.min(MAX_CATCH_UP) {
-                let input = std::mem::take(&mut scene.next);
+                let mut input = std::mem::take(&mut scene.next);
+                let pad = self.controls.frame();
+                input.held |= pad.held;
+                input.pressed |= pad.pressed;
+                input.skip |= self.controls.held(Action::SKIP);
                 let result = vm.frame(&input, &mut self.scripts, &mut |event| scene.handle(event));
                 for texture in scene.freed.drain(..) {
                     self.renderer.remove(texture);
@@ -231,16 +238,54 @@ impl<L: Loader> App<L> {
         self.redraw_needed()
     }
 
-    /// A click or tap at (`x`, `y`) of a `width` x `height` target.
-    pub fn click(&mut self, x: f32, y: f32, width: u32, height: u32) -> bool {
-        if let Some(State::Running(game)) = &mut self.state {
+    /// A key went down or up; `code` is its W3C name ("KeyW", "Enter"). Keys the game binds
+    /// reach the pad; Enter and Space also advance, the arrows move between choices.
+    pub fn key(&mut self, code: &str, down: bool) -> bool {
+        let Some(action) = Action::of_key(code) else {
+            return false;
+        };
+        let pressed = down && !self.controls.held(action);
+        self.controls.key(action, down);
+        match action {
+            _ if !pressed => self.redraw_needed(),
+            Action::ACCEPT => self.advance(),
+            Action::UP => self.select(false),
+            Action::DOWN => self.select(true),
+            _ => self.redraw_needed(),
+        }
+    }
+
+    /// The pointer is at (`x`, `y`) of a `width` x `height` target, or left it (`None`).
+    pub fn point(&mut self, at: Option<(f32, f32)>, width: u32, height: u32) {
+        let design = at.and_then(|(x, y)| {
+            layout::to_design(layout::letterbox(width, height), x, y).map(|(x, y)| [x, y])
+        });
+        self.controls.point(design);
+    }
+
+    /// A mouse button or a finger went down or up where [`Self::point`] last put the
+    /// pointer. The primary one also clicks: on a choice it picks it, elsewhere it advances.
+    pub fn button(&mut self, button: Button, down: bool) -> bool {
+        self.controls.button(button, down);
+        if let (Button::Primary, true, Some(State::Running(game))) = (button, down, &mut self.state)
+        {
             let scene = &mut game.scene;
-            match layout::to_design(layout::letterbox(width, height), x, y) {
-                Some((x, y)) => self.dirty |= scene.click(x, y),
+            match self.controls.pointer() {
+                Some([x, y]) => self.dirty |= scene.click(x, y),
                 None => self.dirty |= scene.advance(),
             }
         }
         self.redraw_needed()
+    }
+
+    /// Mouse wheel notches, positive away from the player.
+    pub fn wheel(&mut self, notches: i32) {
+        self.controls.wheel(notches);
+    }
+
+    /// The window lost the focus: nothing stays held.
+    pub fn release_all(&mut self) {
+        self.controls.release_all();
     }
 
     /// Arrow keys: move between choices.

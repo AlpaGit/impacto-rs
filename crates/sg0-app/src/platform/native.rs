@@ -11,15 +11,18 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use winit::application::ApplicationHandler;
-use winit::event::{ElementState, MouseButton, StartCause, TouchPhase, WindowEvent};
+use winit::event::{
+    ElementState, MouseButton, MouseScrollDelta, StartCause, TouchPhase, WindowEvent,
+};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
-use winit::keyboard::{Key, NamedKey};
+use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{Window, WindowId};
 
 use crate::app::App;
 use crate::assets::Loaded;
 use crate::assets::file::FileSource;
 use crate::assets::thread::ThreadLoader;
+use crate::controls::Button;
 use crate::render;
 
 /// One frame of the game.
@@ -53,7 +56,6 @@ pub fn run(event_loop: EventLoop<Loaded>, usrdir: PathBuf, hint: String, seed: u
         pending: Some((loader, hint, seed, sound)),
         window: None,
         clock: None,
-        cursor: (0.0, 0.0),
         format: None,
         surface: None,
         app: None,
@@ -72,8 +74,6 @@ struct Shell {
     /// When the game's frame 0 was, and how many frames ran since; `None` while in the
     /// background, so that coming back does not try to catch up.
     clock: Option<(Instant, u64)>,
-    /// Last mouse position, in window pixels.
-    cursor: (f64, f64),
     /// Shared with the surface, which must keep the window alive as long as it exists.
     window: Option<Arc<Window>>,
     /// The format the app's pipeline renders to, chosen with the first surface.
@@ -217,13 +217,17 @@ impl Shell {
         }
     }
 
-    fn click(&mut self, x: f64, y: f64) {
-        let Some((_, config)) = &self.surface else {
-            return;
-        };
-        let (width, height) = (config.width, config.height);
+    /// The pointer moved to `at`, in window pixels, or left the window.
+    fn point(&mut self, at: Option<(f64, f64)>) {
+        if let (Some(app), Some((_, config))) = (&mut self.app, &self.surface) {
+            let at = at.map(|(x, y)| (x as f32, y as f32));
+            app.point(at, config.width, config.height);
+        }
+    }
+
+    fn button(&mut self, button: Button, down: bool) {
         if let Some(app) = &mut self.app {
-            let changed = app.click(x as f32, y as f32, width, height);
+            let changed = app.button(button, down);
             self.changed(changed);
         }
     }
@@ -281,32 +285,131 @@ impl ApplicationHandler<Loaded> for Shell {
                 }
             }
             WindowEvent::RedrawRequested => self.redraw(),
-            WindowEvent::CursorMoved { position, .. } => self.cursor = (position.x, position.y),
-            WindowEvent::MouseInput {
-                state: ElementState::Pressed,
-                button: MouseButton::Left,
-                ..
-            } => self.click(self.cursor.0, self.cursor.1),
-            WindowEvent::Touch(touch) if touch.phase == TouchPhase::Started => {
-                self.click(touch.location.x, touch.location.y);
+            WindowEvent::CursorMoved { position, .. } => {
+                self.point(Some((position.x, position.y)));
             }
-            WindowEvent::KeyboardInput { event, .. }
-                if event.state == ElementState::Pressed && !event.repeat =>
-            {
-                let Some(app) = &mut self.app else { return };
-                let changed = match event.logical_key {
-                    Key::Named(NamedKey::Escape) => {
-                        event_loop.exit();
-                        false
-                    }
-                    Key::Named(NamedKey::Space | NamedKey::Enter) => app.advance(),
-                    Key::Named(NamedKey::ArrowUp) => app.select(false),
-                    Key::Named(NamedKey::ArrowDown) => app.select(true),
-                    _ => false,
+            WindowEvent::CursorLeft { .. } => self.point(None),
+            WindowEvent::MouseInput { state, button, .. } => {
+                let button = match button {
+                    MouseButton::Left => Button::Primary,
+                    MouseButton::Right => Button::Secondary,
+                    MouseButton::Middle => Button::Middle,
+                    _ => return,
                 };
-                self.changed(changed);
+                self.button(button, state == ElementState::Pressed);
+            }
+            WindowEvent::MouseWheel { delta, .. } => {
+                // A notch is a line, or 120 pixels where the wheel reports pixels (Windows'
+                // WHEEL_DELTA, which the game divides by).
+                let notches = match delta {
+                    MouseScrollDelta::LineDelta(_, y) => y.round() as i32,
+                    MouseScrollDelta::PixelDelta(p) => (p.y / 120.0).round() as i32,
+                };
+                if let Some(app) = &mut self.app {
+                    app.wheel(notches);
+                }
+            }
+            // A finger is the primary button where it touches.
+            WindowEvent::Touch(touch) => {
+                let at = (touch.location.x, touch.location.y);
+                match touch.phase {
+                    TouchPhase::Started => {
+                        self.point(Some(at));
+                        self.button(Button::Primary, true);
+                    }
+                    TouchPhase::Moved => self.point(Some(at)),
+                    TouchPhase::Ended | TouchPhase::Cancelled => {
+                        self.button(Button::Primary, false);
+                        self.point(None);
+                    }
+                }
+            }
+            WindowEvent::Focused(false) => {
+                if let Some(app) = &mut self.app {
+                    app.release_all();
+                }
+            }
+            WindowEvent::KeyboardInput { event, .. } if !event.repeat => {
+                let PhysicalKey::Code(code) = event.physical_key else {
+                    return;
+                };
+                let down = event.state == ElementState::Pressed;
+                // TEMP: Escape opens the system menu in the game (waits for: the system menu
+                // drawn by the app); until then it closes the window.
+                if code == KeyCode::Escape && down {
+                    event_loop.exit();
+                    return;
+                }
+                if let (Some(app), Some(name)) = (&mut self.app, code_name(code)) {
+                    let changed = app.key(name, down);
+                    self.changed(changed);
+                }
             }
             _ => {}
         }
     }
+}
+
+/// The W3C name of the keys the game binds (see [`crate::controls`]); others do nothing.
+fn code_name(code: KeyCode) -> Option<&'static str> {
+    use KeyCode::*;
+    Some(match code {
+        ArrowUp => "ArrowUp",
+        ArrowDown => "ArrowDown",
+        ArrowLeft => "ArrowLeft",
+        ArrowRight => "ArrowRight",
+        KeyW => "KeyW",
+        KeyA => "KeyA",
+        KeyS => "KeyS",
+        KeyD => "KeyD",
+        KeyX => "KeyX",
+        KeyQ => "KeyQ",
+        KeyE => "KeyE",
+        KeyZ => "KeyZ",
+        KeyC => "KeyC",
+        KeyR => "KeyR",
+        KeyF => "KeyF",
+        Numpad0 => "Numpad0",
+        Numpad1 => "Numpad1",
+        Numpad2 => "Numpad2",
+        Numpad3 => "Numpad3",
+        Numpad4 => "Numpad4",
+        Numpad6 => "Numpad6",
+        Numpad7 => "Numpad7",
+        Numpad8 => "Numpad8",
+        Numpad9 => "Numpad9",
+        NumpadEnter => "NumpadEnter",
+        NumpadDivide => "NumpadDivide",
+        NumpadSubtract => "NumpadSubtract",
+        NumpadAdd => "NumpadAdd",
+        Enter => "Enter",
+        Space => "Space",
+        Backspace => "Backspace",
+        Delete => "Delete",
+        Insert => "Insert",
+        Home => "Home",
+        End => "End",
+        PageUp => "PageUp",
+        PageDown => "PageDown",
+        Comma => "Comma",
+        Period => "Period",
+        BracketLeft => "BracketLeft",
+        BracketRight => "BracketRight",
+        Digit1 => "Digit1",
+        ControlLeft => "ControlLeft",
+        ControlRight => "ControlRight",
+        Escape => "Escape",
+        F1 => "F1",
+        F2 => "F2",
+        F3 => "F3",
+        F4 => "F4",
+        F5 => "F5",
+        F6 => "F6",
+        F7 => "F7",
+        F8 => "F8",
+        F9 => "F9",
+        F10 => "F10",
+        F11 => "F11",
+        _ => return None,
+    })
 }

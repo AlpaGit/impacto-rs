@@ -67,14 +67,23 @@ self.addEventListener('message', async ({ data }) => {
         self.postMessage({ type: 'error', message: String(error?.message ?? error) });
       }
       break;
-    case 'click':
-      app?.click(data.x, data.y);
+    case 'key':
+      app?.key(data.code, data.down);
       break;
-    case 'advance':
-      app?.advance();
+    case 'point':
+      app?.point(data.x, data.y);
       break;
-    case 'select':
-      app?.select(data.down);
+    case 'leave':
+      app?.leave();
+      break;
+    case 'button':
+      app?.button(data.button, data.down);
+      break;
+    case 'wheel':
+      app?.wheel(data.notches);
+      break;
+    case 'blur':
+      app?.releaseAll();
       break;
     case 'audio':
       // The page's AudioWorklet asks for sound through this port; silence until the engine
