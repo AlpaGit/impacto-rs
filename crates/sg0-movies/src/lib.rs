@@ -270,9 +270,11 @@ pub mod vars {
     pub const SW_MOVIEMASK: usize = 6344;
     /// Layer value with which the movie gallery (0x42C830) draws the movie full screen.
     pub const GALLERY_LAYER: i32 = 3000;
-    /// While set, `PlayMovie` leaves the music playing (0x47DDB5); otherwise it stops the
-    /// three music channels.
-    pub const SF_MOVIEKEEPBGM: usize = 2488;
+    /// While set, `PlayMovie` leaves the sound effects playing (0x47DDB5); otherwise it
+    /// stops the three effect channels (0x486B20 on players 0x2ED1CF8 + 0x710 * k, k = 0
+    /// to 2) and forgets their requests. The music (players 7 and 8) plays on either way.
+    /// The overlay scripts set it around their looping movies.
+    pub const SF_MOVIEKEEPSE: usize = 2488;
 }
 
 /// Archive of the web pack that holds the movies (`WEBPACK.md`): entry id = [`MovieId`],
