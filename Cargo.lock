@@ -1675,6 +1675,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "sg0-menus"
+version = "0.1.0"
+dependencies = [
+ "impacto-assets",
+ "impacto-io",
+ "impacto-vm",
+ "png",
+]
+
+[[package]]
 name = "sg0-script"
 version = "0.1.0"
 dependencies = [

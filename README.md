@@ -29,6 +29,14 @@ commenté dans le code (« impacto fait X ; le jeu fait Y, vérifié sur … »)
   signé), la disposition des enregistrements de thread, le résultat des affectations, la table
   de sinus, le `rand()` et les chargements de scripts du jeu. Là où le jeu boucle ou lit
   n'importe quoi, le moteur renvoie une erreur claire avec le script et l'adresse.
+- **Menus** (`sg0-menus`) : impacto n'a aucun menu de SG0 ; ceux-ci sont portés fonction par
+  fonction depuis `Game.exe` (écran titre, menu système, boîtes de message), avec ses
+  rectangles, ses compteurs d'images, ses modes de mélange (l'emblème et les boutons
+  s'ajoutent à l'écran) et ses bizarreries (pas de son natif : le jeu appelle une fonction
+  vide, les scripts jouent les sons). Le texte système prend ses largeurs dans la table du
+  jeu, pas dans l'encre des glyphes. Écarts : un toucher ouvre l'élément touché du menu
+  système (le jeu lirait l'élément survolé avant) ; le moniteur du menu système est dessiné
+  directement à l'échelle au lieu de passer par une cible de rendu.
 
 ## Compiler
 
@@ -69,6 +77,9 @@ sg0 verify  <USRDIR>                           # décompresse tout et vérifie l
 4. **Rendu 2D** avec wgpu (Vulkan sur Android, Direct3D 12 ou Vulkan sur PC), fenêtre et
    entrées avec winit.
 5. **Interface de SG0** : boîte de dialogue, historique, sauvegardes, menus, téléphone.
+   Menus (`sg0-menus`) : écran titre, menu système et boîtes de message faits ; restent
+   sauvegardes, options, historique, TIPS et bonus. `cargo run --release -p sg0-menus
+   --example shots -- <USRDIR> <dossier>` les dessine en PNG sans fenêtre.
 6. **Android** : APK arm64 (`cargo-ndk`), commandes tactiles, données dans le stockage de l'appli.
 7. **Vidéos** : conversion des `.bk2` en un format libre, puis lecture.
 

@@ -1,0 +1,31 @@
+//! The system menus of STEINS;GATE 0 (Steam), ported from `Game.exe` rather than from
+//! impacto, which has none of them for this game.
+//!
+//! In SG0 the scripts drive the menus: they open and close them, count their fades in work
+//! variables and act on what was picked. The executable's part is what this crate ports,
+//! function by function (each one names its address in the decrypted `Game.exe`):
+//!
+//! - an instruction's native step (`TitleMenuNew(1)`, `SystemMenu(1)`, `SystemMes(n)`),
+//!   which reads the input and the script's variables and writes them back;
+//! - the drawing the engine does every frame from that state, into a [`DrawList`] of the
+//!   game's own terms: texture slots, source rectangles, the 1920x1080 screen.
+//!
+//! Nothing here allocates per frame, reads files or keeps a clock: frames are 1/60 s steps,
+//! randomness comes from the VM ([`script::GameRand`]), textures from the caller. Input is
+//! pad buttons plus a pointer ([`MenuInput`]): the mouse, or a finger on Android and the web,
+//! hit-tested against the rectangles registered by the previous draw, as the game does.
+//!
+//! The menus so far: [`title::TitleMenu`], [`sysmes::SysMes`] (message boxes) and
+//! [`sysmenu::SystemMenu`].
+
+pub mod draw;
+pub mod input;
+pub mod script;
+pub mod sysmenu;
+pub mod sysmes;
+pub mod text;
+pub mod title;
+
+pub use draw::{DrawCmd, DrawList, HitRect, Rect, Surface};
+pub use input::MenuInput;
+pub use script::{GameRand, ScriptVars};

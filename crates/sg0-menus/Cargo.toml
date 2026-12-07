@@ -1,0 +1,17 @@
+[package]
+name = "sg0-menus"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "The system menus of STEINS;GATE 0, ported from Game.exe: title, system menu, message boxes"
+
+[dependencies]
+# SC3 strings (`Text`) and the pad bits the menus read.
+impacto-vm = { path = "../impacto-vm" }
+
+[dev-dependencies]
+# The `shots` example composites the menus with the game's own textures.
+impacto-assets = { path = "../impacto-assets" }
+impacto-io = { path = "../impacto-io" }
+png = "0.18"
