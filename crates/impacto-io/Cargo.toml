@@ -1,0 +1,11 @@
+[package]
+name = "impacto-io"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Game data archives of the MAGES. engine (port of impacto's io module)"
+
+[dependencies]
+flate2.workspace = true
+thiserror.workspace = true

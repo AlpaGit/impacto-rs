@@ -1,0 +1,21 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+edition = "2024"
+license = "ISC"
+rust-version = "1.85"
+
+[workspace.dependencies]
+anyhow = "1"
+flate2 = "1"
+thiserror = "2"
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+# zlib in an unoptimized build makes reading the 7 GB of game data painfully slow.
+opt-level = 2
