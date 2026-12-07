@@ -36,15 +36,43 @@ pub struct Output {
 }
 
 impl Output {
-    /// Opens the default output device at its own rate and starts a [`Mixer`] on it.
+    /// Opens the default output device and starts a [`Mixer`] on it.
+    ///
+    /// Asks for stereo at 48 kHz first, the rate of nearly all the game's files (no
+    /// resampling), then 44.1 kHz, in `f32` then `i16`, then the device's default. cpal's
+    /// default on AAudio is the highest rate it lists (up to 192 kHz), which the Android
+    /// emulator refuses and which would make the mixer work four times as hard on a phone.
     ///
     /// # Errors
-    /// [`OutputError`] when there is no device or it cannot play.
+    /// [`OutputError`] when there is no device or no configuration plays; the error is the
+    /// last one met.
     pub fn start() -> Result<(Self, Controller), OutputError> {
         let device = cpal::default_host()
             .default_output_device()
             .ok_or(OutputError::NoDevice)?;
-        let supported = device.default_output_config()?;
+        let mut last = OutputError::NoDevice;
+        for supported in candidates(&device)? {
+            match Self::open(&device, &supported) {
+                Ok(started) => return Ok(started),
+                Err(error) => {
+                    tracing::warn!(
+                        rate = supported.sample_rate(),
+                        channels = supported.channels(),
+                        format = %supported.sample_format(),
+                        %error,
+                        "audio configuration refused, trying the next"
+                    );
+                    last = error;
+                }
+            }
+        }
+        Err(last)
+    }
+
+    fn open(
+        device: &cpal::Device,
+        supported: &cpal::SupportedStreamConfig,
+    ) -> Result<(Self, Controller), OutputError> {
         let config: StreamConfig = supported.config();
         let (controller, mut mixer, decoders) = engine(config.sample_rate);
         let stream = match supported.sample_format() {
@@ -55,10 +83,10 @@ impl Output {
                 |error| tracing::error!(%error, "audio stream"),
                 None,
             )?,
-            SampleFormat::F32 => build::<f32>(&device, &config, mixer)?,
-            SampleFormat::I16 => build::<i16>(&device, &config, mixer)?,
-            SampleFormat::I32 => build::<i32>(&device, &config, mixer)?,
-            SampleFormat::U16 => build::<u16>(&device, &config, mixer)?,
+            SampleFormat::F32 => build::<f32>(device, &config, mixer)?,
+            SampleFormat::I16 => build::<i16>(device, &config, mixer)?,
+            SampleFormat::I32 => build::<i32>(device, &config, mixer)?,
+            SampleFormat::U16 => build::<u16>(device, &config, mixer)?,
             format => return Err(OutputError::Format(format)),
         };
         stream.play()?;
@@ -99,6 +127,32 @@ impl Output {
     pub fn resume(&self) -> Result<(), OutputError> {
         Ok(self.stream.play()?)
     }
+}
+
+/// Configurations to try, best first: stereo at 48 then 44.1 kHz, `f32` then `i16`, among
+/// those the device lists, then its default.
+fn candidates(device: &cpal::Device) -> Result<Vec<cpal::SupportedStreamConfig>, OutputError> {
+    // A handful of entries, built once at startup.
+    let ranges: Vec<_> = device
+        .supported_output_configs()
+        .map(Iterator::collect)
+        .unwrap_or_default();
+    let mut out = Vec::new();
+    for format in [SampleFormat::F32, SampleFormat::I16] {
+        for rate in [48_000, 44_100] {
+            let found = ranges
+                .iter()
+                .filter(|r| r.channels() == 2 && r.sample_format() == format)
+                .find_map(|r| r.try_with_sample_rate(rate));
+            out.extend(found);
+        }
+    }
+    match device.default_output_config() {
+        Ok(default) => out.push(default),
+        Err(error) if out.is_empty() => return Err(error.into()),
+        Err(_) => {}
+    }
+    Ok(out)
 }
 
 fn build<T>(
