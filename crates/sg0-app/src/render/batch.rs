@@ -111,8 +111,8 @@ pub enum Blend {
     Opaque,
     /// Premultiplied alpha blending (`sh001tlv_ps.cg`).
     Alpha,
-    /// A coverage texture (the game font): the quad's colour where it is covered, a black
-    /// outline around, blended like [`Self::Alpha`].
+    /// A coverage texture (the game font): the quad's colour where it is covered, blended like
+    /// [`Self::Alpha`] (`sh004tlv_ps.cg`).
     Text,
     /// Grey by luma, then tinted (`sh030tlv_ps.cg`).
     Mono,

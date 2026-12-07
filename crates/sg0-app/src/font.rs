@@ -1,10 +1,12 @@
 //! The game's own font: `font_a.dds` then `font_b.dds` of `system.mpk`, one grid of 64 x 125
 //! cells of 48 px whose index is the glyph number of SC3 strings (see `impacto_vm::charset`).
 //!
-//! Spacing and source rectangles are the game's (`Game.exe` 0x462F30): glyphs below
-//! [`WIDTHS`]`.len()` advance by their width in that table, in 32-unit cells, the others by a
-//! whole cell; each glyph is drawn from 1 unit inside its cell, `width - 2` units wide and 30
-//! units (45 px) high.
+//! Spacing and drawing are the game's. A glyph advances by `width * size >> 5` units of the
+//! 1280x720 screen, its width from `Game.exe`'s table (with the French patch's widths, see
+//! [`Font::units`]). It is drawn from 1 unit inside its cell, `width - 2` units wide and 30
+//! units high, stretched over its advance and the text size (0x467223, 0x469340); its
+//! outline is the glyph again in the outline colour, 1 unit up-left and 1 unit down-right,
+//! under every fill of the text.
 
 use std::ops::RangeInclusive;
 
@@ -12,7 +14,7 @@ use impacto_vm::Text;
 use impacto_vm::charset::{self, Glyph};
 use impacto_vm::text::Token;
 
-use crate::render::{Blend, Quad, QuadBatch, TEXT_OUTLINE as OUTLINE, TextureId};
+use crate::render::{Blend, Quad, QuadBatch, TextureId};
 
 /// Side of a cell, in pixels of the sheets.
 pub const CELL: u32 = 48;
@@ -20,42 +22,20 @@ pub const COLUMNS: u32 = 64;
 pub const GLYPHS: usize = charset::GLYPH_COUNT;
 /// Width of the font texture: both sheets have it.
 pub const WIDTH: u32 = CELL * COLUMNS;
-/// Sheet pixels per unit of the game's 32-unit cells.
+/// Sheet pixels per unit of the game's 32-unit cells, and design pixels per unit of its
+/// 1280x720 screen.
 const PX: f32 = CELL as f32 / 32.0;
-
-/// Advance widths of glyphs 0x000-0x15E in 32-unit cells: the table `Game.exe` (Steam, as
-/// installed with the French patch) holds at 0x5C9B58 for `font_a`.
-#[rustfmt::skip]
-const WIDTHS: [u8; 351] = [
-    32, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17,
-    17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17,
-    17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17,
-    17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17,
-    17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17,
-    17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17,
-    17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17,
-    17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17,
-    22, 14, 20, 20, 21, 20, 20, 20, 21, 20, 25, 21, 22, 23, 19, 18,
-    23, 21, 8, 17, 21, 19, 28, 22, 25, 20, 27, 21, 20, 22, 23, 24,
-    32, 24, 25, 20, 18, 19, 19, 19, 20, 15, 19, 18, 8, 11, 18, 8,
-    30, 18, 20, 20, 19, 13, 18, 15, 18, 20, 31, 21, 21, 17, 20, 20,
-    7, 7, 9, 9, 20, 9, 9, 10, 8, 8, 12, 12, 13, 13, 12, 12,
-    12, 13, 12, 12, 15, 15, 16, 16, 13, 13, 14, 14, 12, 12, 26, 26,
-    12, 12, 16, 32, 32, 32, 32, 32, 24, 24, 20, 25, 25, 24, 27, 24,
-    24, 26, 25, 23, 23, 25, 25, 25, 26, 26, 21, 22, 23, 26, 32, 32,
-    32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 20, 14, 17, 11, 18, 20,
-    32, 17, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32,
-    32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32,
-    20, 20, 20, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32,
-    32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32,
-    32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32,
-];
-/// Cells the French patch fills with letters (à, ç, é...); this `Game.exe` still gives them
-/// the filler width 32, so they are spaced by their ink until the patch's own table exists.
+/// Glyphs from here on are full width: Japanese, which wraps anywhere.
+const FULL_WIDTH: u16 = 0x15F;
+/// Cells the French patch fills with letters (à, ç, é...). Without it they hold the game's
+/// placeholder, ink over the whole cell, and keep `Game.exe`'s own width 32.
 const PATCH_CELLS: RangeInclusive<u16> = 0x118..=0x138;
-const FILLER: u8 = 32;
+const PLACEHOLDER_INK: [u8; 2] = [0, CELL as u8];
+const PLACEHOLDER_WIDTH: u32 = 32;
 /// Ink bounds of a glyph with none.
 const NO_INK: [u8; 2] = [CELL as u8, 0];
+/// The outline colour of the game's default text colour (entry 0 of 0x5CB3E0).
+const OUTLINE: [u8; 3] = [0, 0, 0];
 
 /// One decoded sheet of the font.
 #[derive(Debug)]
@@ -120,7 +100,8 @@ pub struct Style {
     pub max_width: f32,
 }
 
-/// The font once uploaded: its texture, and the ink bounds of the glyphs [`WIDTHS`] lacks.
+/// The font once uploaded: its texture, and the ink bounds that tell the French patch's
+/// letters from the game's placeholders.
 pub struct Font {
     texture: TextureId,
     /// Size of the texture: both sheets, one under the other.
@@ -152,21 +133,25 @@ impl Font {
         vec![NO_INK; GLYPHS].into_boxed_slice()
     }
 
-    /// Width of a glyph in 32-unit cells: how far the pen moves, and what is drawn of it.
-    fn units(&self, glyph: u16) -> f32 {
-        match WIDTHS.get(usize::from(glyph)) {
-            Some(&FILLER) if PATCH_CELLS.contains(&glyph) => {
-                let [left, right] = self.ink.get(usize::from(glyph)).copied().unwrap_or(NO_INK);
-                if left < right {
-                    // Ink from the cell's edge, plus a unit on each side as the table has.
-                    f32::from(right) / PX + 2.0
-                } else {
-                    f32::from(FILLER)
-                }
-            }
-            Some(&width) => f32::from(width),
-            None => 32.0,
+    /// Width of a glyph in 32-unit cells: `Game.exe`'s table with the widths the French
+    /// patch's DLL writes into it at startup (`sg0_menus::text::glyph_width`), except in the
+    /// patch's cells while they still hold the unpatched font's placeholder.
+    fn units(&self, glyph: u16) -> u32 {
+        let placeholder = PATCH_CELLS.contains(&glyph)
+            && self.ink.get(usize::from(glyph)) == Some(&PLACEHOLDER_INK);
+        if placeholder {
+            PLACEHOLDER_WIDTH
+        } else {
+            sg0_menus::text::glyph_width(glyph)
         }
+    }
+
+    /// How far a glyph moves the pen at `size` design pixels: `width * size >> 5` units of
+    /// the 1280x720 screen, as the game truncates them.
+    fn advance(&self, glyph: u16, size: f32) -> f32 {
+        // Text sizes are whole units (32 for lines, 20 for names).
+        let size_units = (size / PX).round() as u32;
+        ((self.units(glyph) * size_units) >> 5) as f32 * PX
     }
 
     /// Lays out `text` from `origin` into `out` (cleared first, its capacity reused),
@@ -180,7 +165,6 @@ impl Font {
         out: &mut Vec<Placed>,
     ) -> f32 {
         out.clear();
-        let scale = style.size / CELL as f32;
         let line_height = style.size + style.line_spacing;
         let (mut x, mut y) = (0.0f32, origin.1);
         let mut widest = 0.0f32;
@@ -192,7 +176,7 @@ impl Font {
             let Ok(token) = token else { break };
             match token {
                 Token::Glyph(glyph) if !in_ruby => {
-                    let advance = self.units(glyph) * scale * PX;
+                    let advance = self.advance(glyph, style.size);
                     let space = is_space(glyph);
                     if x + advance > style.max_width && out.len() > line_start && !space {
                         // Move the end of the line, from the last space, to a new line.
@@ -216,7 +200,7 @@ impl Font {
                     }
                     out.push(Placed { glyph, x, y });
                     x += advance;
-                    if usize::from(glyph) >= WIDTHS.len() {
+                    if glyph >= FULL_WIDTH {
                         // Japanese wraps after any character.
                         wrap = Some((out.len(), x));
                     }
@@ -239,41 +223,43 @@ impl Font {
         widest.max(x)
     }
 
-    /// Draws `placed` at `size`, filled with `color` and outlined in black.
+    /// Draws `placed` at `size`, filled with `color` and outlined in black: every outline
+    /// first, then every fill, as `Game.exe` 0x469340 does.
     pub fn draw(&self, batch: &mut QuadBatch, placed: &[Placed], size: f32, color: [u8; 4]) {
-        let scale = size / CELL as f32;
-        let (w, h) = (WIDTH as f32, self.height as f32);
-        for p in placed {
-            let units = self.units(p.glyph);
-            let column = u32::from(p.glyph) % COLUMNS;
-            let row = u32::from(p.glyph) / COLUMNS;
-            let (cx, cy) = ((column * CELL) as f32, (row * CELL) as f32);
-            // The game's source rectangle, 1 unit inside the cell, widened by the outline
-            // but never into the next cell, whose glyph would show at the edge.
-            let left = (PX - OUTLINE).max(0.0);
-            let right = ((units - 1.0) * PX + OUTLINE).min(CELL as f32);
-            let top = (PX - OUTLINE).max(0.0);
-            let bottom = (31.0 * PX + OUTLINE).min(CELL as f32);
-            batch.push(
-                self.texture,
-                Blend::Text,
-                Quad::rect(
-                    [
-                        p.x + left * scale,
-                        p.y + top * scale,
-                        (right - left) * scale,
-                        (bottom - top) * scale,
-                    ],
-                    [
-                        (cx + left) / w,
-                        (cy + top) / h,
-                        (right - left) / w,
-                        (bottom - top) / h,
-                    ],
-                    color,
-                ),
-            );
+        let [.., alpha] = color;
+        let [r, g, b] = OUTLINE;
+        for offset in [-PX, PX] {
+            for p in placed {
+                self.glyph(batch, p, size, offset, [r, g, b, alpha]);
+            }
         }
+        for p in placed {
+            self.glyph(batch, p, size, 0.0, color);
+        }
+    }
+
+    fn glyph(&self, batch: &mut QuadBatch, p: &Placed, size: f32, offset: f32, color: [u8; 4]) {
+        let (w, h) = (WIDTH as f32, self.height as f32);
+        let column = u32::from(p.glyph) % COLUMNS;
+        let row = u32::from(p.glyph) / COLUMNS;
+        let (cx, cy) = ((column * CELL) as f32, (row * CELL) as f32);
+        // Inside the cell with a margin of 1.5 px: filtering never reaches the next cell.
+        let src_width = self.units(p.glyph).saturating_sub(2) as f32 * PX;
+        let src_height = 30.0 * PX;
+        batch.push(
+            self.texture,
+            Blend::Text,
+            Quad::rect(
+                [
+                    p.x + offset,
+                    p.y + offset,
+                    self.advance(p.glyph, size),
+                    size,
+                ],
+                [(cx + PX) / w, (cy + PX) / h, src_width / w, src_height / h],
+                color,
+            ),
+        );
     }
 }
 
@@ -367,12 +353,62 @@ mod tests {
     }
 
     #[test]
-    fn french_patch_letters_are_spaced_by_their_ink() {
-        // Cell 0x11B has the filler width in Game.exe; ink up to 30 px makes 22 units.
+    fn french_patch_letters_take_the_patch_widths_and_placeholders_a_whole_cell() {
+        // Cell 0x11B is "é" in the patched font: the patch's DLL gives it 20 units; the
+        // unpatched font's placeholder there fills the cell and keeps the game's 32.
         let bytes = sc3(&[0x11B, L]);
         let mut out = Vec::new();
-        font(&[(0x11B, [2, 30])]).layout(Text::new(&bytes), (0.0, 0.0), STYLE, &mut out);
-        assert_eq!(positions(&out), [(0.0, 0.0), (33.0, 0.0)]);
+        let style = Style {
+            max_width: 1000.0,
+            ..STYLE
+        };
+        font(&[(0x11B, [3, 27])]).layout(Text::new(&bytes), (0.0, 0.0), style, &mut out);
+        assert_eq!(positions(&out), [(0.0, 0.0), (30.0, 0.0)]);
+        font(&[(0x11B, PLACEHOLDER_INK)]).layout(Text::new(&bytes), (0.0, 0.0), style, &mut out);
+        assert_eq!(positions(&out), [(0.0, 0.0), (48.0, 0.0)]);
+    }
+
+    #[test]
+    fn small_text_advances_by_whole_units_as_the_game_truncates() {
+        // "L" is 19 units: at 20 units, 19 * 20 >> 5 = 11 units, 16.5 px.
+        let bytes = sc3(&[L, L]);
+        let mut out = Vec::new();
+        let style = Style {
+            size: 30.0,
+            ..STYLE
+        };
+        font(&[]).layout(Text::new(&bytes), (0.0, 0.0), style, &mut out);
+        assert_eq!(positions(&out), [(0.0, 0.0), (16.5, 0.0)]);
+    }
+
+    #[test]
+    fn glyphs_draw_outline_copies_before_fills_from_inside_their_cells() {
+        let bytes = sc3(&[L]);
+        let mut placed = Vec::new();
+        let font = font(&[]);
+        font.layout(Text::new(&bytes), (100.0, 200.0), STYLE, &mut placed);
+        let mut batch = QuadBatch::with_capacity(3);
+        font.draw(&mut batch, &placed, 48.0, [255; 4]);
+        let quads = batch.quads();
+        let origins: Vec<[f32; 2]> = quads.iter().map(|q| q.origin).collect();
+        assert_eq!(origins, [[98.5, 198.5], [101.5, 201.5], [100.0, 200.0]]);
+        let colors: Vec<[u8; 4]> = quads.iter().map(|q| q.color).collect();
+        assert_eq!(colors, [[0, 0, 0, 255], [0, 0, 0, 255], [255; 4]]);
+        // 19 units wide, 32 high on screen, from 17 x 30 units of the cell (glyph 149 is in
+        // column 21, row 2).
+        assert_eq!(quads[2].x_axis, [28.5, 0.0]);
+        assert_eq!(quads[2].y_axis, [0.0, 48.0]);
+        let uv = quads[2].uv;
+        let (w, h) = (WIDTH as f32, 6016.0);
+        assert_eq!(
+            uv,
+            [
+                (21.0 * 48.0 + 1.5) / w,
+                (2.0 * 48.0 + 1.5) / h,
+                25.5 / w,
+                45.0 / h
+            ]
+        );
     }
 
     #[test]

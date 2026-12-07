@@ -85,30 +85,12 @@ fn fs_invert(in: Varyings) -> @location(0) vec4f {
     return premultiplied(vec4f(1.0 - t.rgb, t.a));
 }
 
-// Text from a coverage texture (one channel): the fill colour where the glyph covers, a black
-// outline where it covers within `outline` texels, found by sampling around.
-// Deviation from impacto, which draws the glyphs again, shifted, in the outline colour: one
-// quad per glyph instead of two or three, and an outline all around.
-override outline: f32;
-
+// sh004tlv: text from a coverage texture (one channel), in the quad's colour. The outline is
+// the glyph drawn again, shifted, in the outline colour (see font.rs), as Game.exe does.
 @fragment
 fn fs_text(in: Varyings) -> @location(0) vec4f {
-    let texel = outline / vec2f(textureDimensions(tex));
-    let fill = textureSample(tex, tex_sampler, in.uv).r;
-    var near = fill;
-    // Eight directions on the circle of radius `outline`.
-    let d = texel * 0.7071;
-    near = max(near, textureSample(tex, tex_sampler, in.uv + vec2f(texel.x, 0.0)).r);
-    near = max(near, textureSample(tex, tex_sampler, in.uv - vec2f(texel.x, 0.0)).r);
-    near = max(near, textureSample(tex, tex_sampler, in.uv + vec2f(0.0, texel.y)).r);
-    near = max(near, textureSample(tex, tex_sampler, in.uv - vec2f(0.0, texel.y)).r);
-    near = max(near, textureSample(tex, tex_sampler, in.uv + d).r);
-    near = max(near, textureSample(tex, tex_sampler, in.uv - d).r);
-    near = max(near, textureSample(tex, tex_sampler, in.uv + vec2f(d.x, -d.y)).r);
-    near = max(near, textureSample(tex, tex_sampler, in.uv + vec2f(-d.x, d.y)).r);
-    // Fill over black outline, premultiplied.
-    let alpha = fill + near * (1.0 - fill);
-    return vec4f(in.color.rgb * in.color.a * fill, alpha * in.color.a);
+    let alpha = textureSample(tex, tex_sampler, in.uv).r * in.color.a;
+    return vec4f(in.color.rgb * alpha, alpha);
 }
 
 // Fades through a mask (sh002ttlv, and sh003ttlv with the fade's scale negated):

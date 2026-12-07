@@ -25,6 +25,8 @@ impacto-assets = { path = "../impacto-assets" }
 impacto-io = { path = "../impacto-io" }
 impacto-vm = { path = "../impacto-vm" }
 sg0-audio = { path = "../sg0-audio" }
+# The game's glyph widths, shared with the menus so that both space text alike.
+sg0-menus = { path = "../sg0-menus" }
 thiserror.workspace = true
 tracing = "0.1"
 wgpu = { version = "31", default-features = false, features = ["std", "wgsl"] }

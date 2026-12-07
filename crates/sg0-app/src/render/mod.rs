@@ -16,10 +16,6 @@ const INITIAL_QUADS: usize = 4096;
 /// Masked quads the second instance buffer holds before it grows: a fade draws a few.
 const INITIAL_MASKED: usize = 16;
 
-/// Texels of black outline [`Blend::Text`] draws around glyphs; their quads must reach that
-/// far beyond the ink.
-pub const TEXT_OUTLINE: f32 = 2.0;
-
 /// How a texture is sampled when scaled.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Filter {
@@ -193,7 +189,6 @@ impl Renderer {
         let constants = [
             ("design_width", f64::from(DESIGN_WIDTH)),
             ("design_height", f64::from(DESIGN_HEIGHT)),
-            ("outline", f64::from(TEXT_OUTLINE)),
         ];
         let compilation_options = wgpu::PipelineCompilationOptions {
             constants: &constants,
