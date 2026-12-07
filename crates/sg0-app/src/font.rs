@@ -1,9 +1,12 @@
 //! The game's own font: `font_a.dds` then `font_b.dds` of `system.mpk`, one grid of 64 x 125
 //! cells of 48 px whose index is the glyph number of SC3 strings (see `impacto_vm::charset`).
 //!
-//! Glyphs are white shapes, drawn left-aligned in their cells. Latin glyphs are spaced by
-//! their ink: their bounds are measured once, at load time. The game's own advance widths
-//! (in `Game.exe`, not ported yet) may differ by a pixel here and there.
+//! Spacing and source rectangles are the game's (`Game.exe` 0x462F30): glyphs below
+//! [`WIDTHS`]`.len()` advance by their width in that table, in 32-unit cells, the others by a
+//! whole cell; each glyph is drawn from 1 unit inside its cell, `width - 2` units wide and 30
+//! units (45 px) high.
+
+use std::ops::RangeInclusive;
 
 use impacto_vm::Text;
 use impacto_vm::charset::{self, Glyph};
@@ -17,13 +20,42 @@ pub const COLUMNS: u32 = 64;
 pub const GLYPHS: usize = charset::GLYPH_COUNT;
 /// Width of the font texture: both sheets have it.
 pub const WIDTH: u32 = CELL * COLUMNS;
+/// Sheet pixels per unit of the game's 32-unit cells.
+const PX: f32 = CELL as f32 / 32.0;
 
+/// Advance widths of glyphs 0x000-0x15E in 32-unit cells: the table `Game.exe` (Steam, as
+/// installed with the French patch) holds at 0x5C9B58 for `font_a`.
+#[rustfmt::skip]
+const WIDTHS: [u8; 351] = [
+    32, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17,
+    17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17,
+    17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17,
+    17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17,
+    17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17,
+    17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17,
+    17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17,
+    17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17,
+    22, 14, 20, 20, 21, 20, 20, 20, 21, 20, 25, 21, 22, 23, 19, 18,
+    23, 21, 8, 17, 21, 19, 28, 22, 25, 20, 27, 21, 20, 22, 23, 24,
+    32, 24, 25, 20, 18, 19, 19, 19, 20, 15, 19, 18, 8, 11, 18, 8,
+    30, 18, 20, 20, 19, 13, 18, 15, 18, 20, 31, 21, 21, 17, 20, 20,
+    7, 7, 9, 9, 20, 9, 9, 10, 8, 8, 12, 12, 13, 13, 12, 12,
+    12, 13, 12, 12, 15, 15, 16, 16, 13, 13, 14, 14, 12, 12, 26, 26,
+    12, 12, 16, 32, 32, 32, 32, 32, 24, 24, 20, 25, 25, 24, 27, 24,
+    24, 26, 25, 23, 23, 25, 25, 25, 26, 26, 21, 22, 23, 26, 32, 32,
+    32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 20, 14, 17, 11, 18, 20,
+    32, 17, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32,
+    32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32,
+    20, 20, 20, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32,
+    32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32,
+    32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32,
+];
+/// Cells the French patch fills with letters (à, ç, é...); this `Game.exe` still gives them
+/// the filler width 32, so they are spaced by their ink until the patch's own table exists.
+const PATCH_CELLS: RangeInclusive<u16> = 0x118..=0x138;
+const FILLER: u8 = 32;
 /// Ink bounds of a glyph with none.
 const NO_INK: [u8; 2] = [CELL as u8, 0];
-/// Gap between two Latin glyphs, and width of a space, in cell pixels (measured on the
-/// font, not taken from the game: see the module documentation).
-const GAP: f32 = 3.0;
-const SPACE: f32 = 14.0;
 
 /// One decoded sheet of the font.
 #[derive(Debug)]
@@ -68,7 +100,8 @@ pub fn measure(coverage: &[u8], width: u32, height: u32, first_row: u32) -> (u32
     (first_cell_row * COLUMNS, ink)
 }
 
-/// A glyph placed by [`Font::layout`]: its cell and the top left of its ink, in design pixels.
+/// A glyph placed by [`Font::layout`]: its cell and where its cell's top left goes, in design
+/// pixels.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Placed {
     pub glyph: u16,
@@ -87,7 +120,7 @@ pub struct Style {
     pub max_width: f32,
 }
 
-/// The font once uploaded: its texture and the ink bounds of every glyph.
+/// The font once uploaded: its texture, and the ink bounds of the glyphs [`WIDTHS`] lacks.
 pub struct Font {
     texture: TextureId,
     /// Size of the texture: both sheets, one under the other.
@@ -119,17 +152,21 @@ impl Font {
         vec![NO_INK; GLYPHS].into_boxed_slice()
     }
 
-    /// Where the glyph's drawn part starts in its cell and how far the pen moves, in cell
-    /// pixels. Latin glyphs are spaced by their ink, the others take their whole cell.
-    fn metrics(&self, glyph: u16) -> (f32, f32) {
-        let [left, right] = self.ink.get(usize::from(glyph)).copied().unwrap_or(NO_INK);
-        if !proportional(glyph) {
-            return (0.0, CELL as f32);
+    /// Width of a glyph in 32-unit cells: how far the pen moves, and what is drawn of it.
+    fn units(&self, glyph: u16) -> f32 {
+        match WIDTHS.get(usize::from(glyph)) {
+            Some(&FILLER) if PATCH_CELLS.contains(&glyph) => {
+                let [left, right] = self.ink.get(usize::from(glyph)).copied().unwrap_or(NO_INK);
+                if left < right {
+                    // Ink from the cell's edge, plus a unit on each side as the table has.
+                    f32::from(right) / PX + 2.0
+                } else {
+                    f32::from(FILLER)
+                }
+            }
+            Some(&width) => f32::from(width),
+            None => 32.0,
         }
-        if left >= right {
-            return (0.0, SPACE);
-        }
-        (f32::from(left), f32::from(right - left) + GAP)
     }
 
     /// Lays out `text` from `origin` into `out` (cleared first, its capacity reused),
@@ -155,8 +192,7 @@ impl Font {
             let Ok(token) = token else { break };
             match token {
                 Token::Glyph(glyph) if !in_ruby => {
-                    let (left, advance) = self.metrics(glyph);
-                    let advance = advance * scale;
+                    let advance = self.units(glyph) * scale * PX;
                     let space = is_space(glyph);
                     if x + advance > style.max_width && out.len() > line_start && !space {
                         // Move the end of the line, from the last space, to a new line.
@@ -178,13 +214,9 @@ impl Font {
                         }
                         continue;
                     }
-                    out.push(Placed {
-                        glyph,
-                        x: x + left * scale,
-                        y,
-                    });
+                    out.push(Placed { glyph, x, y });
                     x += advance;
-                    if !proportional(glyph) {
+                    if usize::from(glyph) >= WIDTHS.len() {
                         // Japanese wraps after any character.
                         wrap = Some((out.len(), x));
                     }
@@ -207,51 +239,41 @@ impl Font {
         widest.max(x)
     }
 
-    /// Draws `placed[..count]` at `size`, filled with `color` and outlined in black.
+    /// Draws `placed` at `size`, filled with `color` and outlined in black.
     pub fn draw(&self, batch: &mut QuadBatch, placed: &[Placed], size: f32, color: [u8; 4]) {
         let scale = size / CELL as f32;
         let (w, h) = (WIDTH as f32, self.height as f32);
         for p in placed {
-            let [left, right] = self.ink[usize::from(p.glyph)];
-            let (left, right) = if proportional(p.glyph) && left < right {
-                (f32::from(left), f32::from(right))
-            } else {
-                (0.0, CELL as f32)
-            };
+            let units = self.units(p.glyph);
             let column = u32::from(p.glyph) % COLUMNS;
             let row = u32::from(p.glyph) / COLUMNS;
             let (cx, cy) = ((column * CELL) as f32, (row * CELL) as f32);
-            // The outline reaches OUTLINE beyond the ink, but never into the next cell,
-            // whose glyph would show at the edge.
-            let from = (left - OUTLINE).max(0.0);
-            let to = (right + OUTLINE).min(CELL as f32);
+            // The game's source rectangle, 1 unit inside the cell, widened by the outline
+            // but never into the next cell, whose glyph would show at the edge.
+            let left = (PX - OUTLINE).max(0.0);
+            let right = ((units - 1.0) * PX + OUTLINE).min(CELL as f32);
+            let top = (PX - OUTLINE).max(0.0);
+            let bottom = (31.0 * PX + OUTLINE).min(CELL as f32);
             batch.push(
                 self.texture,
                 Blend::Text,
                 Quad {
                     dst: [
-                        p.x - (left - from) * scale,
-                        p.y,
-                        (to - from) * scale,
-                        CELL as f32 * scale,
+                        p.x + left * scale,
+                        p.y + top * scale,
+                        (right - left) * scale,
+                        (bottom - top) * scale,
                     ],
-                    uv: [(cx + from) / w, cy / h, (to - from) / w, CELL as f32 / h],
+                    uv: [
+                        (cx + left) / w,
+                        (cy + top) / h,
+                        (right - left) / w,
+                        (bottom - top) / h,
+                    ],
                     color,
                 },
             );
         }
-    }
-}
-
-/// Latin, Greek and punctuation glyphs, which Western text spaces by their ink.
-fn proportional(glyph: u16) -> bool {
-    match charset::glyph(glyph) {
-        Some(Glyph::Char(c)) => {
-            (c as u32) < 0x250
-                || ('\u{370}'..='\u{3FF}').contains(&c)
-                || ('\u{2000}'..='\u{206F}').contains(&c)
-        }
-        _ => false,
     }
 }
 
@@ -263,6 +285,23 @@ fn is_space(glyph: u16) -> bool {
 mod tests {
     use super::*;
 
+    /// A line break, among glyph numbers.
+    const BREAK: u16 = u16::MAX;
+
+    /// An SC3 string of these glyphs and [`BREAK`]s.
+    fn sc3(glyphs: &[u16]) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        for &g in glyphs {
+            if g == BREAK {
+                bytes.push(0x00);
+            } else {
+                bytes.extend_from_slice(&[0x80 | (g >> 8) as u8, g as u8]);
+            }
+        }
+        bytes.push(0xFF);
+        bytes
+    }
+
     /// The first glyph that reads as `c`.
     fn glyph_of(c: char) -> u16 {
         (0..GLYPHS as u16)
@@ -270,69 +309,70 @@ mod tests {
             .unwrap()
     }
 
-    /// An SC3 string of `text`'s characters.
-    fn sc3(text: &str) -> Vec<u8> {
-        let mut bytes = Vec::new();
-        for c in text.chars() {
-            let g = if c == '\n' { None } else { Some(glyph_of(c)) };
-            match g {
-                Some(g) => bytes.extend_from_slice(&[0x80 | (g >> 8) as u8, g as u8]),
-                None => bytes.push(0x00),
-            }
+    fn font(ink: &[(u16, [u8; 2])]) -> Font {
+        let mut all = vec![NO_INK; GLYPHS].into_boxed_slice();
+        for &(glyph, bounds) in ink {
+            all[usize::from(glyph)] = bounds;
         }
-        bytes.push(0xFF);
-        bytes
-    }
-
-    /// Every glyph 20 px wide from its left edge: Latin glyphs advance by 23 (20 + GAP).
-    fn font() -> Font {
-        Font::new(TextureId(0), 6016, vec![[0, 20]; GLYPHS].into_boxed_slice())
+        Font::new(TextureId(0), 6016, all)
     }
 
     fn positions(placed: &[Placed]) -> Vec<(f32, f32)> {
         placed.iter().map(|p| (p.x, p.y)).collect()
     }
 
+    /// Cells drawn at their own size: a unit of the game's table is 1.5 px.
     const STYLE: Style = Style {
         size: 48.0,
         line_spacing: 12.0,
-        max_width: 115.0,
+        max_width: 70.0,
     };
+    /// Glyphs of the prologue's first line: "L" (19 units), the apostrophe (8 units) and the
+    /// space between words (17 units).
+    const L: u16 = 149;
+    const QUOTE: u16 = 201;
+    const SPACE: u16 = 63;
 
     #[test]
-    fn latin_text_wraps_at_the_last_space() {
-        let bytes = sc3("AAA AAA");
+    fn latin_text_advances_by_the_game_table_and_wraps_at_the_last_space() {
+        let bytes = sc3(&[L, QUOTE, SPACE, L, QUOTE]);
         let mut out = Vec::new();
-        font().layout(Text::new(&bytes), (10.0, 100.0), STYLE, &mut out);
-        // "AAA " is 83 px; the second word does not fit after it and goes below.
+        font(&[]).layout(Text::new(&bytes), (10.0, 100.0), STYLE, &mut out);
+        // "L' " ends at 66 px; the next "L" would end at 94.5, past 70: it goes below.
         assert_eq!(
             positions(&out),
-            [
-                (10.0, 100.0),
-                (33.0, 100.0),
-                (56.0, 100.0),
-                (10.0, 160.0),
-                (33.0, 160.0),
-                (56.0, 160.0)
-            ]
+            [(10.0, 100.0), (38.5, 100.0), (10.0, 160.0), (38.5, 160.0)]
         );
     }
 
     #[test]
     fn line_breaks_start_a_new_line_and_width_is_the_widest() {
-        let bytes = sc3("A\nAA");
+        let bytes = sc3(&[L, BREAK, L, QUOTE]);
         let mut out = Vec::new();
-        let width = font().layout(Text::new(&bytes), (0.0, 0.0), STYLE, &mut out);
-        assert_eq!(positions(&out), [(0.0, 0.0), (0.0, 60.0), (23.0, 60.0)]);
-        assert_eq!(width, 46.0);
+        let width = font(&[]).layout(Text::new(&bytes), (0.0, 0.0), STYLE, &mut out);
+        assert_eq!(positions(&out), [(0.0, 0.0), (0.0, 60.0), (28.5, 60.0)]);
+        assert_eq!(width, 40.5);
     }
 
     #[test]
     fn japanese_takes_whole_cells_and_wraps_anywhere() {
-        let bytes = sc3("あいう");
+        let bytes = sc3(&[glyph_of('あ'), glyph_of('い'), glyph_of('う')]);
         let mut out = Vec::new();
-        font().layout(Text::new(&bytes), (0.0, 0.0), STYLE, &mut out);
+        let style = Style {
+            max_width: 115.0,
+            ..STYLE
+        };
+        font(&[]).layout(Text::new(&bytes), (0.0, 0.0), style, &mut out);
         assert_eq!(positions(&out), [(0.0, 0.0), (48.0, 0.0), (0.0, 60.0)]);
+    }
+
+    #[test]
+    fn french_patch_letters_are_spaced_by_their_ink() {
+        // Cell 0x11B has the filler width in Game.exe; ink up to 30 px makes 22 units.
+        let bytes = sc3(&[0x11B, L]);
+        let mut out = Vec::new();
+        font(&[(0x11B, [2, 30])]).layout(Text::new(&bytes), (0.0, 0.0), STYLE, &mut out);
+        assert_eq!(positions(&out), [(0.0, 0.0), (33.0, 0.0)]);
     }
 
     #[test]
