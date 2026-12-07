@@ -3,6 +3,7 @@
 //! Layout comes from the game itself: the ADV text mode is the table `SetMesModeFormat(0,
 //! label 96)` of `_system.scx` gives, in 1280x720 units (scaled here to 1920x1080).
 
+use impacto_vm::save::StorageRequest;
 use impacto_vm::{DrawItem, Input, MAX_THREADS, MoviePosition, Text, Vm, VmEvent, pad, vars};
 use sg0_menus::{DrawList, Surface};
 
@@ -112,6 +113,8 @@ pub struct Scene<L> {
     message_waits: bool,
     /// Input for the next VM frame.
     pub next: Input,
+    /// The scripts wait for this from the save data's store.
+    pub storage: Option<StorageRequest>,
     /// Textures dropped this frame, freed by the owner of the renderer.
     pub freed: Vec<TextureId>,
     /// Requests in flight.
@@ -139,6 +142,7 @@ impl<L: Loader> Scene<L> {
             selected: 0,
             message_waits: false,
             next: Input::default(),
+            storage: None,
             freed: Vec::new(),
             pending: 0,
             error: None,
@@ -186,6 +190,7 @@ impl<L: Loader> Scene<L> {
             }
             // The window fades with the open flag the VM sets (see `Dialogue::frame`).
             VmEvent::Window { open: false, .. } => self.dialogue.waits = false,
+            VmEvent::Storage(request) => self.storage = Some(request),
             VmEvent::Background { slot, id } => {
                 let Some(layer) = self.layers.get_mut(usize::from(slot)) else {
                     return;

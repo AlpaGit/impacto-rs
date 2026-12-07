@@ -26,16 +26,19 @@ pub fn android_main(app: AndroidApp) {
 }
 
 fn run(app: AndroidApp) -> Result<()> {
-    let (usrdir, hint) = match app.external_data_path() {
+    // The saves sit beside the game files, in the app's own storage: the player can copy
+    // them, and they go with the app.
+    let (usrdir, saves, hint) = match app.external_data_path() {
         Some(files) => {
             let usrdir = files.join("USRDIR");
             let hint = format!(
                 "Copiez le dossier USRDIR de STEINS;GATE 0 (Steam) dans :\n{}",
                 usrdir.display()
             );
-            (usrdir, hint)
+            (usrdir, files.join("save"), hint)
         }
         None => (
+            PathBuf::new(),
             PathBuf::new(),
             "Le stockage externe de l'application est indisponible.".to_owned(),
         ),
@@ -45,5 +48,5 @@ fn run(app: AndroidApp) -> Result<()> {
     let seed = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |t| t.subsec_nanos());
-    native::run(event_loop, usrdir, hint, seed)
+    native::run(event_loop, usrdir, saves, hint, seed)
 }

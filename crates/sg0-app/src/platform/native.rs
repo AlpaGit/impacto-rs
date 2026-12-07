@@ -25,15 +25,24 @@ use crate::assets::thread::ThreadLoader;
 use crate::controls::Button;
 use crate::render;
 
+use super::dir_store::DirStore;
+
 /// One frame of the game.
 const FRAME: Duration = Duration::from_nanos(1_000_000_000 / 60);
 
-/// Runs the app on the game files of `usrdir` until its window closes. `hint` is shown if
-/// they are missing; `seed` drives the scripts' random numbers.
+/// Runs the app on the game files of `usrdir` until its window closes, keeping the save data
+/// in `saves`. `hint` is shown if the game files are missing; `seed` drives the scripts'
+/// random numbers.
 ///
 /// # Errors
 /// The event loop fails, or the GPU cannot be set up.
-pub fn run(event_loop: EventLoop<Loaded>, usrdir: PathBuf, hint: String, seed: u32) -> Result<()> {
+pub fn run(
+    event_loop: EventLoop<Loaded>,
+    usrdir: PathBuf,
+    saves: PathBuf,
+    hint: String,
+    seed: u32,
+) -> Result<()> {
     event_loop.set_control_flow(ControlFlow::Wait);
     let proxy = event_loop.create_proxy();
     let loader = ThreadLoader::spawn(FileSource::new(usrdir), move |loaded| {
@@ -54,7 +63,13 @@ pub fn run(event_loop: EventLoop<Loaded>, usrdir: PathBuf, hint: String, seed: u
         ),
         output,
         sound_paused: false,
-        pending: Some((loader, hint, seed, sound)),
+        pending: Some(Pending {
+            loader,
+            hint,
+            seed,
+            sound,
+            saves,
+        }),
         window: None,
         clock: None,
         format: None,
@@ -66,6 +81,15 @@ pub fn run(event_loop: EventLoop<Loaded>, usrdir: PathBuf, hint: String, seed: u
     shell.error.map_or(Ok(()), Err)
 }
 
+/// What the app is made of once a window gives a GPU.
+struct Pending {
+    loader: ThreadLoader,
+    hint: String,
+    seed: u32,
+    sound: Option<sg0_audio::Controller>,
+    saves: PathBuf,
+}
+
 struct Shell {
     instance: wgpu::Instance,
     /// Plays while it lives; kept on the event loop's thread, which created it.
@@ -74,7 +98,7 @@ struct Shell {
     /// after a suspend restarts it.
     sound_paused: bool,
     /// Handed to the app when the first window gives us a GPU.
-    pending: Option<(ThreadLoader, String, u32, Option<sg0_audio::Controller>)>,
+    pending: Option<Pending>,
     /// When the game's frame 0 was, and how many frames ran since; `None` while in the
     /// background, so that coming back does not try to catch up.
     clock: Option<(Instant, u64)>,
@@ -112,9 +136,18 @@ impl Shell {
                 let format =
                     render::pick_surface_format(&surface.get_capabilities(&adapter).formats)
                         .context("the GPU cannot draw to this window")?;
-                let (loader, hint, seed, sound) =
-                    self.pending.take().context("the app was started twice")?;
-                let app = App::new(device, queue, format, loader, hint, seed, sound);
+                let p = self.pending.take().context("the app was started twice")?;
+                let store = Box::new(DirStore::new(p.saves));
+                let app = App::new(
+                    device,
+                    queue,
+                    format,
+                    p.loader,
+                    p.hint,
+                    p.seed,
+                    p.sound,
+                    Some(store),
+                );
                 (&*self.app.insert(app), *self.format.insert(format))
             }
         };

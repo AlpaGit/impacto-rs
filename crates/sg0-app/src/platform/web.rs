@@ -23,6 +23,8 @@ use crate::assets::{Archive, EntryInfo, FileId, Loaded, Loader, Request, RgbaIma
 use crate::controls::Button;
 use crate::render;
 
+use super::idb_store::IdbStore;
+
 /// The rate the sound is mixed at; the page opens its `AudioContext` at it (`web/main.js`),
 /// and the browser converts to the device's.
 const AUDIO_RATE: u32 = 48_000;
@@ -351,7 +353,17 @@ async fn start(
     // The sound plays from the start; the page's worklet pulls it once a click or a key
     // lets the browser start audio.
     let (controller, mixer, decoders) = sg0_audio::engine(AUDIO_RATE);
-    let app = App::new(device, queue, format, loader, hint, seed, Some(controller));
+    let store = Box::new(IdbStore::default());
+    let app = App::new(
+        device,
+        queue,
+        format,
+        loader,
+        hint,
+        seed,
+        Some(controller),
+        Some(store),
+    );
     let config = wgpu::SurfaceConfiguration {
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
         format,

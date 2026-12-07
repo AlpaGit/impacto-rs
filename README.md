@@ -145,7 +145,9 @@ sg0 verify  <USRDIR>                           # décompresse tout et vérifie l
    --example shots -- <USRDIR> <dossier>` les dessine en PNG sans fenêtre.
    Branchés dans `sg0-app` (le jeu démarre sur le vrai écran titre, au clavier, à la souris
    ou au doigt) : écran titre, menu système (son moniteur montre l'image du jeu dessinée
-   dessous, comme la cible 8 du jeu) ; les autres suivent un par un.
+   dessous, comme la cible 8 du jeu) ; les autres suivent un par un. Les sauvegardes sont
+   gardées par l'hôte, un fichier par emplacement : `%APPDATA%\impacto-rs\sg0\save` sur PC,
+   `files/save` à côté de `USRDIR` sur Android, IndexedDB sur le web.
 7. **Android** : APK arm64 (`cargo-ndk`), commandes tactiles, données dans le stockage de l'appli.
 8. **Vidéos** : conversion des `.bk2` en MP4 (H.264, AAC) faite, avec le décodeur du jeu ;
    table des vidéos, modes et comptage des images du jeu dans `sg0-movies`. Reste la

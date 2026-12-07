@@ -18,4 +18,5 @@ mod render;
 mod scene;
 mod screens;
 mod sound;
+mod storage;
 mod text;

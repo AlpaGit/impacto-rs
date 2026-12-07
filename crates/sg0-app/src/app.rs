@@ -17,6 +17,7 @@ use crate::render::{Filter, QuadBatch, Renderer};
 use crate::scene::Scene;
 use crate::screens::Screens;
 use crate::sound::Sound;
+use crate::storage::{self, SaveStore};
 use crate::text;
 
 /// Quads of a typical frame; the batch grows if a scene needs more.
@@ -96,13 +97,17 @@ pub struct App<L> {
     /// The sound output's controls, handed to the scene when the game starts.
     sound: Option<sg0_audio::Controller>,
     controls: Controls,
+    /// Where the save data is kept; `None` keeps it in memory (offline capture).
+    store: Option<Box<dyn SaveStore>>,
     dirty: bool,
 }
 
 impl<L: Loader> App<L> {
     /// `target` is the format of the surfaces [`Self::render`] will draw to; `hint` tells the
     /// user where the game data should be if it is missing; `seed` drives the scripts'
-    /// random numbers; `sound` plays the game's sound (`None`: silent).
+    /// random numbers; `sound` plays the game's sound (`None`: silent); `store` keeps the
+    /// save data (`None`: in memory only).
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         device: wgpu::Device,
         queue: wgpu::Queue,
@@ -111,6 +116,7 @@ impl<L: Loader> App<L> {
         hint: String,
         seed: u32,
         sound: Option<sg0_audio::Controller>,
+        store: Option<Box<dyn SaveStore>>,
     ) -> Self {
         let mut renderer = Renderer::new(device, queue, target);
         let debug = text::Font {
@@ -140,6 +146,7 @@ impl<L: Loader> App<L> {
             seed,
             sound,
             controls: Controls::default(),
+            store,
             dirty: true,
         };
         app.compose();
@@ -208,7 +215,16 @@ impl<L: Loader> App<L> {
     pub fn tick(&mut self, frames: u32) -> bool {
         if let Some(State::Running(game)) = &mut self.state {
             let Running { scene, vm, screens } = &mut **game;
+            if let Some(store) = &mut self.store {
+                while let Some(done) = store.poll() {
+                    storage::finish(vm, done);
+                }
+            }
             for _ in 0..frames.min(MAX_CATCH_UP) {
+                // The slots' time stamps have whole seconds.
+                if let (Some(store), 0) = (&self.store, vm.frame_count() % 60) {
+                    vm.set_local_time(store.now());
+                }
                 let mut input = std::mem::take(&mut scene.next);
                 let pad = self.controls.frame();
                 input.held |= pad.held;
@@ -231,6 +247,9 @@ impl<L: Loader> App<L> {
                 if let Some(error) = scene.error.take() {
                     self.stop(format!("{error:#}"));
                     return true;
+                }
+                if let (Some(request), Some(store)) = (scene.storage.take(), &mut self.store) {
+                    store.start(storage::job(vm, request));
                 }
                 self.dirty |= scene.follow(vm);
                 // The menus animate every frame they are drawn.
@@ -503,8 +522,12 @@ impl<L: Loader> App<L> {
                 ..
             } if self.scripts.missing == 0 => {
                 match Vm::new(&mut self.scripts, START_SCRIPT, self.seed) {
-                    Ok(vm) => {
+                    Ok(mut vm) => {
                         tracing::info!("game started");
+                        if let Some(store) = &self.store {
+                            vm.set_host_storage(true);
+                            vm.set_local_time(store.now());
+                        }
                         self.dirty = true;
                         let sound = self.sound.take().map(Sound::new);
                         let mut scene = Scene::new(loader, font, self.debug, sound);

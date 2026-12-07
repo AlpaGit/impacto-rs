@@ -11,15 +11,17 @@ use tracing_subscriber::filter::Targets;
 use tracing_subscriber::prelude::*;
 use winit::event_loop::EventLoop;
 
+use super::dir_store::DirStore;
 use super::{native, pack};
 use crate::app::App;
 use crate::assets::file::FileSource;
 use crate::assets::thread::ThreadLoader;
 use crate::render;
+use crate::storage::SaveStore;
 
 const USAGE: &str = "usage:
   sg0-app <USRDIR> [--capture <out.png> [--size <W>x<H>] [--next <N>] [--frames <F>]
-                   [--keys <FRAME>:<CODE>,...] [--wav <out.wav>]]
+                   [--keys <FRAME>:<CODE>,...] [--saves <DIR>] [--wav <out.wav>]]
   sg0-app pack <USRDIR> <OUT-DIR> [ARCHIVE...]   (web pack, see WEBPACK.md)";
 
 /// Ten minutes of game time.
@@ -39,6 +41,8 @@ struct Capture {
     /// Keys pressed at given frames (W3C codes, held for [`KEY_FRAMES`]): the title and the
     /// menus are played this way.
     keys: Vec<(u32, String)>,
+    /// Keep the save data in this folder rather than in memory.
+    saves: Option<PathBuf>,
 }
 
 /// Frames a key of `--keys` stays down.
@@ -74,6 +78,7 @@ pub fn main() -> Result<()> {
                     frames: None,
                     wav: None,
                     keys: Vec::new(),
+                    saves: None,
                 });
             }
             Some("--size") => {
@@ -93,6 +98,9 @@ pub fn main() -> Result<()> {
             }
             Some("--wav") => {
                 capture.as_mut().context(USAGE)?.wav = Some(PathBuf::from(value()?));
+            }
+            Some("--saves") => {
+                capture.as_mut().context(USAGE)?.saves = Some(PathBuf::from(value()?));
             }
             Some("--keys") => {
                 let list = value()?.into_string().map_err(|_| anyhow::anyhow!(USAGE))?;
@@ -118,9 +126,30 @@ pub fn main() -> Result<()> {
             let seed = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map_or(0, |t| t.subsec_nanos());
-            native::run(EventLoop::with_user_event().build()?, usrdir, hint, seed)
+            let saves = save_dir()?;
+            tracing::info!(path = %saves.display(), "save data");
+            native::run(
+                EventLoop::with_user_event().build()?,
+                usrdir,
+                saves,
+                hint,
+                seed,
+            )
         }
     }
+}
+
+/// Where the PC keeps the save data: the user's application data, never the game's folder.
+fn save_dir() -> Result<PathBuf> {
+    let base = if cfg!(windows) {
+        std::env::var_os("APPDATA").map(PathBuf::from)
+    } else {
+        std::env::var_os("XDG_DATA_HOME")
+            .map(PathBuf::from)
+            .or_else(|| std::env::var_os("HOME").map(|home| Path::new(&home).join(".local/share")))
+    };
+    let base = base.context("no folder for the save data (APPDATA, XDG_DATA_HOME or HOME)")?;
+    Ok(base.join("impacto-rs").join("sg0").join("save"))
 }
 
 fn init_logging() {
@@ -163,7 +192,12 @@ fn capture(usrdir: PathBuf, hint: String, capture: &Capture) -> Result<()> {
         }
         None => (None, None),
     };
-    let mut app = App::new(device, queue, format, loader, hint, 0, sound);
+    // Without --saves, the save data stays in memory: each capture starts from nothing.
+    let store = capture
+        .saves
+        .clone()
+        .map(|dir| Box::new(DirStore::new(dir)) as Box<dyn SaveStore>);
+    let mut app = App::new(device, queue, format, loader, hint, 0, sound, store);
     let mut lines = capture.next;
     let mut frames = 0u32;
     let mut since_click = 0u32;
