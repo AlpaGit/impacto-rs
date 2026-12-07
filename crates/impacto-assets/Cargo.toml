@@ -1,0 +1,17 @@
+[package]
+name = "impacto-assets"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Images, character sprites and audio of MAGES. engine titles, decoded from memory (no I/O)"
+
+[dependencies]
+png = "0.18.1"
+# Ogg demuxer and Vorbis decoder only. Measured on a 3.5-minute SG0 track: 156 ms with the
+# crates' own FFT, 209 ms with the `opt-simd` feature (rustfft), 672 ms with lewton.
+symphonia-codec-vorbis = "0.6.1"
+symphonia-core = "0.6.1"
+symphonia-format-ogg = "0.6.1"
+thiserror.workspace = true
+tracing = "0.1.44"
