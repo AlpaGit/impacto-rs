@@ -195,6 +195,12 @@ pub fn glyph_width(glyph: u16) -> u32 {
     }
 }
 
+/// Colour `index` of the game's text colour table (its colour, not its shadow); white for
+/// an index past the table, which the game would read out of bounds.
+pub(crate) fn color(index: u8) -> u32 {
+    COLORS.get(usize::from(index)).map_or(0xFF_FFFF, |c| c[0])
+}
+
 /// A glyph's table width and its advance at `size`.
 fn metrics(glyph: u16, size: u32) -> (u32, u32) {
     let w = glyph_width(glyph);

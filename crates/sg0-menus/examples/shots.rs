@@ -34,6 +34,7 @@ impl From<RgbaImage> for Tex {
 }
 use impacto_io::MpkArchive;
 use impacto_vm::{Script, Text};
+use sg0_menus::backlog::{Backlog, BacklogData, BacklogGlyph, LineVoice};
 use sg0_menus::draw::Blend;
 use sg0_menus::input::{ACCEPT, DOWN};
 use sg0_menus::options::{Config, OptionsMenu};
@@ -262,7 +263,104 @@ fn main() -> Result<()> {
     menu.draw(&vars, &mut list);
     options.draw(&vars, &config, &mut list);
     shots.save("options-changing-page", &list)?;
+
+    // The backlog, with the first lines of SG0_A01_02.scx laid out simply.
+    let story = load_script(usrdir, "SG0_A01_02.scx")?;
+    let lines = Lines::lay_out(&story, 40);
+    let mut backlog = Backlog::default();
+    backlog.open(&lines);
+    vars.set_work(sg0_menus::backlog::SW_BACKLOGALPHA, 256);
+    for frame in 0..3 {
+        let mut input = MenuInput::default();
+        if frame == 1 {
+            input.repeated = sg0_menus::input::UP;
+        }
+        backlog.update(&vars, &config, &mut input, list.hits(), &lines);
+        list.clear();
+        menu.draw(&vars, &mut list);
+        backlog.draw(&vars, &lines, &mut list);
+    }
+    shots.save("backlog", &list)?;
     Ok(())
+}
+
+/// Lines of a script laid out at size 28, wrapped at 900 units: a stand-in for the
+/// message window's own layout, enough to look at the backlog.
+struct Lines {
+    glyphs: Vec<Vec<BacklogGlyph>>,
+    heights: Vec<i32>,
+}
+
+impl Lines {
+    fn lay_out(script: &Script, count: u16) -> Self {
+        let (mut glyphs, mut heights) = (Vec::new(), Vec::new());
+        for index in 0..count {
+            let Some(at) = script.string(index) else {
+                break;
+            };
+            let text = Text::new(&script.bytes()[at as usize..]);
+            let (mut line, mut x, mut y) = (Vec::new(), 0i32, 0i32);
+            for token in text.tokens() {
+                match token {
+                    Ok(impacto_vm::text::Token::NameStart) => line.push(BacklogGlyph::Marker(1)),
+                    Ok(impacto_vm::text::Token::LineStart) => {
+                        line.push(BacklogGlyph::Marker(2));
+                        x = 0;
+                        y += 32;
+                    }
+                    Ok(impacto_vm::text::Token::Glyph(code)) => {
+                        let w = sg0_menus::text::glyph_width(code);
+                        let advance = ((w * 28) >> 5) as i32;
+                        if x + advance > 900 {
+                            x = 0;
+                            y += 32;
+                        }
+                        line.push(BacklogGlyph::Glyph {
+                            code,
+                            x: x as i16,
+                            y: y as i16,
+                            src: [w as u8, 30],
+                            size: [advance as u8, 28],
+                            color: 0,
+                        });
+                        x += advance;
+                    }
+                    _ => {}
+                }
+            }
+            heights.push(y + 30);
+            glyphs.push(line);
+        }
+        Self { glyphs, heights }
+    }
+}
+
+impl BacklogData for Lines {
+    fn len(&self) -> usize {
+        self.glyphs.len()
+    }
+    fn height(&self, i: usize) -> i32 {
+        self.heights[i]
+    }
+    fn glyph_count(&self, i: usize) -> usize {
+        self.glyphs[i].len()
+    }
+    fn glyph(&self, i: usize, g: usize) -> BacklogGlyph {
+        self.glyphs[i][g]
+    }
+    fn voice(&self, i: usize) -> Option<LineVoice> {
+        let named = self.glyphs[i].first() == Some(&BacklogGlyph::Marker(1));
+        named.then_some(LineVoice {
+            voice: 0,
+            character: 0,
+        })
+    }
+    fn jump(&self, _: usize) -> u32 {
+        0
+    }
+    fn gap(&self) -> i32 {
+        12
+    }
 }
 
 /// Save slots in memory.
@@ -521,6 +619,33 @@ impl Canvas {
                     [t[0] * tint[0], t[1] * tint[1], t[2] * tint[2], t[3] * f]
                 });
             }
+            DrawCmd::Faded {
+                surface,
+                src,
+                dst,
+                mask,
+                mask_src,
+                color,
+                alpha,
+            } => {
+                let (img, m) = (tex(surface)?, tex(mask)?);
+                let (tint, a) = (rgb(color), sg0_menus::draw::opacity(alpha));
+                self.fill_rect(dst, Blend::Alpha, |px, py| {
+                    let (fx, fy) = ((px - dst.x) / dst.w, (py - dst.y) / dst.h);
+                    let t = sample(img, src.x + fx * src.w, src.y + fy * src.h);
+                    let ma = sample(
+                        m,
+                        mask_src.x + fx * mask_src.w,
+                        mask_src.y + fy * mask_src.h,
+                    )[3];
+                    [
+                        t[0] * tint[0],
+                        t[1] * tint[1],
+                        t[2] * tint[2],
+                        t[3] * a * ma,
+                    ]
+                });
+            }
             DrawCmd::Fill { dst, color, alpha } => {
                 let (c, a) = (rgb(color), sg0_menus::draw::opacity(alpha));
                 self.fill_rect(dst, Blend::Alpha, |_, _| [c[0], c[1], c[2], a]);
@@ -586,7 +711,7 @@ fn read(mpk: &mut Archive, name: &str) -> Result<Vec<u8>> {
 fn load_textures(usrdir: &Path) -> Result<HashMap<Surface, Tex>> {
     let mut mpk = open(usrdir, "system.mpk")?;
     let mut textures = HashMap::new();
-    for slot in [4, 5, 6, 7, 76, 77, 80, 96, 153, 155, 157, 159] {
+    for slot in [4, 5, 6, 7, 76, 77, 80, 96, 153, 154, 155, 157, 159] {
         let surface = Surface(slot);
         let name = surface.system_file().ok_or("unnamed slot")?;
         let data = read(&mut mpk, name)?;

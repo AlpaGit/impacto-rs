@@ -39,6 +39,7 @@ impl Surface {
     pub const FONT_B: Self = Self(77);
     pub const DATA01: Self = Self(80);
     pub const MENUCHIP: Self = Self(96);
+    pub const BACKLOG: Self = Self(154);
     pub const CONFIG: Self = Self(153);
     pub const GSYSMES: Self = Self(141);
     pub const SYSM_SAVEMENU: Self = Self(155);
@@ -162,6 +163,18 @@ pub enum DrawCmd {
         level: i32,
         range: i32,
         blend: Blend,
+    },
+    /// `src` of `surface` stretched onto `dst`, its opacity multiplied by the alpha of
+    /// `mask_src` of `mask` stretched over the same rectangle (`Game.exe` 0x449180 and
+    /// 0x44CDA0): the backlog fades its text near the edges of its list this way.
+    Faded {
+        surface: Surface,
+        src: Rect,
+        dst: Rect,
+        mask: Surface,
+        mask_src: Rect,
+        color: u32,
+        alpha: Alpha,
     },
     /// A plain rectangle (`Game.exe` 0x448D40).
     Fill {

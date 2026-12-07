@@ -18,6 +18,7 @@
 //! The menus so far: [`title::TitleMenu`], [`sysmes::SysMes`] (message boxes) and
 //! [`sysmenu::SystemMenu`].
 
+pub mod backlog;
 pub mod draw;
 pub mod emblem;
 pub mod input;
