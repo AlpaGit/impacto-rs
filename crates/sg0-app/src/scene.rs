@@ -330,14 +330,12 @@ impl<L: Loader> Scene<L> {
             self.revealed = self.line.len();
             return true;
         }
-        if self.line_waits || self.message_waits {
-            self.next.advance = true;
-            self.line_waits = false;
-            self.message_waits = false;
-        } else {
-            // Nothing to read: the button may skip what plays (logos, title).
-            self.next.pressed |= pad::A;
-        }
+        // The button is both the pad's A and the message input, as in Game.exe; the VM decides
+        // what it ends: a line, a key wait (flag 1205), a logo.
+        self.next.advance = true;
+        self.next.pressed |= pad::A;
+        self.line_waits = false;
+        self.message_waits = false;
         false
     }
 
