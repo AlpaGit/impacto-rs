@@ -757,3 +757,13 @@ fn the_draw_list_keeps_shown_threads_of_shown_groups_by_priority() {
         .collect();
     assert_eq!(order, [(10, 3, 0xFF_0000), (30, 1, 0)]);
 }
+
+#[test]
+fn rand_draws_the_c_runtimes_sequence() {
+    let mut a = Asm::default();
+    a.label();
+    a.ins(0x00, 0x06, &[]);
+    let mut run = Run::new(vec![(6, a.script(&[]))]);
+    // srand(1) then rand(), as the Microsoft C runtime gives them.
+    assert_eq!([0; 3].map(|_| run.vm.rand()), [41, 18467, 6334]);
+}

@@ -553,6 +553,20 @@ impl Vm {
         self.globals.get(index).copied()
     }
 
+    /// The next number of the C runtime's `rand()` the scripts' `$Rand` draws from
+    /// (`Game.exe` 0x4F173B, 15 bits); the screens draw from the same sequence (the title's
+    /// flicker).
+    pub fn rand(&mut self) -> u32 {
+        msvc_rand(&mut self.rng)
+    }
+
+    /// The frame's input as the instructions read it. A native screen clears what it acted
+    /// on, as the game zeroes pressed and repeat (0x45C477), so that the scripts after it
+    /// in the frame do not act again.
+    pub fn input_mut(&mut self) -> &mut Input {
+        &mut self.input
+    }
+
     /// Writes a word of script memory; false out of range.
     pub fn put_global(&mut self, index: usize, value: i32) -> bool {
         self.globals.get_mut(index).map(|w| *w = value).is_some()
@@ -1111,12 +1125,16 @@ impl expr::Env for Env<'_> {
             .ok_or(ExprError::BadData { address, index })
     }
 
-    /// The Microsoft C runtime's `rand()`, which `$Rand` calls (`Game.exe` 0x4F173B);
-    /// impacto calls the host's. The game seeds it itself.
+    /// impacto calls the host's random numbers; the game its C runtime's, shared.
     fn random15(&mut self) -> u32 {
-        *self.rng = self.rng.wrapping_mul(214_013).wrapping_add(2_531_011);
-        *self.rng >> 16 & 0x7FFF
+        msvc_rand(self.rng)
     }
+}
+
+/// The Microsoft C runtime's `rand()` (`Game.exe` 0x4F173B): 15 bits.
+fn msvc_rand(state: &mut u32) -> u32 {
+    *state = state.wrapping_mul(214_013).wrapping_add(2_531_011);
+    *state >> 16 & 0x7FFF
 }
 
 /// Reads the operands of an instruction in order, as impacto's `Pop*` macros do.
