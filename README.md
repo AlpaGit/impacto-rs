@@ -64,6 +64,14 @@ commenté dans le code (« impacto fait X ; le jeu fait Y, vérifié sur … »)
   Bonus : là où le jeu boucle sans fin (lecture aléatoire quand un seul morceau a été entendu)
   le morceau est rejoué ; les octets « morceau entendu » que le jeu recopie dans les données
   système avant de les lire sont lus à travers la même correspondance, sans les écrire.
+- **Vidéos** (`sg0-movies`), relues dans `Game.exe` (0x47DB70, 0x4B23F0) : un numéro de
+  vidéo désigne une entrée de la table du jeu (0xDCF998, 38 places dont 33 occupées), pas
+  le n-ième fichier du dossier ; une place vide ne joue rien. Les images que voient les
+  scripts sont comptées comme le jeu les compte : en millisecondes avec une fréquence
+  entière (29,97 images/s y valent 29), ramenées à 30 images/s ; la dernière image n'est
+  jamais montrée. Le volume suit le réglage des vidéos (la moitié du niveau du fichier par
+  défaut). Trois vidéos ont une couche alpha et bouclent par-dessus la scène ; elles gardent
+  leur transparence, rangée sous l'image dans le MP4.
 
 ## Compiler
 
@@ -73,6 +81,24 @@ Sous Windows (Git Bash), passer par `./x.sh`, qui donne à cargo l'éditeur de l
 ./x.sh test --workspace
 ./x.sh build --release
 ```
+
+### Convertir les vidéos
+
+FFmpeg ne sait pas décoder la vidéo Bink 2 : `sg0-movie-convert` charge le décodeur du jeu
+(`bink2w32_sg0fr.dll`, sinon `bink2w32.dll`, pris dans le dossier du jeu et jamais copié),
+lui fait décoder chaque image et la passe directement à FFmpeg, qui encode en H.264 sur le
+processeur (libx264) et reprend le son du `.bk2`. Le décodeur est en 32 bits, l'outil aussi :
+
+```sh
+./x.sh build --release --target i686-pc-windows-msvc -p sg0-movie-convert
+target/i686-pc-windows-msvc/release/sg0-movie-convert "<dossier du jeu>" <paquet> [intro op...]
+```
+
+Les vidéos entrent dans le paquet web comme l'archive `movie` (voir `sg0-movies`) ; une
+vidéo déjà convertie est gardée, sauf avec `--force`. Mesuré : les 33 vidéos en 10 min 38 s
+(libx264 sur 8 fils, de 11 à 108 images/s), 1,28 Go dans le paquet, le convertisseur restant
+à 24 Mo de mémoire. Le débit est plafonné à 25 Mbit/s : le bruit télévisé de `imv006` en
+demanderait 112, trop pour un téléphone, pour une image qui ne change pas à l'œil.
 
 ## Outil `sg0`
 
@@ -92,7 +118,7 @@ sg0 verify  <USRDIR>                           # décompresse tout et vérifie l
 | `system.mpk` | 30 + 1 | interface et polices en DDS (DXT1, DXT5), `wavtable.dat` |
 | `bgm.mpk`, `se.mpk`, `voice.mpk` | 73, 299, 14 847 | audio Ogg Vorbis |
 | `shader.mpk`, `mgsshader.mpk` | 119, 29 | shaders Cg pour Direct3D 9 : inutilisables, à réécrire |
-| `movie/` | 33 | vidéos Bink 2 (`.bk2`) : à convertir sur PC |
+| `movie/` | 33 | vidéos Bink 2 (`.bk2`), converties en MP4 par `sg0-movie-convert` |
 
 ## Feuille de route
 
@@ -116,7 +142,9 @@ sg0 verify  <USRDIR>                           # décompresse tout et vérifie l
    téléphone en cours (combinés, accueil, contacts, messages RINE). `cargo run --release -p sg0-menus
    --example shots -- <USRDIR> <dossier>` les dessine en PNG sans fenêtre.
 7. **Android** : APK arm64 (`cargo-ndk`), commandes tactiles, données dans le stockage de l'appli.
-8. **Vidéos** : conversion des `.bk2` en un format libre, puis lecture.
+8. **Vidéos** : conversion des `.bk2` en MP4 (H.264, AAC) faite, avec le décodeur du jeu ;
+   table des vidéos, modes et comptage des images du jeu dans `sg0-movies`. Reste la
+   lecture dans `sg0-app`.
 
 ## Licence
 

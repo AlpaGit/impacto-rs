@@ -29,6 +29,7 @@ MIME = {
     ".json": "application/json",
     ".html": "text/html; charset=utf-8",
     ".css": "text/css",
+    ".mp4": "video/mp4",
 }
 LIVE_TAG = b'<script src="/__live.js"></script>'
 
@@ -177,6 +178,29 @@ def watch(args, state):
         time.sleep(args.interval)
 
 
+def byte_range(header, size):
+    """The (first, last) bytes a single `Range: bytes=...` asks for, or None to send the whole
+    file (no header, another unit, several ranges). Raises ValueError when no byte of the file
+    is in the range."""
+    unit, _, spec = (header or "").partition("=")
+    if unit.strip() != "bytes" or "," in spec:
+        return None
+    first, sep, last = spec.strip().partition("-")
+    if not sep or not (first or last):
+        return None
+    try:
+        if first:
+            first = int(first)
+            last = min(int(last), size - 1) if last else size - 1
+        else:  # the last N bytes
+            first, last = max(size - int(last), 0), size - 1
+    except ValueError:
+        return None
+    if first < 0 or first > last:
+        raise ValueError(header)
+    return first, last
+
+
 def make_handler(args, state):
     class Handler(BaseHTTPRequestHandler):
         server_version = "impacto-live"
@@ -215,8 +239,10 @@ def make_handler(args, state):
             except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
                 pass
 
-        def common_headers(self, mime, length, immutable, gzip=False):
+        def common_headers(self, mime, length, immutable, gzip=False, ranges=False):
             self.send_header("Content-Type", mime)
+            if ranges:
+                self.send_header("Accept-Ranges", "bytes")
             if gzip:
                 self.send_header("Content-Encoding", "gzip")
                 self.send_header("Vary", "Accept-Encoding")
@@ -249,10 +275,36 @@ def make_handler(args, state):
             packed = target.with_name(target.name + ".gz")
             gzip = gzip_copy and "gzip" in self.headers.get("Accept-Encoding", "") and packed.is_file()
             source = packed if gzip else target
-            self.send_response(200)
-            self.common_headers(mime, source.stat().st_size, immutable, gzip)
+            size = source.stat().st_size
+            # Ranges let a <video> start anywhere and stream (the movies); a gzip copy is sent
+            # whole, its ranges would not be the entry's.
+            try:
+                span = None if gzip else byte_range(self.headers.get("Range"), size)
+            except ValueError:
+                self.send_response(416)
+                self.send_header("Content-Range", f"bytes */{size}")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            first, last = span or (0, size - 1)
+            if span:
+                self.send_response(206)
+                self.send_header("Content-Range", f"bytes {first}-{last}/{size}")
+            else:
+                self.send_response(200)
+            self.common_headers(mime, last - first + 1, immutable, gzip, ranges=not gzip)
             with open(source, "rb") as f:
-                shutil.copyfileobj(f, self.wfile, 1 << 20)
+                f.seek(first)
+                left = last - first + 1
+                try:
+                    while left > 0:
+                        chunk = f.read(min(left, 1 << 20))
+                        if not chunk:
+                            break
+                        self.wfile.write(chunk)
+                        left -= len(chunk)
+                except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+                    pass  # a <video> drops the requests it no longer needs while seeking
 
     return Handler
 

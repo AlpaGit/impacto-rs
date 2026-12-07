@@ -1,0 +1,12 @@
+[package]
+name = "sg0-movie-convert"
+version = "0.1.0"
+description = "Converts STEINS;GATE 0's Bink 2 movies into the web pack, with the game's own 32-bit decoder"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+sg0-movies = { path = "../sg0-movies" }
+xxhash-rust = { version = "0.8", features = ["xxh3"] }

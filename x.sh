@@ -15,6 +15,19 @@ MINGW* | MSYS* | CYGWIN*)
 	LIB="$(win "$msvc/lib/x64");$(win "$kits/Lib/$sdk_version/ucrt/x64");$(win "$kits/Lib/$sdk_version/um/x64")"
 	INCLUDE="$(win "$msvc/include");$(win "$kits/Include/$sdk_version/ucrt");$(win "$kits/Include/$sdk_version/um");$(win "$kits/Include/$sdk_version/shared")"
 	export CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER LIB INCLUDE
+	# The movie converter is 32-bit (it loads the game's 32-bit Bink DLL). For an i686 build,
+	# the x86 library folders go to that target's link only: LIB stays x64 for the host's
+	# build scripts (link.exe does not skip a library of the other architecture). Encoded
+	# flags are separated by 0x1F, so the folders may hold spaces; with --target they do not
+	# reach build scripts.
+	case " $* " in
+	*" --target i686-pc-windows-msvc "* | *" --target=i686-pc-windows-msvc "*)
+		CARGO_TARGET_I686_PC_WINDOWS_MSVC_LINKER="$(win "$msvc/bin/Hostx64/x86/link.exe")"
+		sep="$(printf '\037')"
+		CARGO_ENCODED_RUSTFLAGS="-Clink-arg=/LIBPATH:$(win "$msvc/lib/x86")$sep-Clink-arg=/LIBPATH:$(win "$kits/Lib/$sdk_version/ucrt/x86")$sep-Clink-arg=/LIBPATH:$(win "$kits/Lib/$sdk_version/um/x86")"
+		export CARGO_TARGET_I686_PC_WINDOWS_MSVC_LINKER CARGO_ENCODED_RUSTFLAGS
+		;;
+	esac
 	;;
 esac
 

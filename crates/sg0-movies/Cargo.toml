@@ -1,0 +1,9 @@
+[package]
+name = "sg0-movies"
+version = "0.1.0"
+description = "STEINS;GATE 0's movies as Game.exe plays them: id table, play modes, frame counting, volume"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]

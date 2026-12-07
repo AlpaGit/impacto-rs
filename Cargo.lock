@@ -1849,6 +1849,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "sg0-movie-convert"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "sg0-movies",
+ "xxhash-rust",
+]
+
+[[package]]
+name = "sg0-movies"
+version = "0.1.0"
+
+[[package]]
 name = "sg0-script"
 version = "0.1.0"
 dependencies = [
