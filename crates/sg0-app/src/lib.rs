@@ -13,4 +13,5 @@ mod layout;
 pub mod platform;
 mod render;
 mod scene;
+mod sound;
 mod text;

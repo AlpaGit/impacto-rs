@@ -37,11 +37,20 @@ pub fn run(event_loop: EventLoop<Loaded>, usrdir: PathBuf, hint: String, seed: u
         // Fails only once the event loop is gone, when results no longer matter.
         let _ = proxy.send_event(loaded);
     })?;
+    // The game plays silent rather than not at all without a sound device.
+    let (output, sound) = match sg0_audio::Output::start() {
+        Ok((output, controller)) => (Some(output), Some(controller)),
+        Err(error) => {
+            tracing::warn!(%error, "no sound");
+            (None, None)
+        }
+    };
     let mut shell = Shell {
         instance: wgpu::Instance::new(
             wgpu::InstanceDescriptor::new_without_display_handle_from_env(),
         ),
-        pending: Some((loader, hint, seed)),
+        _output: output,
+        pending: Some((loader, hint, seed, sound)),
         window: None,
         clock: None,
         cursor: (0.0, 0.0),
@@ -56,8 +65,10 @@ pub fn run(event_loop: EventLoop<Loaded>, usrdir: PathBuf, hint: String, seed: u
 
 struct Shell {
     instance: wgpu::Instance,
+    /// Plays while it lives; kept on the event loop's thread, which created it.
+    _output: Option<sg0_audio::Output>,
     /// Handed to the app when the first window gives us a GPU.
-    pending: Option<(ThreadLoader, String, u32)>,
+    pending: Option<(ThreadLoader, String, u32, Option<sg0_audio::Controller>)>,
     /// When the game's frame 0 was, and how many frames ran since; `None` while in the
     /// background, so that coming back does not try to catch up.
     clock: Option<(Instant, u64)>,
@@ -97,9 +108,9 @@ impl Shell {
                 let format =
                     render::pick_surface_format(&surface.get_capabilities(&adapter).formats)
                         .context("the GPU cannot draw to this window")?;
-                let (loader, hint, seed) =
+                let (loader, hint, seed, sound) =
                     self.pending.take().context("the app was started twice")?;
-                let app = App::new(device, queue, format, loader, hint, seed);
+                let app = App::new(device, queue, format, loader, hint, seed, sound);
                 (&*self.app.insert(app), *self.format.insert(format))
             }
         };
@@ -248,6 +259,8 @@ impl ApplicationHandler<Loaded> for Shell {
         self.surface = None;
         // The game pauses in the background, as on the original.
         self.clock = None;
+        // TEMP: pause the sound output here and play it again in `resumed` (waits for: a
+        // pause on `sg0_audio::Output`, whose stream is private).
     }
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {

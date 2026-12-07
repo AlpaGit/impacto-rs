@@ -40,18 +40,24 @@ pub struct Archive(pub &'static str);
 
 impl Archive {
     pub const BG: Self = Self("bg");
+    pub const BGM: Self = Self("bgm");
     pub const CHARA: Self = Self("chara");
     pub const MASK: Self = Self("mask");
     pub const SCRIPT: Self = Self("script");
+    pub const SE: Self = Self("se");
     pub const SYSTEM: Self = Self("system");
+    pub const VOICE: Self = Self("voice");
 
     /// Archives the engine knows; a source maps other names to nothing.
-    pub const KNOWN: [Self; 5] = [
+    pub const KNOWN: [Self; 8] = [
         Self::BG,
+        Self::BGM,
         Self::CHARA,
         Self::MASK,
         Self::SCRIPT,
+        Self::SE,
         Self::SYSTEM,
+        Self::VOICE,
     ];
 
     pub fn from_name(name: &str) -> Option<Self> {

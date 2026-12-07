@@ -100,5 +100,5 @@ rm -rf "$out/pkg"
 "$wasm_opt" -O3 --enable-bulk-memory --enable-mutable-globals --enable-sign-ext \
 	--enable-nontrapping-float-to-int --enable-reference-types --enable-multivalue \
 	-o "$out/pkg/sg0_app_bg.wasm" "$out/pkg/sg0_app_bg.wasm"
-cp web/index.html web/main.js web/worker.js web/sw.js "$out/"
+cp web/index.html web/main.js web/worker.js web/sw.js crates/sg0-audio/web/sg0-audio-worklet.js "$out/"
 echo "built $out ($(wc -c <"$out/pkg/sg0_app_bg.wasm") bytes of wasm)"

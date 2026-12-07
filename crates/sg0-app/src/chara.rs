@@ -83,8 +83,8 @@ pub struct Params {
 }
 
 impl Params {
-    /// Reads slot `slot`'s record.
-    pub fn read(vm: &Vm, slot: usize) -> Self {
+    /// Reads slot `slot`'s record; `lips` are the lip levels of the three voice channels.
+    pub fn read(vm: &Vm, slot: usize, lips: [u8; 3]) -> Self {
         // Every index here is a constant below `vars::GLOBALS`, so the reads always answer.
         let w = |i: usize| vm.global(i + vars::CHA_STRUCT * slot).unwrap_or(0);
         let ofs = |i: usize| {
@@ -125,8 +125,8 @@ impl Params {
             ex: w(word::EX),
             fade_count: w(word::FADECT),
             fade_type: w(word::FADETYPE),
-            eye: auto_frame(w(word::ANIME_EYE)),
-            mouth: auto_frame(w(word::ANIME_MOUTH)),
+            eye: eye_frame(w(word::ANIME_EYE)),
+            mouth: mouth_frame(vm, slot, w(word::ANIME_MOUTH), lips),
             afterimages,
         }
     }
@@ -162,14 +162,33 @@ impl Params {
     }
 }
 
-/// An animation frame the scripts set, or the engine's own for [`AUTO_FRAME`].
-///
-/// Eyes: `Game.exe` blinks by itself (0x43B540), but SG0's layouts have no eye states (kinds
-/// `0x3` and `0x6`), so the frame changes nothing and 0 is drawn.
-// TEMP: mouths follow the voice playing on the channels `SF_CHAANIME` and
-// `SW_ANIME0CHANO` name (`Game.exe` 0x43B540); closed until then (waits for: voice playback).
-fn auto_frame(frame: i32) -> i32 {
+/// The eye frame the scripts set, or the engine's own for [`AUTO_FRAME`]: `Game.exe` blinks
+/// by itself (0x43B540), but SG0's layouts have no eye states (kinds `0x3` and `0x6`), so
+/// the frame changes nothing and 0 is drawn.
+fn eye_frame(frame: i32) -> i32 {
     if frame == AUTO_FRAME { 0 } else { frame }
+}
+
+/// `SF_CHAANIME` + n: voice channel n moves the mouths of the characters in the mask
+/// `SW_ANIME0CHANO` + n (bit `slot`).
+const SF_CHAANIME: usize = 1213;
+const SW_ANIME0CHANO: usize = 2100;
+
+/// The mouth frame the scripts set, or for [`AUTO_FRAME`] the lip level of the first voice
+/// channel that animates this character (`Game.exe` 0x43B540), `lips[n]` for channel n.
+// TEMP: when the player turned voices off, `Game.exe` flaps the mouths from its table at
+// 0x5C7FC0 instead (waits for: the sg0-menus config wired into sg0-app).
+fn mouth_frame(vm: &Vm, slot: usize, frame: i32, lips: [u8; 3]) -> i32 {
+    if frame != AUTO_FRAME {
+        return frame;
+    }
+    (0..3)
+        .find(|&n| {
+            // Constants below `vars::FLAGS` and `vars::GLOBALS`: the reads always answer.
+            vm.flag(SF_CHAANIME + n).unwrap_or(false)
+                && vm.global(SW_ANIME0CHANO + n).unwrap_or(0) & (1 << slot) != 0
+        })
+        .map_or(0, |n| i32::from(lips[n]))
 }
 
 /// The pass a state of the layout is drawn in, or `None` when the expression does not use it

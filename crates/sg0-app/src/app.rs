@@ -13,6 +13,7 @@ use crate::font::{self, Font, Sheet};
 use crate::layout;
 use crate::render::{Filter, QuadBatch, Renderer, TextureId};
 use crate::scene::{Scene, TEXTBOX};
+use crate::sound::Sound;
 use crate::text;
 
 /// Quads of a typical frame; the batch grows if a scene needs more.
@@ -24,6 +25,8 @@ const MAX_CATCH_UP: u32 = 8;
 const FONT_SHEETS: [&str; 2] = ["font_a.dds", "font_b.dds"];
 const FONT_A_HEIGHT: u32 = 4096;
 const WINDOW_SHEET: &str = "meswin.dds";
+/// The lip-sync levels of every voice, in `system.mpk`.
+const WAVTABLE: &str = "wavtable.dat";
 
 /// Every script of `script.mpk`, read before the VM starts: the VM reads scripts
 /// synchronously, while sources answer later. 5.6 MB for SG0.
@@ -62,6 +65,8 @@ struct Startup {
     /// The font once both sheets are on the GPU.
     font: Option<Font>,
     textbox: Option<TextureId>,
+    /// `wavtable.dat`, read once the game runs.
+    wavtable: Option<FileId>,
 }
 
 struct Running<L> {
@@ -86,13 +91,15 @@ pub struct App<L> {
     /// Shown under errors about missing data: where this platform expects it.
     hint: String,
     seed: u32,
+    /// The sound output's controls, handed to the scene when the game starts.
+    sound: Option<sg0_audio::Controller>,
     dirty: bool,
 }
 
 impl<L: Loader> App<L> {
     /// `target` is the format of the surfaces [`Self::render`] will draw to; `hint` tells the
     /// user where the game data should be if it is missing; `seed` drives the scripts'
-    /// random numbers.
+    /// random numbers; `sound` plays the game's sound (`None`: silent).
     pub fn new(
         device: wgpu::Device,
         queue: wgpu::Queue,
@@ -100,6 +107,7 @@ impl<L: Loader> App<L> {
         mut loader: L,
         hint: String,
         seed: u32,
+        sound: Option<sg0_audio::Controller>,
     ) -> Self {
         let mut renderer = Renderer::new(device, queue, target);
         let debug = text::Font {
@@ -118,6 +126,7 @@ impl<L: Loader> App<L> {
             sheet: None,
             font: None,
             textbox: None,
+            wavtable: None,
         };
         let mut app = Self {
             renderer,
@@ -127,6 +136,7 @@ impl<L: Loader> App<L> {
             scripts: Scripts::default(),
             hint,
             seed,
+            sound,
             dirty: true,
         };
         app.compose();
@@ -296,6 +306,16 @@ impl<L: Loader> App<L> {
                         self.dirty |= scene.chara(sprite);
                         scene.loader.recycle(sheet.rgba);
                     }
+                    (Request::Bytes(Archive::SYSTEM, _), Asset::Bytes(bytes)) => {
+                        if let Some(sound) = &mut scene.sound {
+                            sound.set_table(bytes);
+                        }
+                    }
+                    (Request::Bytes(archive, id), Asset::Bytes(bytes)) => {
+                        if let Some(sound) = &mut scene.sound {
+                            sound.loaded(archive, id.0, bytes);
+                        }
+                    }
                     (request, _) => tracing::warn!(?request, "unexpected answer"),
                 }
                 self.state = Some(State::Running(game));
@@ -317,6 +337,11 @@ impl<L: Loader> App<L> {
                     }
                     Request::Png(_, id) => scene.picture_failed(id.0 as i32),
                     Request::Chara(id) => scene.chara_failed(id.0 as i32),
+                    Request::Bytes(archive, id) => {
+                        if let Some(sound) = &mut scene.sound {
+                            sound.failed(archive, id.0);
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -362,6 +387,7 @@ impl<L: Loader> App<L> {
                     find(WINDOW_SHEET),
                 ) {
                     (Some(a), Some(b), Some(window)) => {
+                        startup.wavtable = find(WAVTABLE);
                         loader.request(Request::FontSheet(Archive::SYSTEM, a, 0));
                         loader.request(Request::FontSheet(Archive::SYSTEM, b, FONT_A_HEIGHT));
                         loader.request(Request::DdsCrop(Archive::SYSTEM, window, TEXTBOX));
@@ -411,10 +437,13 @@ impl<L: Loader> App<L> {
                     Ok(vm) => {
                         tracing::info!("game started");
                         self.dirty = true;
-                        State::Running(Box::new(Running {
-                            scene: Scene::new(loader, font, self.debug, textbox),
-                            vm,
-                        }))
+                        let sound = self.sound.take().map(Sound::new);
+                        let mut scene = Scene::new(loader, font, self.debug, textbox, sound);
+                        if let (Some(_), Some(id)) = (&scene.sound, startup.wavtable) {
+                            scene.loader.request(Request::Bytes(Archive::SYSTEM, id));
+                            scene.pending += 1;
+                        }
+                        State::Running(Box::new(Running { scene, vm }))
                     }
                     Err(error) => State::Message(format!("Erreur de script : {error}")),
                 }

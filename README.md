@@ -101,7 +101,9 @@ sg0 verify  <USRDIR>                           # décompresse tout et vérifie l
 4. **Son** : fait (`sg0-audio`) : mixeur sans allocation ni verrou dans le rappel audio,
    décodage en flux sur un fil à part (seul l'Ogg compressé reste en mémoire), boucles
    `LOOPSTART` à l'échantillon près, rééchantillonnage cubique ; sortie WASAPI (PC), AAudio
-   (Android), `AudioWorklet` sur le web. Reste à le brancher dans `sg0-app`.
+   (Android), `AudioWorklet` sur le web. Branché dans `sg0-app` : musique, effets, voix des
+   répliques et bouches qui suivent `wavtable.dat` ; sur le web, le son démarre au premier
+   clic ou à la première touche.
 5. **Rendu 2D** avec wgpu (Vulkan sur Android, Direct3D 12 ou Vulkan sur PC), fenêtre et
    entrées avec winit.
 6. **Interface de SG0** : boîte de dialogue, historique, sauvegardes, menus, téléphone.

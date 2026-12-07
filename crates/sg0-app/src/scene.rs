@@ -10,6 +10,7 @@ use crate::chara::{self, Character, Loading, Params, Sprite};
 use crate::font::{Font, Placed, Style};
 use crate::layout::{DESIGN_HEIGHT, DESIGN_WIDTH};
 use crate::render::{Blend, Fade, Quad, QuadBatch, TextureId};
+use crate::sound::Sound;
 use crate::text;
 
 /// 1280x720 script units to design pixels.
@@ -113,6 +114,8 @@ pub struct Scene<L> {
     characters: [Character; chara::SLOTS],
     /// By `mask.mpk` id; grows to the largest one used.
     masks: Vec<Mask>,
+    /// `None` without an audio output (offline capture, no device).
+    pub sound: Option<Sound>,
     /// Frames of the window's fade done: 0 hidden, [`WINDOW_FADE`] fully shown.
     window: u16,
     window_open: bool,
@@ -136,7 +139,13 @@ pub struct Scene<L> {
 }
 
 impl<L: Loader> Scene<L> {
-    pub fn new(loader: L, font: Font, debug: text::Font, textbox: TextureId) -> Self {
+    pub fn new(
+        loader: L,
+        font: Font,
+        debug: text::Font,
+        textbox: TextureId,
+        sound: Option<Sound>,
+    ) -> Self {
         Self {
             loader,
             font,
@@ -145,6 +154,7 @@ impl<L: Loader> Scene<L> {
             layers: Default::default(),
             characters: Default::default(),
             masks: Vec::new(),
+            sound,
             window: 0,
             window_open: false,
             // Sized once for the longest lines.
@@ -169,6 +179,13 @@ impl<L: Loader> Scene<L> {
 
     /// Reacts to an event of the VM.
     pub fn handle(&mut self, event: VmEvent<'_>) {
+        if let Some(sound) = &mut self.sound {
+            let (loader, pending) = (&mut self.loader, &mut self.pending);
+            sound.handle(&event, |request| {
+                *pending += 1;
+                loader.request(request);
+            });
+        }
         match event {
             VmEvent::Line(line) => {
                 let (name, body) = line.text.split_name().unwrap_or((None, line.text));
@@ -409,8 +426,15 @@ impl<L: Loader> Scene<L> {
         // `Game.exe` 0x43F790 skips every character while this flag and this bit are set.
         let hidden = vm.flag(vars::SF_UIHIDDEN).unwrap_or(false)
             && vm.global(vars::SW_GAMESTATE).unwrap_or(0) & 2 != 0;
+        let lips = match &mut self.sound {
+            Some(sound) => {
+                sound.follow(vm);
+                [0, 1, 2].map(|n| sound.lip_level(n))
+            }
+            None => [0; 3],
+        };
         for (slot, character) in self.characters.iter_mut().enumerate() {
-            let mut params = Params::read(vm, slot);
+            let mut params = Params::read(vm, slot, lips);
             params.shown &= !hidden;
             if character.params != params {
                 tracing::debug!(slot, ?params, "character");

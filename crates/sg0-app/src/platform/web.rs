@@ -22,6 +22,12 @@ use crate::assets::range::{RangeRead, RangeSource};
 use crate::assets::{Archive, EntryInfo, FileId, Loaded, Loader, Request, RgbaImage, Source};
 use crate::render;
 
+/// The rate the sound is mixed at; the page opens its `AudioContext` at it (`web/main.js`),
+/// and the browser converts to the device's.
+const AUDIO_RATE: u32 = 48_000;
+/// The largest block of sound frames rendered at once (the worklet asks for about 4096).
+const MAX_AUDIO_FRAMES: u32 = 16_384;
+
 #[wasm_bindgen(start)]
 fn init() {
     std::panic::set_hook(Box::new(|info| {
@@ -120,6 +126,11 @@ pub struct WebApp {
     /// The surface draws to this canvas too; kept to resize it.
     canvas: OffscreenCanvas,
     backend: wgpu::Backend,
+    /// The sound mixer and its decoders, run when the page's worklet asks for samples.
+    mixer: sg0_audio::Mixer,
+    decoders: sg0_audio::Decoders,
+    /// Interleaved stereo samples of the last block, reused.
+    samples: Vec<f32>,
 }
 
 #[wasm_bindgen]
@@ -183,6 +194,18 @@ impl WebApp {
         if self.app.select(down) {
             self.render();
         }
+    }
+
+    /// Renders the next `frames` stereo frames of the game's sound (at most 16384), for the
+    /// page's `AudioWorklet` (`sg0-audio-worklet.js`).
+    #[wasm_bindgen(js_name = renderAudio)]
+    pub fn render_audio(&mut self, frames: u32) -> js_sys::Float32Array {
+        self.decoders.pump();
+        let len = 2 * frames.min(MAX_AUDIO_FRAMES) as usize;
+        // Grows to the largest block once, then only reused.
+        self.samples.resize(len, 0.0);
+        self.mixer.render_interleaved(&mut self.samples);
+        js_sys::Float32Array::from(&self.samples[..])
     }
 
     /// The game is still loading its startup files (it shows how many on the canvas).
@@ -301,7 +324,10 @@ async fn start(
         images: Rc::new(RefCell::new(Vec::new())),
         wake,
     };
-    let app = App::new(device, queue, format, loader, hint, seed);
+    // The sound plays from the start; the page's worklet pulls it once a click or a key
+    // lets the browser start audio.
+    let (controller, mixer, decoders) = sg0_audio::engine(AUDIO_RATE);
+    let app = App::new(device, queue, format, loader, hint, seed, Some(controller));
     let config = wgpu::SurfaceConfiguration {
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
         format,
@@ -321,6 +347,9 @@ async fn start(
         config,
         canvas,
         backend: adapter.get_info().backend,
+        mixer,
+        decoders,
+        samples: Vec::new(),
     };
     web.render();
     Ok(web)

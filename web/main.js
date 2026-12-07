@@ -62,7 +62,34 @@ if (params.has('folder')) {
   serviceWorker(pack).then(() => start({ pack }));
 }
 
+// Browsers start audio only after a gesture: the first click or key opens the AudioContext
+// and its worklet, which then pulls the game's sound from the worker.
+let audio = null;
+function startAudio() {
+  if (audio) return;
+  try {
+    // The rate the engine mixes at (AUDIO_RATE in platform/web.rs).
+    audio = new AudioContext({ sampleRate: 48000, latencyHint: 'interactive' });
+  } catch (error) {
+    console.warn('no sound:', error);
+    audio = 'failed';
+    return;
+  }
+  audio.audioWorklet.addModule('sg0-audio-worklet.js').then(() => {
+    const node = new AudioWorkletNode(audio, 'sg0-audio', {
+      numberOfInputs: 0,
+      outputChannelCount: [2],
+      processorOptions: { bufferFrames: 4096 },
+    });
+    node.connect(audio.destination);
+    const { port1, port2 } = new MessageChannel();
+    node.port.postMessage(port1, [port1]);
+    worker.postMessage({ type: 'audio', port: port2 }, [port2]);
+  }).catch((error) => console.warn('no sound:', error));
+}
+
 canvas.addEventListener('pointerdown', (event) => {
+  startAudio();
   // Device pixels of the canvas, as the engine draws in.
   const box = canvas.getBoundingClientRect();
   const x = (event.clientX - box.left) * devicePixelRatio;
@@ -71,6 +98,7 @@ canvas.addEventListener('pointerdown', (event) => {
 });
 addEventListener('keydown', (event) => {
   if (event.repeat) return;
+  startAudio();
   if (event.key === ' ' || event.key === 'Enter') worker.postMessage({ type: 'advance' });
   else if (event.key === 'ArrowUp') worker.postMessage({ type: 'select', down: false });
   else if (event.key === 'ArrowDown') worker.postMessage({ type: 'select', down: true });

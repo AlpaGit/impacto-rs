@@ -1,8 +1,8 @@
 //! PC: command line, window, offscreen capture to PNG, and the web pack tool.
 
 use std::fs::File;
-use std::io::BufWriter;
-use std::path::PathBuf;
+use std::io::{BufWriter, Write};
+use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 
 use anyhow::{Context, Result, bail};
@@ -18,7 +18,7 @@ use crate::assets::thread::ThreadLoader;
 use crate::render;
 
 const USAGE: &str = "usage:
-  sg0-app <USRDIR> [--capture <out.png> [--size <W>x<H>] [--next <N>] [--frames <F>]]
+  sg0-app <USRDIR> [--capture <out.png> [--size <W>x<H>] [--next <N>] [--frames <F>] [--wav <out.wav>]]
   sg0-app pack <USRDIR> <OUT-DIR> [ARCHIVE...]   (web pack, see WEBPACK.md)";
 
 /// Ten minutes of game time.
@@ -33,6 +33,8 @@ struct Capture {
     /// Capture this many frames after the last click (or the start) instead of at the next
     /// whole line: catches transitions halfway.
     frames: Option<u32>,
+    /// Also mix the sound of every frame played into this WAV file.
+    wav: Option<PathBuf>,
 }
 
 /// Entry point of the PC binary.
@@ -63,6 +65,7 @@ pub fn main() -> Result<()> {
                     height: 800,
                     next: 0,
                     frames: None,
+                    wav: None,
                 });
             }
             Some("--size") => {
@@ -79,6 +82,9 @@ pub fn main() -> Result<()> {
                 let n = value()?;
                 capture.as_mut().context(USAGE)?.next =
                     n.to_str().context(USAGE)?.parse().context(USAGE)?;
+            }
+            Some("--wav") => {
+                capture.as_mut().context(USAGE)?.wav = Some(PathBuf::from(value()?));
             }
             Some("--frames") => {
                 let n = value()?;
@@ -119,9 +125,10 @@ fn init_logging() {
 }
 
 /// Plays the game without a window until it shows a whole line (after reading `next` lines),
-/// or until `frames` frames after the last line read, then renders that frame into a texture and saves it as PNG. Frames run as fast as
-/// possible, each one after the files it asked for have loaded, so the result does not
-/// depend on the machine's speed.
+/// or until `frames` frames after the last line read, then renders that frame into a texture
+/// and saves it as PNG. Frames run as fast as possible, each one after the files it asked for
+/// have loaded, so the result does not depend on the machine's speed; with `wav`, the sound
+/// of each frame is mixed after it, 1/60 s at a time, and saved too.
 fn capture(usrdir: PathBuf, hint: String, capture: &Capture) -> Result<()> {
     let instance =
         wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
@@ -132,7 +139,15 @@ fn capture(usrdir: PathBuf, hint: String, capture: &Capture) -> Result<()> {
         // The receiver lives until the capture is done.
         let _ = results.send(result);
     })?;
-    let mut app = App::new(device, queue, format, loader, hint, 0);
+    // The capture runs faster than real time: no output, the mix is rendered frame by frame.
+    let (sound, mut mix) = match &capture.wav {
+        Some(_) => {
+            let (controller, mixer, decoders) = sg0_audio::engine(WAV_RATE);
+            (Some(controller), Some((mixer, decoders, Vec::new())))
+        }
+        None => (None, None),
+    };
+    let mut app = App::new(device, queue, format, loader, hint, 0, sound);
     let mut lines = capture.next;
     let mut frames = 0u32;
     let mut since_click = 0u32;
@@ -161,12 +176,21 @@ fn capture(usrdir: PathBuf, hint: String, capture: &Capture) -> Result<()> {
         app.tick(1);
         frames += 1;
         since_click += 1;
+        if let Some((mixer, decoders, samples)) = &mut mix {
+            decoders.pump();
+            let start = samples.len();
+            samples.resize(start + 2 * (WAV_RATE / 60) as usize, 0.0);
+            mixer.render_interleaved(&mut samples[start..]);
+        }
         tracing::trace!(frames, "frame");
         if frames > MAX_CAPTURE_FRAMES {
             bail!("no line after {MAX_CAPTURE_FRAMES} frames");
         }
     }
     tracing::info!(frames, "captured after");
+    if let (Some(path), Some((_, _, samples))) = (&capture.wav, &mix) {
+        write_wav(path, samples)?;
+    }
 
     let (width, height) = (capture.width, capture.height);
     let size = wgpu::Extent3d {
@@ -235,5 +259,39 @@ fn capture(usrdir: PathBuf, hint: String, capture: &Capture) -> Result<()> {
     }
     writer.finish()?;
     tracing::info!(path = %capture.out.display(), width, height, "captured");
+    Ok(())
+}
+
+/// Rate of the sound mixed by the capture: 800 frames per game frame.
+const WAV_RATE: u32 = 48_000;
+
+/// Saves interleaved stereo samples as a 16-bit PCM WAV file.
+fn write_wav(path: &Path, samples: &[f32]) -> Result<()> {
+    let data_len = u32::try_from(samples.len() * 2).context("sound too long for a WAV file")?;
+    let mut out = BufWriter::new(
+        File::create(path).with_context(|| format!("cannot write {}", path.display()))?,
+    );
+    let mut header = Vec::with_capacity(44);
+    header.extend_from_slice(b"RIFF");
+    header.extend_from_slice(&(36 + data_len).to_le_bytes());
+    header.extend_from_slice(b"WAVEfmt ");
+    header.extend_from_slice(&16u32.to_le_bytes());
+    // PCM, 2 channels, rate, bytes per second, block size, bits per sample.
+    header.extend_from_slice(&1u16.to_le_bytes());
+    header.extend_from_slice(&2u16.to_le_bytes());
+    header.extend_from_slice(&WAV_RATE.to_le_bytes());
+    header.extend_from_slice(&(WAV_RATE * 4).to_le_bytes());
+    header.extend_from_slice(&4u16.to_le_bytes());
+    header.extend_from_slice(&16u16.to_le_bytes());
+    header.extend_from_slice(b"data");
+    header.extend_from_slice(&data_len.to_le_bytes());
+    out.write_all(&header)?;
+    for &s in samples {
+        // Rounded and clipped to 16 bits.
+        let v = (s.clamp(-1.0, 1.0) * 32767.0).round() as i16;
+        out.write_all(&v.to_le_bytes())?;
+    }
+    out.flush()?;
+    tracing::info!(path = %path.display(), seconds = samples.len() / 2 / WAV_RATE as usize, "sound saved");
     Ok(())
 }

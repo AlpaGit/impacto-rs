@@ -76,6 +76,15 @@ self.addEventListener('message', async ({ data }) => {
     case 'select':
       app?.select(data.down);
       break;
+    case 'audio':
+      // The page's AudioWorklet asks for sound through this port; silence until the engine
+      // runs, so that its count of frames asked for stays right.
+      data.port.onmessage = ({ data: { need } }) => {
+        if (!need) return;
+        const block = app ? app.renderAudio(need) : new Float32Array(2 * need);
+        data.port.postMessage(block, [block.buffer]);
+      };
+      break;
     case 'resize':
       // Sizes that arrive while the engine starts are applied once it is up.
       if (app) app.resize(data.width, data.height);
