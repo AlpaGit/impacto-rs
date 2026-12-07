@@ -22,6 +22,8 @@ pub enum OutputError {
     Build(#[from] cpal::BuildStreamError),
     #[error("audio stream: {0}")]
     Play(#[from] cpal::PlayStreamError),
+    #[error("audio stream: {0}")]
+    Pause(cpal::PauseStreamError),
     #[error("audio decoder thread: {0}")]
     Thread(std::io::Error),
 }
@@ -29,7 +31,7 @@ pub enum OutputError {
 /// The sound playing on the default device. Sound stops when it is dropped. Keep it on the
 /// thread that created it: on some systems the stream cannot move between threads.
 pub struct Output {
-    _stream: cpal::Stream,
+    stream: cpal::Stream,
     rate: u32,
 }
 
@@ -69,7 +71,7 @@ impl Output {
         );
         Ok((
             Self {
-                _stream: stream,
+                stream,
                 rate: config.sample_rate,
             },
             controller,
@@ -79,6 +81,23 @@ impl Output {
     /// Output frames per second.
     pub fn rate(&self) -> u32 {
         self.rate
+    }
+
+    /// Stops pulling audio from the device, for an app sent to the background. The mixer
+    /// stops with it: sounds and fades resume where they were.
+    ///
+    /// # Errors
+    /// [`OutputError::Pause`] when the device refuses (some backends cannot pause).
+    pub fn pause(&self) -> Result<(), OutputError> {
+        self.stream.pause().map_err(OutputError::Pause)
+    }
+
+    /// Plays again after [`Self::pause`].
+    ///
+    /// # Errors
+    /// [`OutputError::Play`] when the device cannot restart.
+    pub fn resume(&self) -> Result<(), OutputError> {
+        Ok(self.stream.play()?)
     }
 }
 
