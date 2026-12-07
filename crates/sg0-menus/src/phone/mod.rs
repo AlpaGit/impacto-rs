@@ -8,8 +8,12 @@
 //! right. The script counts `$W[6601]` from 0 to 29 to bring it in and picks the screen in
 //! `$W[6602]`; flags 2603 and 2604 ask it to put the phone away.
 //!
-//! Screens so far: home (mode 1), contacts (9), the call question (10), RINE's messages (7),
-//! the options (3) with the wallpapers (4, 22) and ringtones (5), and Amadeus (19).
+//! Every mode of `Phone(2)` but RINE's conversation (8, which waits for the VM's reply
+//! records): home (1) and the screens the script puts in its place (13, 17, 18), contacts
+//! (9) and the call question (10), RINE's messages (7), the options (3) with the
+//! wallpapers (4, 22), ringtones (5), message tone (6) and stamp sets (21), Amadeus (19,
+//! 20), turning off (2), calls under way (14 to 16) and the frozen screen (11, 12). Mode 0
+//! is the glass alone.
 
 pub mod amadeus;
 pub mod contacts;
@@ -182,7 +186,10 @@ impl PhoneScreen {
             7 => rine::update_view(vars, input, true),
             3 => settings::update(self, vars, tables, sound, input, hits),
             4 => settings::update_wallpaper(self, vars, tables, input),
-            5 => settings::update_ringtone(self, vars, tables, sound, input, hits),
+            5 | 6 => settings::update_ringtone(self, vars, tables, sound, input, hits),
+            21 => settings::update_stamps(self, vars, input),
+            2 => home::update_power_off(vars, input, hits),
+            0 | 11 => special::update_idle(vars, input),
             22 => settings::update_confirm(vars, input),
             19 => amadeus::update(vars, input),
             _ => {}
@@ -291,7 +298,12 @@ impl PhoneScreen {
             7 => rine::draw(self, vars, phone, strings, [x, y], a, out),
             3 => settings::draw(self, vars, tables, strings, [x, y], a, out),
             4 => settings::draw_wallpaper(self, tables, [x, y], a, out),
-            5 => settings::draw_ringtone(self, vars, tables, strings, [x, y], a, out),
+            5 | 6 => settings::draw_ringtone(self, vars, tables, strings, [x, y], a, out),
+            21 => settings::draw_stamps(self, vars, tables, strings, [x, y], a, out),
+            2 => home::draw_power_off(vars, tables, strings, [x, y], a, out),
+            11 | 12 => special::draw_frozen(mode == 11, [x, y], a, out),
+            14..=16 => special::draw_under_way(vars, tables, strings, shift, [x, y], a, out),
+            20 => amadeus::draw_waiting(vars, tables, strings, [x, y], a, out),
             22 => {
                 settings::draw_wallpaper(self, tables, [x, y], a, out);
                 contacts::dialog(tables, strings, (0x10, 5, None), 0, [x, y], a, out);

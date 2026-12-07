@@ -1,6 +1,11 @@
 //! The phone's options (`Game.exe` mode 3: update 0x4724C0, draw 0x46E7E0), its wallpaper
 //! carousel (mode 4: 0x4728E0, 0x46F170; mode 22 confirms a new one) and its ringtones (mode
 //! 5: 0x471970, 0x46CD80), which ring as the cursor moves.
+//!
+//! Three more screens only the script can open, as no code of `Game.exe` sets their mode:
+//! the message tone (mode 6: 0x471C50, 0x46D210) and the stamp set (mode 21: 0x4727C0,
+//! 0x46ED70). The options' third row (0x4724C0 toggles `$W[2016]` on it) is never reached
+//! either: the routine fixes the row count at two.
 
 use super::{PHONE_B, PhoneScreen, close_keys, label, phone_text, sw};
 use crate::draw::{Alpha, DrawCmd, DrawList, HitRect, Rect, Surface};
@@ -11,9 +16,13 @@ use impacto_vm::pad;
 use impacto_vm::phone::PhoneTables;
 
 const LAYER_ROWS: u8 = 0x16;
-/// The ringtone chosen (its place in the table) and its sound.
+/// The ringtone chosen (its place in the table) and its sound; the message tone's.
 const SW_RINGTONE: usize = 2013;
 const SW_RING_SOUND: usize = 2011;
+const SW_MESSAGE_TONE: usize = 2014;
+const SW_MESSAGE_SOUND: usize = 2012;
+/// RINE's stamp set, 0 or 1.
+const SW_STAMPS: usize = 2017;
 /// A ringtone rings in the picker.
 const SF_RINGING: usize = 2630;
 /// Frames of the carousel's slide.
@@ -43,6 +52,8 @@ pub(super) struct Settings {
     /// Ringtones that can be picked and the one under the cursor.
     rings: Vec<u16>,
     ring: usize,
+    /// The stamp set under the cursor (`Game.exe` 0x197BF8C).
+    stamps: i32,
 }
 
 /// `Game.exe` 0x4724C0.
@@ -174,7 +185,14 @@ pub(super) fn update_confirm(vars: &mut impl ScriptVars, input: &mut MenuInput) 
     }
 }
 
-/// `Game.exe` 0x471970: the cursor rings each ringtone; accept keeps it.
+/// The message tone's picker (mode 6) rather than the ringtone's.
+fn message_tone(vars: &impl ScriptVars) -> bool {
+    vars.work(sw::MODE) == 6
+}
+
+/// `Game.exe` 0x471970 (mode 5) and 0x471C50 (mode 6): the cursor rings each tone; accept
+/// keeps it. The message tone's list is the one the ringtone's entry built; its picker
+/// also takes the wheel.
 pub(super) fn update_ringtone(
     screen: &mut PhoneScreen,
     vars: &mut impl ScriptVars,
@@ -216,25 +234,61 @@ pub(super) fn update_ringtone(
     if n == 0 {
         return;
     }
+    let message = message_tone(vars);
+    // A click keeps a ringtone in both pickers, as 0x471C50 writes the ringtone's
+    // variables there; only accept sets the message tone.
+    let (tone, sound_var, column) = if message && !input.click {
+        (SW_MESSAGE_TONE, SW_MESSAGE_SOUND, 1)
+    } else {
+        (SW_RINGTONE, SW_RING_SOUND, 0)
+    };
     if input.click {
         let Some(r) = hovered else { return };
         s.ring = r;
     } else if input.pressed & ACCEPT == 0 {
-        if input.repeated & pad::UP != 0 {
+        let wheel = if message { input.wheel } else { 0 };
+        if input.repeated & pad::UP != 0 || wheel > 0 {
             s.ring = if s.ring != 0 { s.ring - 1 } else { n - 1 };
             ring(sound, s);
         }
-        if input.repeated & pad::DOWN != 0 {
+        if input.repeated & pad::DOWN != 0 || wheel < 0 {
             s.ring = if s.ring < n - 1 { s.ring + 1 } else { 0 };
             ring(sound, s);
         }
         return;
     }
-    let chosen = s.rings[s.ring];
-    vars.set_work(SW_RINGTONE, i32::from(chosen));
+    let Some(&chosen) = s.rings.get(s.ring) else {
+        return;
+    };
+    vars.set_work(tone, i32::from(chosen));
     if let Some(r) = tables.folders.get(usize::from(chosen)) {
-        vars.set_work(SW_RING_SOUND, i32::from(r[0]));
+        vars.set_work(sound_var, i32::from(r[column]));
     }
+}
+
+/// `Game.exe` 0x4727C0: up and down swap the two stamp sets; accept keeps the one chosen.
+pub(super) fn update_stamps(
+    screen: &mut PhoneScreen,
+    vars: &mut impl ScriptVars,
+    input: &mut MenuInput,
+) {
+    let s = &mut screen.settings;
+    if close_keys(vars, input) {
+        return;
+    }
+    if input.pressed & CANCEL == 0 && !input.right_click {
+        if input.pressed & ACCEPT == 0 && !input.click {
+            if input.repeated & pad::UP != 0 || input.wheel > 0 {
+                s.stamps = if s.stamps != 0 { s.stamps - 1 } else { 1 };
+            }
+            if input.repeated & pad::DOWN != 0 || input.wheel < 0 {
+                s.stamps = i32::from(s.stamps == 0);
+            }
+            return;
+        }
+        vars.set_work(SW_STAMPS, s.stamps);
+    }
+    vars.set_work(sw::MODE, 3);
 }
 
 /// The list screens' background and title bar.
@@ -430,7 +484,8 @@ pub(super) fn draw_wallpaper(
     out.sprite(Surface::TARGET6, src, x + 1386.0, y + 24.0, a);
 }
 
-/// `Game.exe` 0x46CD80.
+/// `Game.exe` 0x46CD80 (mode 5) and 0x46D210 (mode 6), which differ in their title and
+/// the tone they mark.
 pub(super) fn draw_ringtone(
     screen: &PhoneScreen,
     vars: &impl ScriptVars,
@@ -452,7 +507,11 @@ pub(super) fn draw_ringtone(
         bar + 30.0,
         a,
     );
-    let current = vars.work(SW_RINGTONE);
+    let (title, current) = if message_tone(vars) {
+        (4, vars.work(SW_MESSAGE_TONE))
+    } else {
+        (2, vars.work(SW_RINGTONE))
+    };
     for (k, &r) in s.rings.iter().enumerate() {
         let top = y + 120.0 + 60.0 * k as f32;
         out.sprite(
@@ -485,7 +544,7 @@ pub(super) fn draw_ringtone(
     label(
         out,
         strings,
-        phone_text(tables, 2),
+        phone_text(tables, title),
         ((lx * 2 + 96) / 3, (ly * 2 + 144) / 3),
         0x34_3434,
         20,
@@ -507,6 +566,65 @@ pub(super) fn draw_ringtone(
     }
 }
 
+/// The ten stamps shown for each set (`Game.exe` 0x5CB640), cells of `phone_rine` three a
+/// row.
+const STAMPS_SHOWN: [i32; 10] = [0, 1, 19, 3, 6, 12, 11, 10, 17, 15];
+
+/// `Game.exe` 0x46ED70: the two stamp sets, ten stamps each in two rows of five, the one
+/// under the cursor framed in blue. The second set's sources start at x 690 of
+/// `phone_rine`, which is 704 wide: they fall off the sheet, so what shows there is up to
+/// the sampler (unknown in `Game.exe`); the screen is never reached without the script.
+pub(super) fn draw_stamps(
+    screen: &PhoneScreen,
+    vars: &impl ScriptVars,
+    tables: &PhoneTables,
+    strings: &impl Strings,
+    [x, y]: [f32; 2],
+    a: Alpha,
+    out: &mut DrawList,
+) {
+    back(vars, tables, [x, y], a, out);
+    let set = screen.settings.stamps as f32;
+    out.push(DrawCmd::Fill {
+        dst: Rect::new(x + 1401.0, y + 123.0 + 144.0 * set, 420.0, 144.0),
+        color: 0x22_76E0,
+        alpha: a,
+    });
+    for top in [126.0, 270.0] {
+        out.push(DrawCmd::Fill {
+            dst: Rect::new(x + 1404.0, y + top, 414.0, 138.0),
+            color: 0xFF_FFFF,
+            alpha: a,
+        });
+    }
+    for (k, &t) in STAMPS_SHOWN.iter().enumerate() {
+        let (col, row) = ((k % 5) as f32, (k / 5) as f32);
+        let (sx, sy) = (((t % 3) * 198) as f32, ((t / 3) * 174) as f32);
+        let dx = x + 1404.0 + 84.0 * col;
+        let dy = y + 126.0 + 72.0 * row;
+        for (base, top) in [(96.0, dy), (690.0, dy + 144.0)] {
+            out.stretched(
+                Surface::PHONE_RINE,
+                Rect::new(sx + base, sy, 192.0, 168.0),
+                Rect::new(dx, top, 78.0, 66.0),
+                0xFF_FFFF,
+                a,
+            );
+        }
+    }
+    let (lx, ly) = ((x + 1386.0) as i32, y as i32);
+    let title = phone_text(tables, 0xE);
+    label(
+        out,
+        strings,
+        title,
+        ((lx * 2 + 96) / 3, (ly * 2 + 144) / 3),
+        0x34_3434,
+        20,
+        a,
+    );
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -519,6 +637,58 @@ mod tests {
             repeated,
             ..MenuInput::default()
         }
+    }
+
+    #[test]
+    fn the_message_tone_takes_accept_but_a_click_sets_the_ringtone() {
+        let tables = PhoneTables {
+            // Ring sound, message sound, name, unlocking flag.
+            folders: vec![[10, 20, 0, 0], [11, 21, 0, 0]],
+            ..PhoneTables::default()
+        };
+        let mut screen = PhoneScreen::new(Language::English);
+        let mut vars = Vars::new();
+        vars.set_work(sw::MODE, 3);
+        let ring = |vars: &mut Vars, screen: &mut PhoneScreen, input: MenuInput| {
+            let mut input = input;
+            update_ringtone(screen, vars, &tables, &mut Silent, &mut input, &[]);
+        };
+        let mut row = key(0, pad::DOWN);
+        update(&mut screen, &mut vars, &tables, &mut Silent, &mut row, &[]);
+        update(
+            &mut screen,
+            &mut vars,
+            &tables,
+            &mut Silent,
+            &mut key(ACCEPT, 0),
+            &[],
+        );
+        vars.set_work(sw::MODE, 6);
+        ring(&mut vars, &mut screen, key(0, pad::DOWN));
+        ring(&mut vars, &mut screen, key(ACCEPT, 0));
+        assert_eq!(vars.work(SW_MESSAGE_TONE), 1);
+        assert_eq!(vars.work(SW_MESSAGE_SOUND), 21);
+        assert_eq!(vars.work(SW_RINGTONE), 0);
+        let row = HitRect {
+            layer: LAYER_ROWS,
+            index: 1,
+            rect: Rect::new(0.0, 0.0, 10.0, 10.0),
+        };
+        let mut click = MenuInput {
+            click: true,
+            pointer: Some([5.0, 5.0]),
+            ..MenuInput::default()
+        };
+        update_ringtone(
+            &mut screen,
+            &mut vars,
+            &tables,
+            &mut Silent,
+            &mut click,
+            &[row],
+        );
+        assert_eq!(vars.work(SW_RINGTONE), 1);
+        assert_eq!(vars.work(SW_RING_SOUND), 11);
     }
 
     #[test]

@@ -1,11 +1,15 @@
 //! The phone's home screen (`Game.exe` update 0x4712A0, draw 0x46CCE0): a wallpaper and
-//! four icons, contacts, RINE, the third app (shown once flag 2602 is set) and mails. The
+//! four icons, contacts, RINE, Amadeus (shown once flag 2602 is set) and the options. The
 //! icons sit along one edge or in the corners, as `$W[2015]` says.
+//!
+//! Also the question to turn the phone off over it (mode 2: 0x4717B0, 0x46CD50), which only
+//! the script sets.
 
-use super::{PHONE_B, PhoneScreen, sw};
-use crate::draw::{DrawCmd, DrawList, HitRect, Rect};
+use super::{LAYER_DIALOG, PHONE_B, PhoneScreen, close_keys, contacts, put_away, sw};
+use crate::draw::{Alpha, DrawCmd, DrawList, HitRect, Rect};
 use crate::input::{ACCEPT, CANCEL, DOWN, LEFT, MenuInput, RIGHT, UP};
 use crate::script::ScriptVars;
+use crate::text::Strings;
 use impacto_vm::phone::PhoneTables;
 
 /// Hit layer of the icons.
@@ -192,6 +196,59 @@ pub(super) fn draw(
         });
     }
     draw_icons(vars, [x, y], a, out);
+}
+
+/// `Game.exe` 0x4717B0: turn the phone off? Yes hands it to the script with flags 2604,
+/// 2620 and 2606, no or cancel puts it away. The close keys set their flags and the
+/// question still takes the frame's other keys.
+pub(super) fn update_power_off(
+    vars: &mut impl ScriptVars,
+    input: &mut MenuInput,
+    hits: &[HitRect],
+) {
+    let over = (0..2).find(|&i| input.over(hits, LAYER_DIALOG, i as u16));
+    if let Some(i) = over {
+        vars.set_work(sw::LAST, i);
+    }
+    close_keys(vars, input);
+    if input.pressed & CANCEL != 0 || input.right_click {
+        vars.set_work(sw::LAST, 1);
+    } else if input.click {
+        let Some(i) = over else { return };
+        vars.set_work(sw::LAST, i);
+    } else if input.pressed & ACCEPT == 0 {
+        if input.repeated & LEFT != 0 {
+            vars.set_work(sw::LAST, 0);
+        }
+        if input.repeated & RIGHT != 0 {
+            vars.set_work(sw::LAST, 1);
+        }
+        return;
+    }
+    match vars.work(sw::LAST) {
+        0 => {
+            for flag in [super::SF_CLOSE, 2620, 2606] {
+                vars.set_flag(flag, true);
+            }
+        }
+        1 => put_away(vars),
+        _ => {}
+    }
+}
+
+/// `Game.exe` 0x46CD50: the home screen, undimmed, under the question.
+pub(super) fn draw_power_off(
+    vars: &impl ScriptVars,
+    tables: &PhoneTables,
+    strings: &impl Strings,
+    at: [f32; 2],
+    a: Alpha,
+    out: &mut DrawList,
+) {
+    super::draw_wallpaper(vars, tables, at, a, out);
+    draw_icons(vars, at, a, out);
+    let answer = vars.work(sw::LAST);
+    contacts::dialog(tables, strings, (7, 5, Some(6)), answer, at, a, out);
 }
 
 /// `Game.exe` 0x470250.

@@ -702,6 +702,26 @@ fn main() -> Result<()> {
     vars.set_work(6606, 0);
     frame(&mut vars, &mut screen, &mut list);
     shots.save("phone-amadeus-question", &list)?;
+
+    // The screens only the script sets.
+    for flag in [2743, 2745, 2749] {
+        vars.set_flag(flag, false);
+    }
+    vars.set_work(6606, 1);
+    for (mode, name) in [
+        (2, "phone-power-off"),
+        (6, "phone-message-tone"),
+        (21, "phone-stamps"),
+        (14, "phone-call-14"),
+        (15, "phone-call-15"),
+        (16, "phone-call-16"),
+        (20, "phone-amadeus-waiting"),
+        (11, "phone-frozen"),
+    ] {
+        vars.set_work(6602, mode);
+        frame(&mut vars, &mut screen, &mut list);
+        shots.save(name, &list)?;
+    }
     Ok(())
 }
 
