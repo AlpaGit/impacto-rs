@@ -17,12 +17,14 @@
 //!
 //! The menus: [`title::TitleMenu`], [`sysmes::SysMes`] (message boxes),
 //! [`sysmenu::SystemMenu`], [`save::SaveMenu`], [`options::OptionsMenu`],
-//! [`backlog::Backlog`], [`tips::TipsMenu`] and [`clearlist::ClearList`].
+//! [`backlog::Backlog`], [`tips::TipsMenu`], [`clearlist::ClearList`] and
+//! [`extras::ExtrasMenu`] (CG album, sound and movie libraries).
 
 pub mod backlog;
 pub mod clearlist;
 pub mod draw;
 pub mod emblem;
+pub mod extras;
 pub mod input;
 pub mod options;
 pub mod save;

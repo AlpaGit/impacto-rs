@@ -61,6 +61,9 @@ commenté dans le code (« impacto fait X ; le jeu fait Y, vérifié sur … »)
   directement à l'échelle au lieu de passer par une cible de rendu.
   Quelques écrans changent de mise en page en japonais ; le jeu Steam démarre en anglais
   (`launcher.exe EN`), le patch français aussi, et c'est la mise en page anglaise qui sert.
+  Bonus : là où le jeu boucle sans fin (lecture aléatoire quand un seul morceau a été entendu)
+  le morceau est rejoué ; les octets « morceau entendu » que le jeu recopie dans les données
+  système avant de les lire sont lus à travers la même correspondance, sans les écrire.
 
 ## Compiler
 
@@ -108,7 +111,8 @@ sg0 verify  <USRDIR>                           # décompresse tout et vérifie l
    entrées avec winit.
 6. **Interface de SG0** : boîte de dialogue, historique, sauvegardes, menus, téléphone.
    Menus (`sg0-menus`) : écran titre, menu système, boîtes de message, sauvegarde,
-   chargement, options, historique, TIPS et liste des fins faits ; restent les bonus. `cargo run --release -p sg0-menus
+   chargement, options, historique, TIPS, liste des fins et bonus (galerie CG, musiques,
+   vidéos) faits. `cargo run --release -p sg0-menus
    --example shots -- <USRDIR> <dossier>` les dessine en PNG sans fenêtre.
 7. **Android** : APK arm64 (`cargo-ndk`), commandes tactiles, données dans le stockage de l'appli.
 8. **Vidéos** : conversion des `.bk2` en un format libre, puis lecture.

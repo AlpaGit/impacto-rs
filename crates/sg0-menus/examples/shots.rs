@@ -37,6 +37,7 @@ use impacto_vm::{Script, Text};
 use sg0_menus::backlog::{Backlog, BacklogData, BacklogGlyph, LineVoice};
 use sg0_menus::clearlist::{ClearList, Progress};
 use sg0_menus::draw::Blend;
+use sg0_menus::extras::{ExtrasData, ExtrasMenu, MusicChannel, MusicStatus};
 use sg0_menus::input::{ACCEPT, DOWN};
 use sg0_menus::options::{Config, OptionsMenu};
 use sg0_menus::save::{SaveData, SaveKind, SaveMenu, SaveMode, SlotInfo, SlotStatus};
@@ -367,7 +368,131 @@ fn main() -> Result<()> {
         clear.draw(&vars, &strings, &mut list);
         shots.save(name, &list)?;
     }
+
+    // The extras: a few CG seen and tracks heard; the viewer on a background.
+    let cg = load_png(usrdir, "bg.mpk", "BG01A.png")?;
+    let cg_size = [cg.w as f32, cg.h as f32];
+    shots.textures.insert(Surface(300), cg);
+    let extras_data = Extras {
+        seen: vec![20, 21, 22, 24, 31, 34, 35, 36, 41, 46, 47, 50, 154],
+        heard: vec![1, 3, 7, 9, 17, 58],
+        cg: cg_size,
+    };
+    let mut vars = Vars::new();
+    vars.set_work(2148, 8);
+    vars.set_work(vars::SW_SCREENCT, 32);
+    let mut channel = Channel;
+    let mut rng = Msvc(7);
+    let mut extras = ExtrasMenu::default();
+    extras.open(&mut vars, &extras_data, &mut channel, &mut rng);
+    let mut frame =
+        |extras: &mut ExtrasMenu, vars: &mut Vars, list: &mut DrawList, input: MenuInput| {
+            let mut input = input;
+            extras.update(
+                vars,
+                &extras_data,
+                &mut channel,
+                &mut rng,
+                &mut input,
+                list.hits(),
+            );
+            list.clear();
+            extras.draw(vars, &extras_data, &strings, list);
+        };
+    let press = |bits: u32| MenuInput {
+        pressed: bits,
+        repeated: bits,
+        fast: bits,
+        ..MenuInput::default()
+    };
+    frame(&mut extras, &mut vars, &mut list, MenuInput::default());
+    frame(
+        &mut extras,
+        &mut vars,
+        &mut list,
+        press(sg0_menus::input::RIGHT),
+    );
+    frame(&mut extras, &mut vars, &mut list, MenuInput::default());
+    shots.save("extras-album", &list)?;
+    frame(&mut extras, &mut vars, &mut list, press(ACCEPT));
+    for _ in 0..17 {
+        frame(&mut extras, &mut vars, &mut list, MenuInput::default());
+    }
+    vars.set_flag(1342, true);
+    vars.set_work(3401, 300);
+    for _ in 0..20 {
+        frame(&mut extras, &mut vars, &mut list, MenuInput::default());
+    }
+    shots.save("extras-viewer", &list)?;
+    frame(
+        &mut extras,
+        &mut vars,
+        &mut list,
+        press(sg0_menus::input::CANCEL),
+    );
+    for _ in 0..40 {
+        frame(&mut extras, &mut vars, &mut list, MenuInput::default());
+    }
+    frame(
+        &mut extras,
+        &mut vars,
+        &mut list,
+        press(impacto_vm::pad::R1),
+    );
+    for _ in 0..8 {
+        frame(&mut extras, &mut vars, &mut list, MenuInput::default());
+    }
+    shots.save("extras-changing-tab", &list)?;
+    for _ in 0..10 {
+        frame(&mut extras, &mut vars, &mut list, MenuInput::default());
+    }
+    frame(&mut extras, &mut vars, &mut list, press(DOWN));
+    frame(&mut extras, &mut vars, &mut list, MenuInput::default());
+    shots.save("extras-music", &list)?;
+    frame(
+        &mut extras,
+        &mut vars,
+        &mut list,
+        press(impacto_vm::pad::R1),
+    );
+    for _ in 0..20 {
+        frame(&mut extras, &mut vars, &mut list, MenuInput::default());
+    }
+    shots.save("extras-movies", &list)?;
     Ok(())
+}
+
+/// What the extras read, in memory.
+struct Extras {
+    seen: Vec<u16>,
+    heard: Vec<u8>,
+    cg: [f32; 2],
+}
+
+impl ExtrasData for Extras {
+    fn cg_seen(&self, flag: u16) -> bool {
+        self.seen.contains(&flag)
+    }
+    fn track_heard(&self, id: u8) -> bool {
+        self.heard.contains(&id)
+    }
+    fn texture_size(&self, surface: Surface) -> Option<[f32; 2]> {
+        (surface == Surface(300)).then_some(self.cg)
+    }
+}
+
+/// A music channel that always plays.
+struct Channel;
+
+impl MusicChannel for Channel {
+    fn play(&mut self, _: u8, _: bool, _: bool) {}
+    fn stop(&mut self, _: bool) {}
+    fn status(&self) -> MusicStatus {
+        MusicStatus {
+            playing: true,
+            ..MusicStatus::default()
+        }
+    }
 }
 
 /// Lines of a script laid out at size 28, wrapped at 900 units: a stand-in for the
@@ -851,7 +976,7 @@ fn load_textures(usrdir: &Path) -> Result<HashMap<Surface, Tex>> {
     let mut mpk = open(usrdir, "system.mpk")?;
     let mut textures = HashMap::new();
     for slot in [
-        4, 5, 6, 7, 76, 77, 80, 96, 153, 154, 155, 156, 157, 159, 164,
+        4, 5, 6, 7, 76, 77, 80, 96, 150, 151, 152, 153, 154, 155, 156, 157, 159, 164,
     ] {
         let surface = Surface(slot);
         let name = surface.system_file().ok_or("unnamed slot")?;

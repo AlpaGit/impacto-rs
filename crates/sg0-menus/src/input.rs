@@ -43,6 +43,8 @@ pub struct MenuInput {
     pub pointer_held: bool,
     /// The secondary mouse button went down (bit 1 of 0x32FC7A0): cancels, like the pad's B.
     pub right_click: bool,
+    /// The middle mouse button went down (bit 2 of 0x32FC7A0): the CG viewer's zoom to 1x.
+    pub middle_click: bool,
     /// Mouse wheel notches this frame, positive away from the user (0x32FC7E0).
     pub wheel: i32,
 }

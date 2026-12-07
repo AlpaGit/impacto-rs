@@ -40,6 +40,9 @@ impl Surface {
     pub const DATA01: Self = Self(80);
     pub const MENUCHIP: Self = Self(96);
     pub const BACKLOG: Self = Self(154);
+    pub const EXMENU: Self = Self(150);
+    pub const EXMENU2: Self = Self(151);
+    pub const ALBUM_THUM: Self = Self(152);
     pub const CONFIG: Self = Self(153);
     pub const GSYSMES: Self = Self(141);
     pub const SYSM_SAVEMENU: Self = Self(155);
