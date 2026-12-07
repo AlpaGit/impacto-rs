@@ -27,6 +27,7 @@ mod exec;
 pub mod expr;
 mod movie;
 mod msinit;
+pub mod native;
 pub mod phone;
 pub mod save;
 pub mod script;
@@ -40,6 +41,7 @@ mod tests;
 
 pub use decode::{DecodeError, Disassembly, Instruction, Op, Operand, decode};
 pub use event::{Input, Line, MoviePosition, VmEvent, pad};
+pub use native::{Native, NativeCall, NativeHost};
 pub use script::{Script, ScriptError, ScriptId};
 pub use text::{Text, TextError};
 pub use vm::{Fault, MAX_BUFFERS, MAX_GROUPS, MAX_PAGES, MAX_THREADS, ScriptSource, Vm, VmError};

@@ -29,6 +29,11 @@ impl Vm {
         F: FnMut(VmEvent<'_>),
     {
         use Op::*;
+        if let Some(host) = ctx.native.as_deref_mut()
+            && crate::native::is_native(ins)
+        {
+            return self.run_native(id, ins, host);
+        }
         let mut o = Operands::new(ins);
         match ins.op {
             Expression => {

@@ -324,6 +324,7 @@ fn movies_follow_the_player() {
     // No frame decoded yet: the movie waits to be drawn, it has not ended.
     run.frame(Input::default());
     assert_eq!(run.vm.flag(vars::SF_MOVIE_DRAWWAIT), Some(true));
+    assert_eq!(run.global(vars::SW_MOVIEFRAME), 0);
     assert_eq!(run.vm.flag(vars::SF_MOVIEPLAY), Some(true));
     let playing = Input {
         movie: Some(MoviePosition {
@@ -661,4 +662,59 @@ fn a_resumed_movie_can_be_cancelled_and_an_empty_slot_plays_nothing() {
     assert_eq!(run.global(vars::SW_MOVIE_PLAYNO), 0xFFFF);
     run.frame(Input::default());
     assert_eq!(run.global(7), 1);
+}
+
+/// A host's screens: the system menu repeats once, then raises flag 1311.
+#[derive(Default)]
+struct Screens {
+    calls: Vec<String>,
+    repeated: bool,
+}
+
+impl crate::NativeHost for Screens {
+    fn native(&mut self, vm: &mut Vm, call: &crate::NativeCall<'_>) -> crate::Native {
+        self.calls.push(format!(
+            "{} {} {:?} {:?} {:?}",
+            call.op, call.kind, call.bytes, call.args, call.string
+        ));
+        if call.op == crate::Op::SystemMenu && !self.repeated {
+            self.repeated = true;
+            return crate::Native::Repeat;
+        }
+        vm.put_flag(1311, true);
+        crate::Native::Done
+    }
+}
+
+#[test]
+fn a_hosts_screen_answers_inside_its_instruction() {
+    let mut a = Asm::default();
+    a.label();
+    // SystemMes(3, 0, string 0), SystemMenu(1), FlagOnJump(1, 1311, label 1), Halt.
+    a.ins(0x00, 0x43, &[&[3], &[0], &w(0)])
+        .ins(0x00, 0x44, &[&[1]])
+        .ins(0x00, 0x10, &[&[1], &e(1311), &w(1)])
+        .ins(0x00, 0x06, &[]);
+    a.label();
+    a.set_global(5, 1).ins(0x00, 0x06, &[]);
+    let line = [MAYURI, &[0xFF]].concat();
+    let mut source = Source(vec![(6, a.script(&[&line]))]);
+    let mut vm = Vm::new(&mut source, START, 1).unwrap();
+    let mut screens = Screens::default();
+    let mut frame = |vm: &mut Vm, screens: &mut Screens| {
+        vm.frame_with(&Input::default(), &mut source, &mut |_| {}, screens)
+            .unwrap();
+    };
+    frame(&mut vm, &mut screens);
+    assert_eq!(vm.global(5), Some(0), "the menu repeats");
+    frame(&mut vm, &mut screens);
+    assert_eq!(vm.global(5), Some(1), "read in the same frame");
+    assert_eq!(
+        screens.calls,
+        [
+            "SystemMes 3 [0] [] Some((0, 0))",
+            "SystemMenu 1 [] [] None",
+            "SystemMenu 1 [] [] None"
+        ]
+    );
 }

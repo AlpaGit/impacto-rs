@@ -319,6 +319,8 @@ pub(crate) struct Page {
 pub(crate) struct Ctx<'c, S, F> {
     pub(crate) scripts: &'c mut S,
     pub(crate) events: &'c mut F,
+    /// The host's screens, if it has them ([`Vm::frame_with`]).
+    pub(crate) native: Option<&'c mut dyn crate::native::NativeHost>,
 }
 
 /// What an instruction asks of the thread loop.
@@ -503,6 +505,24 @@ impl Vm {
         self.globals.get(index).copied()
     }
 
+    /// Writes a word of script memory; false out of range.
+    pub fn put_global(&mut self, index: usize, value: i32) -> bool {
+        self.globals.get_mut(index).map(|w| *w = value).is_some()
+    }
+
+    /// Writes a flag; false out of range.
+    pub fn put_flag(&mut self, index: usize, value: bool) -> bool {
+        let Some(byte) = self.flags.get_mut(index / 8) else {
+            return false;
+        };
+        if value {
+            *byte |= 1 << (index % 8);
+        } else {
+            *byte &= !(1 << (index % 8));
+        }
+        true
+    }
+
     pub fn flag(&self, index: usize) -> Option<bool> {
         let byte = self.flags.get(index / 8)?;
         Some(byte >> (index % 8) & 1 == 1)
@@ -543,11 +563,48 @@ impl Vm {
         S: ScriptSource,
         F: FnMut(VmEvent<'_>),
     {
+        self.run_frame(input, scripts, events, None)
+    }
+
+    /// [`Vm::frame`] for a host that ports the game's screens: their instructions call
+    /// `native` from where they run (see [`crate::native`]).
+    ///
+    /// # Errors
+    /// As [`Vm::frame`].
+    pub fn frame_with<S, F>(
+        &mut self,
+        input: &Input,
+        scripts: &mut S,
+        events: &mut F,
+        native: &mut dyn crate::native::NativeHost,
+    ) -> Result<(), VmError>
+    where
+        S: ScriptSource,
+        F: FnMut(VmEvent<'_>),
+    {
+        self.run_frame(input, scripts, events, Some(native))
+    }
+
+    fn run_frame<'c, S, F>(
+        &mut self,
+        input: &Input,
+        scripts: &'c mut S,
+        events: &'c mut F,
+        native: Option<&'c mut dyn crate::native::NativeHost>,
+    ) -> Result<(), VmError>
+    where
+        S: ScriptSource,
+        F: FnMut(VmEvent<'_>),
+    {
         self.input = *input;
         self.message = self.message_input();
         self.tick_play_time();
         self.follow_movie();
-        let mut ctx = Ctx { scripts, events };
+        let mut ctx = Ctx {
+            scripts,
+            events,
+            native,
+        };
         let mut len = 0;
         for g in 0..MAX_GROUPS {
             let state = self.groups[g].state;
@@ -626,7 +683,8 @@ impl Vm {
                 self.set_engine_flag(vars::SF_MOVIEPLAY + channel, false);
                 self.movie_channel = None;
             }
-            None => {}
+            // Still loading: the game's frame word reads its first frame, 0.
+            None => self.globals[vars::SW_MOVIEFRAME] = 0,
         }
     }
 
