@@ -1,0 +1,887 @@
+//! The machine: script memory, script buffers, threads and their scheduling (port of
+//! impacto's `vm.cpp` and `thread.cpp`).
+//!
+//! Everything is allocated by [`Vm::new`]: running a frame allocates nothing, except when a
+//! script is loaded into a buffer whose previous script was smaller.
+
+use std::error::Error as StdError;
+
+use crate::decode::{DecodeError, Instruction, Op, Operand, decode};
+use crate::event::{Input, VmEvent};
+use crate::expr::{self, ExprError};
+use crate::script::{Script, ScriptError, ScriptId};
+use crate::vars;
+
+/// Script buffers: the start script runs in buffer 0, system scripts are loaded in others.
+pub const MAX_BUFFERS: usize = 16;
+pub const MAX_THREADS: usize = 100;
+pub const MAX_GROUPS: usize = 12;
+/// Dialogue pages (message windows).
+pub const MAX_PAGES: usize = 4;
+pub(crate) const MAX_CHOICES: usize = 16;
+pub(crate) const CALL_STACK: usize = 8;
+/// Instructions a thread may run in one frame before it counts as stuck in a loop.
+const STEP_LIMIT: u32 = 1_000_000;
+
+/// A thread's state is an array of 32-bit words that scripts read and write with `$T[i]` and
+/// `MemberWrite`; these are the indices impacto names (`ThreadMemberOffset`).
+pub(crate) mod word {
+    pub const FLAGS: usize = 0;
+    pub const EXEC_PRI: usize = 4;
+    pub const SCR_BUF: usize = 5;
+    pub const WAIT_COUNT: usize = 6;
+    pub const SCR_PARAM: usize = 7;
+    pub const SCR_ADDR: usize = 8;
+    pub const LOOP_COUNT: usize = 9;
+    pub const LOOP_LABEL: usize = 10;
+    pub const RET_COUNT: usize = 11;
+    pub const RET_ID: usize = 12;
+    pub const RET_BUF: usize = 20;
+    pub const VARS: usize = 47;
+    pub const COUNT: usize = VARS + 32;
+}
+
+/// Thread and group state flags (impacto's `ThreadStateFlag`).
+pub(crate) const TF_DESTROY: u32 = 0x0800_0000;
+pub(crate) const TF_DISPLAY: u32 = 0x2000_0000;
+pub(crate) const TF_PAUSE: u32 = 0x4000_0000;
+
+/// Gives the VM the bytes of a script when an instruction loads one.
+pub trait ScriptSource {
+    type Error: StdError + Send + Sync + 'static;
+
+    /// Appends script `id` to `buf`, which arrives empty and may already have capacity.
+    ///
+    /// # Errors
+    /// Whatever prevents reading the script.
+    fn read(&mut self, id: ScriptId, buf: &mut Vec<u8>) -> Result<(), Self::Error>;
+}
+
+/// An error of the running script: what went wrong, where, in which instruction.
+#[derive(Debug, thiserror::Error)]
+pub enum VmError {
+    #[error("{script} at {at:#x}: {source}")]
+    Decode {
+        script: ScriptId,
+        at: u32,
+        source: DecodeError,
+    },
+    #[error("{script} at {at:#x}, {op}: {fault}")]
+    Fault {
+        script: ScriptId,
+        at: u32,
+        op: Op,
+        fault: Fault,
+    },
+    #[error("cannot load {script}: {source}")]
+    Load {
+        script: ScriptId,
+        source: Box<dyn StdError + Send + Sync>,
+    },
+    #[error("thread {thread} runs in buffer {buffer}, which holds no script")]
+    EmptyBuffer { thread: usize, buffer: i32 },
+    #[error(
+        "thread {thread} ran {STEP_LIMIT} instructions in one frame without waiting ({script} at {at:#x})"
+    )]
+    Runaway {
+        thread: usize,
+        script: ScriptId,
+        at: u32,
+    },
+}
+
+/// What an instruction did wrong; [`VmError::Fault`] adds where.
+#[derive(Debug, thiserror::Error)]
+pub enum Fault {
+    #[error(transparent)]
+    Expr(#[from] ExprError),
+    #[error("label {0} does not exist")]
+    BadLabel(u16),
+    #[error("string {0} does not exist")]
+    BadString(u16),
+    #[error("return id {0} does not exist")]
+    BadReturn(u16),
+    #[error("script buffer {0} does not exist or holds no script")]
+    BadBuffer(i32),
+    #[error("thread group {0} does not exist")]
+    BadGroup(i32),
+    #[error("thread word {0} does not exist")]
+    BadThreadWord(i32),
+    #[error("dialogue page {0} does not exist")]
+    BadPage(i32),
+    #[error("script id {0} is negative")]
+    BadScriptId(i32),
+    #[error("call stack overflow")]
+    CallStackOverflow,
+    #[error("return with an empty call stack")]
+    CallStackEmpty,
+    #[error("all {MAX_THREADS} threads are in use")]
+    NoFreeThread,
+    #[error("more than {MAX_CHOICES} choices or messages")]
+    TooManyItems,
+    #[error("type {0} is decoded but not implemented: STEINS;GATE 0 on Windows does not run it")]
+    Unsupported(u8),
+    #[error("operand {0} has an unexpected kind (decoder and VM disagree)")]
+    BadOperand(usize),
+    #[error(transparent)]
+    Script(#[from] ScriptError),
+    #[error("cannot load {script}: {source}")]
+    Load {
+        script: ScriptId,
+        source: Box<dyn StdError + Send + Sync>,
+    },
+    /// The thread this instruction created and ran at once failed.
+    #[error("in the new thread: {0}")]
+    Thread(Box<VmError>),
+}
+
+pub(crate) struct Thread {
+    pub(crate) words: [i32; word::COUNT],
+    pub(crate) group: u8,
+    /// Dialogue page the thread's messages go to.
+    pub(crate) page: u8,
+    pub(crate) alive: bool,
+}
+
+impl Thread {
+    fn new() -> Self {
+        Self {
+            words: [0; word::COUNT],
+            group: 0,
+            page: 0,
+            alive: false,
+        }
+    }
+
+    pub(crate) fn flags(&self) -> u32 {
+        self.words[word::FLAGS] as u32
+    }
+
+    pub(crate) fn buffer(&self) -> i32 {
+        self.words[word::SCR_BUF]
+    }
+
+    pub(crate) fn ip(&self) -> u32 {
+        self.words[word::SCR_ADDR] as u32
+    }
+
+    pub(crate) fn set_ip(&mut self, ip: u32) {
+        self.words[word::SCR_ADDR] = ip as i32;
+    }
+}
+
+/// Threads of a group, in creation order.
+struct Group {
+    state: u32,
+    members: [u8; MAX_THREADS],
+    len: usize,
+}
+
+#[derive(Default)]
+pub(crate) struct Buffer {
+    pub(crate) script: Option<Script>,
+    pub(crate) id: Option<ScriptId>,
+}
+
+/// Where an item of a menu comes from: a string of a loaded script.
+#[derive(Clone, Copy)]
+pub(crate) struct StringRef {
+    pub(crate) buffer: u8,
+    /// The script in the buffer when the item was added, to detect a replaced one.
+    pub(crate) script: ScriptId,
+    pub(crate) at: u32,
+}
+
+impl Default for StringRef {
+    fn default() -> Self {
+        Self {
+            buffer: 0,
+            script: ScriptId(0),
+            at: 0,
+        }
+    }
+}
+
+/// Items of a menu being built, in a fixed array.
+#[derive(Default)]
+pub(crate) struct Items {
+    pub(crate) items: [StringRef; MAX_CHOICES],
+    pub(crate) len: usize,
+}
+
+impl Items {
+    pub(crate) fn push(&mut self, item: StringRef) -> Result<(), Fault> {
+        *self.items.get_mut(self.len).ok_or(Fault::TooManyItems)? = item;
+        self.len += 1;
+        Ok(())
+    }
+
+    pub(crate) fn as_slice(&self) -> &[StringRef] {
+        &self.items[..self.len]
+    }
+}
+
+/// The choice menu (`Sel` and `Select`).
+#[derive(Default)]
+pub(crate) struct Selection {
+    pub(crate) choices: Items,
+    pub(crate) picked: i32,
+}
+
+/// The system message box (`SystemMes`).
+#[derive(Default)]
+pub(crate) struct SystemBox {
+    pub(crate) messages: Items,
+    pub(crate) choices: Items,
+    pub(crate) shown: bool,
+}
+
+/// What the presentation layer is showing, as far as the scripts wait for it.
+#[derive(Default, Clone, Copy)]
+pub(crate) struct Page {
+    /// A line is shown and waits for the player.
+    pub(crate) waiting: bool,
+}
+
+/// Inputs and outputs of one frame, passed down to the instructions.
+pub(crate) struct Ctx<'c, S, F> {
+    pub(crate) scripts: &'c mut S,
+    pub(crate) events: &'c mut F,
+}
+
+/// What an instruction asks of the thread loop.
+pub(crate) enum Flow {
+    /// Run the next instruction (the instruction set the address).
+    Next,
+    /// Stop the thread for this frame, at the address the instruction set.
+    Block,
+    /// Stop the thread for this frame and run the same instruction again next frame.
+    Retry,
+}
+
+/// The SC3 virtual machine. See the crate documentation for how a host drives it.
+pub struct Vm {
+    pub(crate) globals: Box<[i32]>,
+    pub(crate) flags: Box<[u8]>,
+    pub(crate) buffers: [Buffer; MAX_BUFFERS],
+    pub(crate) threads: Box<[Thread]>,
+    /// Free thread ids, the next one last (impacto's free list).
+    free: [u8; MAX_THREADS],
+    free_len: usize,
+    groups: [Group; MAX_GROUPS],
+    pub(crate) switch_value: i32,
+    pub(crate) rng: u32,
+    pub(crate) frame: u64,
+    /// This frame's input; waits take `advance` and `answer` so each serves once.
+    pub(crate) input: Input,
+    pub(crate) pages: [Page; MAX_PAGES],
+    pub(crate) selection: Selection,
+    pub(crate) system_box: SystemBox,
+    /// Title menu mode last announced, to send [`VmEvent::TitleMenu`] once per mode.
+    pub(crate) title_mode: i32,
+    /// Player channel of the movie the host plays, between `PlayMovie` and its end.
+    pub(crate) movie_channel: Option<usize>,
+}
+
+impl Vm {
+    /// Loads `start` into buffer 0 and creates the first thread at its label 0, as the
+    /// engine does on boot. `seed` drives the scripts' random numbers.
+    ///
+    /// # Errors
+    /// The start script cannot be read or is not a valid SC3 script.
+    pub fn new<S: ScriptSource>(
+        scripts: &mut S,
+        start: ScriptId,
+        seed: u32,
+    ) -> Result<Self, VmError> {
+        // Built once: 32 KB of script memory, 1 KB of flags, ~32 KB of threads.
+        let mut vm = Self {
+            globals: vec![0; vars::GLOBALS].into_boxed_slice(),
+            flags: vec![0; vars::FLAGS / 8].into_boxed_slice(),
+            buffers: Default::default(),
+            threads: (0..MAX_THREADS).map(|_| Thread::new()).collect(),
+            free: [0; MAX_THREADS],
+            free_len: MAX_THREADS,
+            groups: std::array::from_fn(|_| Group {
+                state: TF_DISPLAY,
+                members: [0; MAX_THREADS],
+                len: 0,
+            }),
+            switch_value: 0,
+            // xorshift needs a non-zero state.
+            rng: seed | 1,
+            frame: 0,
+            input: Input::default(),
+            pages: [Page::default(); MAX_PAGES],
+            selection: Selection::default(),
+            system_box: SystemBox::default(),
+            title_mode: -1,
+            movie_channel: None,
+        };
+        for (slot, id) in vm.free.iter_mut().rev().zip(0u8..) {
+            *slot = id;
+        }
+        vm.load(0, start, scripts).map_err(|fault| match fault {
+            Fault::Load { script, source } => VmError::Load { script, source },
+            other => VmError::Load {
+                script: start,
+                source: Box::new(other),
+            },
+        })?;
+        let label0 = vm.buffers[0]
+            .script
+            .as_ref()
+            .and_then(|s| s.label(0))
+            .ok_or_else(|| VmError::Load {
+                script: start,
+                source: Box::new(Fault::BadLabel(0)),
+            })?;
+        let id = vm.create_thread(0).map_err(|f| VmError::Load {
+            script: start,
+            source: Box::new(f),
+        })?;
+        vm.threads[id].set_ip(label0);
+        // impacto's Vm::Init: "global animation multiplier maybe?"
+        vm.globals[2200] = 1;
+        // The PC version is installed: scripts wait for 100 before some chapters.
+        vm.globals[vars::SW_SINSTALL_ALL] = 100;
+        Ok(vm)
+    }
+
+    /// Frames run since the start; the scripts count time in frames of 1/60 s.
+    pub fn frame_count(&self) -> u64 {
+        self.frame
+    }
+
+    /// A word of script memory (`$W[index]`), or `None` out of range.
+    pub fn global(&self, index: usize) -> Option<i32> {
+        self.globals.get(index).copied()
+    }
+
+    pub fn flag(&self, index: usize) -> Option<bool> {
+        let byte = self.flags.get(index / 8)?;
+        Some(byte >> (index % 8) & 1 == 1)
+    }
+
+    /// The script loaded in a buffer.
+    pub fn script_in(&self, buffer: usize) -> Option<ScriptId> {
+        self.buffers.get(buffer)?.id
+    }
+
+    /// Where each live thread is: (thread id, script, address), for debugging.
+    pub fn threads(&self) -> impl Iterator<Item = (usize, Option<ScriptId>, u32)> + '_ {
+        self.threads
+            .iter()
+            .enumerate()
+            .filter(|(_, t)| t.alive)
+            .map(|(i, t)| {
+                let script = usize::try_from(t.buffer())
+                    .ok()
+                    .and_then(|b| self.buffers.get(b))
+                    .and_then(|b| b.id);
+                (i, script, t.ip())
+            })
+    }
+
+    /// Runs one frame (1/60 s): every thread that is not paused runs until it waits.
+    ///
+    /// # Errors
+    /// An instruction that cannot be decoded or executed, with its script and address; the
+    /// VM should not run further frames after an error.
+    pub fn frame<S, F>(
+        &mut self,
+        input: &Input,
+        scripts: &mut S,
+        events: &mut F,
+    ) -> Result<(), VmError>
+    where
+        S: ScriptSource,
+        F: FnMut(VmEvent<'_>),
+    {
+        self.input = *input;
+        self.follow_movie();
+        let mut ctx = Ctx { scripts, events };
+        let mut table = [0u8; MAX_THREADS];
+        let mut len = 0;
+        for g in 0..MAX_GROUPS {
+            let state = self.groups[g].state;
+            if state & TF_DESTROY != 0 {
+                while self.groups[g].len > 0 {
+                    let id = usize::from(self.groups[g].members[0]);
+                    self.destroy_thread(id);
+                }
+                self.groups[g].state &= !TF_DESTROY;
+                continue;
+            }
+            if state & TF_PAUSE != 0 {
+                continue;
+            }
+            let mut k = 0;
+            while k < self.groups[g].len {
+                let id = usize::from(self.groups[g].members[k]);
+                let flags = self.threads[id].flags();
+                if flags & TF_DESTROY != 0 {
+                    self.destroy_thread(id);
+                    continue;
+                }
+                if flags & TF_PAUSE == 0 {
+                    table[len] = id as u8;
+                    len += 1;
+                }
+                k += 1;
+            }
+        }
+        // impacto sorts with a bubble sort: stable, by execution priority.
+        let table = &mut table[..len];
+        for i in 1..table.len() {
+            let mut j = i;
+            while j > 0 && self.priority(table[j - 1]) > self.priority(table[j]) {
+                table.swap(j - 1, j);
+                j -= 1;
+            }
+        }
+        for &id in table.iter() {
+            self.run_thread(usize::from(id), &mut ctx)?;
+        }
+        for &id in table.iter() {
+            let id = usize::from(id);
+            if self.threads[id].alive && self.threads[id].flags() & TF_DESTROY != 0 {
+                self.destroy_thread(id);
+            }
+        }
+        self.animate_phone();
+        self.frame += 1;
+        Ok(())
+    }
+
+    /// The video player's side of a movie: its first frame drawn, its position, its end.
+    fn follow_movie(&mut self) {
+        let Some(channel) = self.movie_channel else {
+            return;
+        };
+        self.set_engine_flag(vars::SF_MOVIE_DRAWWAIT + channel, false);
+        match self.input.movie {
+            Some(position) => {
+                self.globals[vars::SW_MOVIEFRAME] = position.frame;
+                self.globals[vars::SW_MOVIETOTALFRAME] = position.frames;
+            }
+            None => {
+                self.set_engine_flag(vars::SF_MOVIEPLAY + channel, false);
+                self.movie_channel = None;
+            }
+        }
+    }
+
+    /// The engine's side of the phone's opening animation (see [`vars::SF_PHONEOPEN`]).
+    fn animate_phone(&mut self) {
+        let open = self.engine_flag(vars::SF_PHONEOPEN);
+        let step = &mut self.globals[vars::SW_PHONEANIM];
+        if open && *step < vars::PHONE_OPENED {
+            *step += 1;
+        } else if !open && *step > 0 {
+            *step -= 1;
+        }
+    }
+
+    fn priority(&self, id: u8) -> u32 {
+        self.threads[usize::from(id)].words[word::EXEC_PRI] as u32
+    }
+
+    pub(crate) fn run_thread<S, F>(&mut self, id: usize, ctx: &mut Ctx<S, F>) -> Result<(), VmError>
+    where
+        S: ScriptSource,
+        F: FnMut(VmEvent<'_>),
+    {
+        let mut last = None;
+        for _ in 0..STEP_LIMIT {
+            let thread = &self.threads[id];
+            let buffer = thread.buffer();
+            let at = thread.ip();
+            let loaded = usize::try_from(buffer)
+                .ok()
+                .and_then(|b| self.buffers.get(b))
+                .and_then(|b| Some((b.script.as_ref()?, b.id?)));
+            let Some((script, script_id)) = loaded else {
+                return Err(VmError::EmptyBuffer { thread: id, buffer });
+            };
+            last = Some((script_id, at));
+            let ins = decode(script.bytes(), at).map_err(|source| VmError::Decode {
+                script: script_id,
+                at,
+                source,
+            })?;
+            self.threads[id].set_ip(ins.end);
+            let flow = self.exec(id, &ins, ctx).map_err(|fault| VmError::Fault {
+                script: script_id,
+                at,
+                op: ins.op,
+                fault,
+            })?;
+            match flow {
+                Flow::Next => {}
+                Flow::Block => return Ok(()),
+                Flow::Retry => {
+                    self.threads[id].set_ip(ins.at);
+                    return Ok(());
+                }
+            }
+        }
+        // INVARIANT: STEP_LIMIT > 0, so the loop ran and set `last`.
+        let (script, at) = last.expect("the loop runs at least once");
+        Err(VmError::Runaway {
+            thread: id,
+            script,
+            at,
+        })
+    }
+
+    /// Takes a free thread and appends it to `group`, as impacto's `CreateThread`.
+    pub(crate) fn create_thread(&mut self, group: i32) -> Result<usize, Fault> {
+        let g = usize::try_from(group)
+            .ok()
+            .filter(|&g| g < MAX_GROUPS)
+            .ok_or(Fault::BadGroup(group))?;
+        if self.free_len == 0 {
+            return Err(Fault::NoFreeThread);
+        }
+        self.free_len -= 1;
+        let id = self.free[self.free_len];
+        let thread = &mut self.threads[usize::from(id)];
+        *thread = Thread::new();
+        thread.alive = true;
+        thread.group = g as u8;
+        let group = &mut self.groups[g];
+        group.members[group.len] = id;
+        group.len += 1;
+        Ok(usize::from(id))
+    }
+
+    fn destroy_thread(&mut self, id: usize) {
+        let thread = &mut self.threads[id];
+        let group = &mut self.groups[usize::from(thread.group)];
+        if let Some(k) = group.members[..group.len]
+            .iter()
+            .position(|&m| usize::from(m) == id)
+        {
+            group.members.copy_within(k + 1..group.len, k);
+            group.len -= 1;
+        }
+        *thread = Thread::new();
+        self.free[self.free_len] = id as u8;
+        self.free_len += 1;
+    }
+
+    /// impacto's `ControlThreadGroup`.
+    pub(crate) fn control_group(&mut self, group: i32, control: i32) -> Result<(), Fault> {
+        let g = usize::try_from(group)
+            .ok()
+            .filter(|&g| g < MAX_GROUPS)
+            .ok_or(Fault::BadGroup(group))?;
+        let state = &mut self.groups[g].state;
+        match control {
+            0 => *state |= TF_DESTROY,
+            1 => *state |= TF_PAUSE,
+            2 => *state &= !TF_PAUSE,
+            3 => *state &= !TF_DISPLAY,
+            4 => *state |= TF_DISPLAY,
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// Loads script `id` into `buffer`, reusing the bytes of the script it replaces.
+    pub(crate) fn load<S: ScriptSource>(
+        &mut self,
+        buffer: usize,
+        id: ScriptId,
+        scripts: &mut S,
+    ) -> Result<(), Fault> {
+        let slot = self
+            .buffers
+            .get_mut(buffer)
+            .ok_or(Fault::BadBuffer(buffer as i32))?;
+        if slot.id != Some(id) {
+            let mut bytes = slot
+                .script
+                .take()
+                .map(Script::into_bytes)
+                .unwrap_or_default();
+            slot.id = None;
+            bytes.clear();
+            scripts.read(id, &mut bytes).map_err(|e| Fault::Load {
+                script: id,
+                source: Box::new(e),
+            })?;
+            slot.script = Some(Script::new(bytes)?);
+            slot.id = Some(id);
+        }
+        tracing::debug!(buffer, script = id.0, "script loaded");
+        self.globals[vars::SW_SCRIPTNO0 + buffer] = id.0 as i32;
+        Ok(())
+    }
+
+    /// The script in the buffer of thread `id`.
+    pub(crate) fn thread_script(&self, id: usize) -> Result<&Script, Fault> {
+        let buffer = self.threads[id].buffer();
+        self.script(buffer)
+    }
+
+    pub(crate) fn script(&self, buffer: i32) -> Result<&Script, Fault> {
+        usize::try_from(buffer)
+            .ok()
+            .and_then(|b| self.buffers.get(b))
+            .and_then(|b| b.script.as_ref())
+            .ok_or(Fault::BadBuffer(buffer))
+    }
+
+    /// Evaluates the expression at `at` in the script of thread `id`.
+    pub(crate) fn eval(&mut self, id: usize, at: u32) -> Result<i32, Fault> {
+        let thread = &mut self.threads[id];
+        let buffer = thread.buffer();
+        let script = usize::try_from(buffer)
+            .ok()
+            .and_then(|b| self.buffers.get(b))
+            .and_then(|b| b.script.as_ref())
+            .ok_or(Fault::BadBuffer(buffer))?;
+        let mut env = Env {
+            globals: &mut self.globals,
+            flags: &mut self.flags,
+            thread: &mut thread.words,
+            script,
+            rng: &mut self.rng,
+        };
+        Ok(expr::eval(script.bytes(), at as usize, &mut env)?.0)
+    }
+
+    pub(crate) fn get_flag(&self, index: i32) -> Result<bool, Fault> {
+        Ok(read_flag(&self.flags, index)?)
+    }
+
+    pub(crate) fn set_flag(&mut self, index: i32, value: bool) -> Result<(), Fault> {
+        Ok(write_flag(&mut self.flags, index, value)?)
+    }
+
+    /// Reads one of the flags of [`vars`], whose indices are in range.
+    pub(crate) fn engine_flag(&self, index: usize) -> bool {
+        // INVARIANT: `vars` constants are below vars::FLAGS, the size of `flags` in bits.
+        self.flags[index / 8] >> (index % 8) & 1 == 1
+    }
+
+    /// Sets one of the flags of [`vars`], whose indices are in range.
+    pub(crate) fn set_engine_flag(&mut self, index: usize, value: bool) {
+        // INVARIANT: `vars` constants are below vars::FLAGS, the size of `flags` in bits.
+        let byte = &mut self.flags[index / 8];
+        if value {
+            *byte |= 1 << (index % 8);
+        } else {
+            *byte &= !(1 << (index % 8));
+        }
+    }
+
+    pub(crate) fn set_global(&mut self, index: i32, value: i32) -> Result<(), Fault> {
+        *global_slot(&mut self.globals, index)? = value;
+        Ok(())
+    }
+
+    /// The input's answer, if any, taken so that only one wait uses it.
+    pub(crate) fn take_answer(&mut self) -> Option<i32> {
+        self.input.answer.take()
+    }
+
+    pub(crate) fn take_advance(&mut self) -> bool {
+        std::mem::take(&mut self.input.advance)
+    }
+}
+
+fn global_slot(globals: &mut [i32], index: i32) -> Result<&mut i32, ExprError> {
+    usize::try_from(index)
+        .ok()
+        .and_then(|i| globals.get_mut(i))
+        .ok_or(ExprError::GlobalOutOfRange(index))
+}
+
+fn read_flag(flags: &[u8], index: i32) -> Result<bool, ExprError> {
+    let i = usize::try_from(index).map_err(|_| ExprError::FlagOutOfRange(index))?;
+    let byte = flags.get(i / 8).ok_or(ExprError::FlagOutOfRange(index))?;
+    Ok(byte >> (i % 8) & 1 == 1)
+}
+
+fn write_flag(flags: &mut [u8], index: i32, value: bool) -> Result<(), ExprError> {
+    // impacto ignores negative flag ids when setting.
+    let Ok(i) = usize::try_from(index) else {
+        return Ok(());
+    };
+    let byte = flags
+        .get_mut(i / 8)
+        .ok_or(ExprError::FlagOutOfRange(index))?;
+    if value {
+        *byte |= 1 << (i % 8);
+    } else {
+        *byte &= !(1 << (i % 8));
+    }
+    Ok(())
+}
+
+/// The memory an expression of one thread sees.
+struct Env<'a> {
+    globals: &'a mut [i32],
+    flags: &'a mut [u8],
+    thread: &'a mut [i32; word::COUNT],
+    script: &'a Script,
+    rng: &'a mut u32,
+}
+
+impl expr::Env for Env<'_> {
+    fn global(&self, index: i32) -> Result<i32, ExprError> {
+        usize::try_from(index)
+            .ok()
+            .and_then(|i| self.globals.get(i).copied())
+            .ok_or(ExprError::GlobalOutOfRange(index))
+    }
+
+    fn set_global(&mut self, index: i32, value: i32) -> Result<(), ExprError> {
+        *global_slot(self.globals, index)? = value;
+        Ok(())
+    }
+
+    fn flag(&self, index: i32) -> Result<bool, ExprError> {
+        read_flag(self.flags, index)
+    }
+
+    fn set_flag(&mut self, index: i32, value: bool) -> Result<(), ExprError> {
+        write_flag(self.flags, index, value)
+    }
+
+    fn thread_var(&self, index: i32) -> Result<i32, ExprError> {
+        let i = usize::try_from(index).map_err(|_| ExprError::ThreadVarOutOfRange(index))?;
+        match self.thread.get(i) {
+            Some(&value) => Ok(value),
+            None => {
+                // SG0's macrosys.scx reads $T[1022] once, a typo of $W[1022] (the loop
+                // divides by $W[1022] and resets it after). The engine reads past the thread
+                // there; impacto too (undefined behavior). Unused memory reads as 0 here,
+                // which ends that loop at once, as it likely does in the game.
+                tracing::debug!(index, "read past the thread's words, taken as 0");
+                Ok(0)
+            }
+        }
+    }
+
+    fn set_thread_var(&mut self, index: i32, value: i32) -> Result<(), ExprError> {
+        *usize::try_from(index)
+            .ok()
+            .and_then(|i| self.thread.get_mut(i))
+            .ok_or(ExprError::ThreadVarOutOfRange(index))? = value;
+        Ok(())
+    }
+
+    fn label_address(&self, label: i32) -> Result<i32, ExprError> {
+        u16::try_from(label)
+            .ok()
+            .and_then(|l| self.script.label(l))
+            .map(|a| a as i32)
+            .ok_or(ExprError::BadLabel(label))
+    }
+
+    fn data(&self, address: i32, index: i32) -> Result<i32, ExprError> {
+        let at = i64::from(address) + 4 * i64::from(index);
+        usize::try_from(at)
+            .ok()
+            .and_then(|at| self.script.bytes().get(at..at.checked_add(4)?))
+            .map(|b| i32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+            .ok_or(ExprError::BadData { address, index })
+    }
+
+    fn random15(&mut self) -> u32 {
+        // xorshift32: deterministic for a given seed, unlike impacto's rand().
+        let mut x = *self.rng;
+        x ^= x << 13;
+        x ^= x >> 17;
+        x ^= x << 5;
+        *self.rng = x;
+        x >> 17
+    }
+}
+
+/// Reads the operands of an instruction in order, as impacto's `Pop*` macros do.
+pub(crate) struct Operands<'i> {
+    ops: &'i [Operand],
+    next: usize,
+}
+
+impl<'i> Operands<'i> {
+    pub(crate) fn new(ins: &'i Instruction) -> Self {
+        Self {
+            ops: ins.operands(),
+            next: 0,
+        }
+    }
+
+    fn take(&mut self) -> Result<Operand, Fault> {
+        let operand = *self
+            .ops
+            .get(self.next)
+            .ok_or(Fault::BadOperand(self.next))?;
+        self.next += 1;
+        Ok(operand)
+    }
+
+    fn bad(&self) -> Fault {
+        Fault::BadOperand(self.next - 1)
+    }
+
+    pub(crate) fn byte(&mut self) -> Result<u8, Fault> {
+        match self.take()? {
+            Operand::Byte(b) => Ok(b),
+            _ => Err(self.bad()),
+        }
+    }
+
+    pub(crate) fn word(&mut self) -> Result<u16, Fault> {
+        match self.take()? {
+            Operand::Word(w) => Ok(w),
+            _ => Err(self.bad()),
+        }
+    }
+
+    pub(crate) fn label(&mut self) -> Result<u16, Fault> {
+        match self.take()? {
+            Operand::Label(l) | Operand::FarLabel(l) => Ok(l),
+            _ => Err(self.bad()),
+        }
+    }
+
+    pub(crate) fn string(&mut self) -> Result<u16, Fault> {
+        match self.take()? {
+            Operand::String(s) => Ok(s),
+            _ => Err(self.bad()),
+        }
+    }
+
+    pub(crate) fn return_id(&mut self) -> Result<u16, Fault> {
+        match self.take()? {
+            Operand::ReturnId(r) => Ok(r),
+            _ => Err(self.bad()),
+        }
+    }
+
+    pub(crate) fn int(&mut self) -> Result<i32, Fault> {
+        match self.take()? {
+            Operand::Int(v) => Ok(v),
+            _ => Err(self.bad()),
+        }
+    }
+
+    /// Offset of the next operand, an expression, for [`Vm::eval`].
+    pub(crate) fn expr(&mut self) -> Result<u32, Fault> {
+        match self.take()? {
+            Operand::Expr(at) => Ok(at),
+            _ => Err(self.bad()),
+        }
+    }
+
+    /// Whether operands remain (optional ones, present for some types).
+    pub(crate) fn has_more(&self) -> bool {
+        self.next < self.ops.len()
+    }
+}

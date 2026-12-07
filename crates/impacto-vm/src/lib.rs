@@ -1,0 +1,40 @@
+//! SC3 virtual machine of the MAGES. engine, limited to what STEINS;GATE 0 (Steam) needs.
+//!
+//! Port of the `vm` module of impacto (Committee of Zero). The VM reads no file, draws
+//! nothing and owns no clock:
+//!
+//! - scripts come from a [`ScriptSource`] when an instruction loads one;
+//! - time advances one [`Vm::frame`] (1/60 s) at a time;
+//! - graphics, sound and video instructions become [`VmEvent`]s;
+//! - what the player does arrives as the frame's [`Input`].
+//!
+//! ```text
+//! let mut vm = Vm::new(&mut scripts, START_SCRIPT, seed)?;
+//! loop {
+//!     vm.frame(&input, &mut scripts, &mut |event| presenter.handle(event))?;
+//!     input = presenter.input();
+//! }
+//! ```
+
+pub mod analysis;
+pub mod charset;
+pub mod decode;
+mod event;
+mod exec;
+pub mod expr;
+pub mod script;
+pub mod text;
+pub mod vars;
+mod vm;
+
+#[cfg(test)]
+mod tests;
+
+pub use decode::{DecodeError, Disassembly, Instruction, Op, Operand, decode};
+pub use event::{Input, Line, MoviePosition, VmEvent, pad};
+pub use script::{Script, ScriptError, ScriptId};
+pub use text::{Text, TextError};
+pub use vm::{Fault, MAX_BUFFERS, MAX_GROUPS, MAX_PAGES, MAX_THREADS, ScriptSource, Vm, VmError};
+
+/// The script STEINS;GATE 0 (Windows) boots from: `_Startup_win.scx`.
+pub const START_SCRIPT: ScriptId = ScriptId(6);
