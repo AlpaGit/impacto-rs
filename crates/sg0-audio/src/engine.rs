@@ -41,7 +41,7 @@ pub(crate) enum Command {
     EndLoop {
         channel: Channel,
     },
-    /// Silence the sound at once, the channel keeping it as ended.
+    /// Silence the sound at once and drop the channel's request.
     Cut {
         channel: Channel,
     },
@@ -400,12 +400,13 @@ impl Controller {
         self.send(Command::Stop { channel, fade });
     }
 
-    /// Stops the player of `channel` at once, as `PlayMovie` does to the effect and voice
-    /// channels (`Game.exe` 0x47db70 calls 0x486b20, then 0x4c82f0). The game leaves the
-    /// request in place, so the channel reads as ended until the next request, and a
-    /// looping effect asked for again is still skipped.
+    /// Stops the player of `channel` at once and forgets its request, as `PlayMovie` does
+    /// to the effect and voice channels (`Game.exe` 0x47db70: 0x486b20 then 0x4c82f0 stop
+    /// the player, 0x47dde6 and 0x47de52 set the requests to -1). The channel holds its
+    /// ended sound through the usual silent 16-frame fade, then frees up.
     pub fn cut(&mut self, channel: Channel) {
         self.maintain();
+        self.requested[channel.index()] = None;
         self.send(Command::Cut { channel });
     }
 

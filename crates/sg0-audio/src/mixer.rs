@@ -215,9 +215,12 @@ impl Mixer {
                 }
             }
             Command::Cut { channel } => {
-                if let Some(playing) = &mut self.slots[channel.index()].current {
+                let slot = &mut self.slots[channel.index()];
+                if let Some(playing) = &mut slot.current {
                     playing.ended = true;
                 }
+                let old = std::mem::replace(&mut slot.request, Request::Stop);
+                retire_request(&mut self.retired, old);
             }
             Command::Resume { channel } => {
                 // SEplay type 2 (0x480e30) also drops a pending fade-in.
@@ -700,7 +703,7 @@ mod tests {
     }
 
     #[test]
-    fn a_cut_silences_at_once_and_keeps_the_request() {
+    fn a_cut_silences_at_once_and_forgets_the_request() {
         let (mut c, mut m, mut d) = engine(RATE);
         unity(&mut c);
         c.play_se(0, 3, true, false, 0, || Some(dc(3, 1.0, 10)));
@@ -708,8 +711,11 @@ mod tests {
         c.cut(Channel::Se0);
         assert!(run(&mut m, &mut d, 1).iter().all(|v| *v == 0.0));
         assert!(c.is_ended(Channel::Se0));
-        // The same loop asked for again is skipped, as in the game.
-        c.play_se(0, 3, true, false, 0, || panic!("not loaded again"));
+        // The same loop asked for again plays, after the silent fade of the cut sound.
+        c.play_se(0, 3, true, false, 0, || Some(dc(3, 0.5, 10)));
+        let after = run(&mut m, &mut d, 18);
+        assert!(close(after[17 * FRAME], 0.5));
+        assert_eq!(c.file(Channel::Se0), Some(3));
     }
 
     #[test]
