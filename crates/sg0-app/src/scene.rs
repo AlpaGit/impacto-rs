@@ -7,35 +7,14 @@ use impacto_vm::{Input, MoviePosition, Text, Vm, VmEvent, pad, vars};
 
 use crate::assets::{Archive, FileId, Loader, Request};
 use crate::chara::{self, Character, Loading, Params, Sprite};
-use crate::font::{Font, Placed, Style};
+use crate::dialogue::{self, Dialogue, TEXT};
+use crate::font::{Font, Placed};
 use crate::layout::{DESIGN_HEIGHT, DESIGN_WIDTH};
+use crate::menu::Surfaces;
 use crate::render::{Blend, Fade, Quad, QuadBatch, TextureId};
 use crate::sound::Sound;
 use crate::text;
 
-/// 1280x720 script units to design pixels.
-const UNIT: f32 = DESIGN_WIDTH as f32 / 1280.0;
-/// ADV mode 0 of `_system.scx`: text from (129, 520), 32-unit glyphs, lines 8 units apart,
-/// 1070 units wide; the speaker's name centred on (200, 678) in 20-unit glyphs.
-const TEXT_ORIGIN: (f32, f32) = (129.0 * UNIT, 520.0 * UNIT);
-const TEXT: Style = Style {
-    size: 32.0 * UNIT,
-    line_spacing: 8.0 * UNIT,
-    max_width: 1070.0 * UNIT,
-};
-const NAME_CENTER: (f32, f32) = (200.0 * UNIT, 678.0 * UNIT);
-const NAME: Style = Style {
-    size: 20.0 * UNIT,
-    line_spacing: 0.0,
-    max_width: f32::INFINITY,
-};
-/// The message window of `meswin.dds` (its first variant), drawn along the bottom edge. Its
-/// place is not in the mode table; the bottom edge fits the text's place in it.
-pub const TEXTBOX: [u32; 4] = [0, 886, 1920, 323];
-/// Window fade, in frames. impacto's CHAOS;CHILD profile uses 0.33 s; SG0's is not known.
-const WINDOW_FADE: u16 = 20;
-/// Glyphs revealed per frame. The game's text speed setting is not ported yet.
-const GLYPHS_PER_FRAME: usize = 2;
 /// Background layers the scripts use (`BGload` slots).
 const LAYERS: usize = 8;
 /// Draw layers `Game.exe`'s scene walks (0x43F790): backgrounds and characters whose
@@ -109,22 +88,15 @@ pub struct Scene<L> {
     pub loader: L,
     font: Font,
     debug: text::Font,
-    textbox: TextureId,
     layers: [Layer; LAYERS],
     characters: [Character; chara::SLOTS],
     /// By `mask.mpk` id; grows to the largest one used.
     masks: Vec<Mask>,
     /// `None` without an audio output (offline capture, no device).
     pub sound: Option<Sound>,
-    /// Frames of the window's fade done: 0 hidden, [`WINDOW_FADE`] fully shown.
-    window: u16,
-    window_open: bool,
-    line: Vec<Placed>,
-    name: Vec<Placed>,
-    /// Glyphs of the line revealed so far.
-    revealed: usize,
-    /// The VM waits for the player to read the line.
-    line_waits: bool,
+    /// The texture slots the scripts load pictures into (`LoadPic`), for the menus.
+    pub surfaces: Surfaces,
+    dialogue: Dialogue,
     choices: Vec<Choice>,
     selected: usize,
     /// The VM waits for a click without a line (a system message).
@@ -139,29 +111,17 @@ pub struct Scene<L> {
 }
 
 impl<L: Loader> Scene<L> {
-    pub fn new(
-        loader: L,
-        font: Font,
-        debug: text::Font,
-        textbox: TextureId,
-        sound: Option<Sound>,
-    ) -> Self {
+    pub fn new(loader: L, font: Font, debug: text::Font, sound: Option<Sound>) -> Self {
         Self {
             loader,
             font,
             debug,
-            textbox,
             layers: Default::default(),
             characters: Default::default(),
             masks: Vec::new(),
             sound,
-            window: 0,
-            window_open: false,
-            // Sized once for the longest lines.
-            line: Vec::with_capacity(256),
-            name: Vec::with_capacity(32),
-            revealed: 0,
-            line_waits: false,
+            surfaces: Surfaces::default(),
+            dialogue: Dialogue::default(),
             choices: Vec::new(),
             selected: 0,
             message_waits: false,
@@ -189,26 +149,14 @@ impl<L: Loader> Scene<L> {
         match event {
             VmEvent::Line(line) => {
                 let (name, body) = line.text.split_name().unwrap_or((None, line.text));
-                self.font.layout(body, TEXT_ORIGIN, TEXT, &mut self.line);
-                self.name.clear();
-                if let Some(name) = name {
-                    let width = self
-                        .font
-                        .layout(name, (0.0, NAME_CENTER.1), NAME, &mut self.name);
-                    for glyph in &mut self.name {
-                        glyph.x += NAME_CENTER.0 - width / 2.0;
-                    }
-                }
-                self.revealed = 0;
-                self.line_waits = true;
+                self.dialogue
+                    .line(&self.font, name, body, line.voice.is_some());
                 tracing::info!(script = line.script.0, line = line.line, "line");
             }
             VmEvent::Choices(choices) => self.offer(choices),
             VmEvent::SystemMessage { messages, choices } => {
                 if let Some(first) = messages.first() {
-                    self.font.layout(*first, TEXT_ORIGIN, TEXT, &mut self.line);
-                    self.name.clear();
-                    self.revealed = self.line.len();
+                    self.dialogue.message(&self.font, *first);
                 }
                 if choices.is_empty() {
                     self.message_waits = true;
@@ -231,15 +179,8 @@ impl<L: Loader> Scene<L> {
                     frames: 1,
                 });
             }
-            VmEvent::Window { open, .. } => {
-                self.window_open = open;
-                if !open {
-                    self.line.clear();
-                    self.name.clear();
-                    self.revealed = 0;
-                    self.line_waits = false;
-                }
-            }
+            // The window fades with the open flag the VM sets (see `Dialogue::frame`).
+            VmEvent::Window { open: false, .. } => self.dialogue.waits = false,
             VmEvent::Background { slot, id } => {
                 let Some(layer) = self.layers.get_mut(usize::from(slot)) else {
                     return;
@@ -302,7 +243,17 @@ impl<L: Loader> Scene<L> {
                         std::mem::replace(&mut self.characters[b].sprite, sprite);
                 }
             }
-            // Pictures, sound, saves and interface screens come later.
+            VmEvent::Picture {
+                surface,
+                archive,
+                file,
+            } => self
+                .freed
+                .extend(self.surfaces.assign(surface, archive, file)),
+            VmEvent::PictureRelease { surface } => {
+                self.freed.extend(self.surfaces.release(surface));
+            }
+            // Saves and interface screens come later.
             _ => {}
         }
     }
@@ -442,17 +393,7 @@ impl<L: Loader> Scene<L> {
             changed |= character.params != params;
             character.params = params;
         }
-        let window = if self.window_open {
-            (self.window + 1).min(WINDOW_FADE)
-        } else {
-            self.window.saturating_sub(1)
-        };
-        changed |= window != self.window;
-        self.window = window;
-        if self.revealed < self.line.len() {
-            self.revealed = (self.revealed + GLYPHS_PER_FRAME).min(self.line.len());
-            changed = true;
-        }
+        changed |= self.dialogue.frame(vm);
         changed
     }
 
@@ -475,7 +416,7 @@ impl<L: Loader> Scene<L> {
     /// Only the offline capture asks.
     #[cfg(not(any(target_os = "android", target_arch = "wasm32")))]
     pub fn line_ready(&self) -> bool {
-        self.line_waits && self.revealed == self.line.len() && self.window == WINDOW_FADE
+        self.dialogue.ready()
     }
 
     /// Click, tap, Enter or Space: picks the choice, shows the whole line, or goes on.
@@ -486,15 +427,14 @@ impl<L: Loader> Scene<L> {
             self.message_waits = false;
             return true;
         }
-        if self.revealed < self.line.len() {
-            self.revealed = self.line.len();
+        if self.dialogue.show_all() {
             return true;
         }
         // The button is both the pad's A and the message input, as in Game.exe; the VM decides
         // what it ends: a line, a key wait (flag 1205), a logo.
         self.next.advance = true;
         self.next.pressed |= pad::A;
-        self.line_waits = false;
+        self.dialogue.waits = false;
         self.message_waits = false;
         false
     }
@@ -526,7 +466,8 @@ impl<L: Loader> Scene<L> {
         true
     }
 
-    pub fn compose(&self, batch: &mut QuadBatch) {
+    /// Draws the scene; `blocks`: sheets may load as BC blocks.
+    pub fn compose(&mut self, batch: &mut QuadBatch, blocks: bool) {
         // Backgrounds then characters, each slot at `PRI` then `PRI2`, layer by layer; at
         // most 26 entries, sorted without allocating.
         let mut items = [(i32::MAX, Item::Background(0), 0u8); 2 * (LAYERS + chara::SLOTS)];
@@ -557,28 +498,20 @@ impl<L: Loader> Scene<L> {
                 Item::Character(slot) => self.characters[slot].compose(batch),
             }
         }
-        if self.window > 0 {
-            let alpha = (u32::from(self.window) * 255 / u32::from(WINDOW_FADE)) as u8;
-            let [_, _, w, h] = TEXTBOX;
-            batch.push(
-                self.textbox,
-                Blend::Alpha,
-                Quad::rect(
-                    [0.0, (DESIGN_HEIGHT - h) as f32, w as f32, h as f32],
-                    [0.0, 0.0, 1.0, 1.0],
-                    [255, 255, 255, alpha],
-                ),
-            );
-            let color = [255, 255, 255, alpha];
-            self.font.draw(batch, &self.name, NAME.size, color);
-            let shown = &self.line[..self.revealed.min(self.line.len())];
-            self.font.draw(batch, shown, TEXT.size, color);
+        if self.dialogue.visible() {
+            let (loader, pending) = (&mut self.loader, &mut self.pending);
+            let sheet = dialogue::sheet(&mut self.surfaces, blocks, &mut |request| {
+                *pending += 1;
+                loader.request(request);
+            });
+            self.dialogue.draw(batch, &self.font, sheet);
         }
         if !self.choices.is_empty() {
             for (i, choice) in self.choices.iter().enumerate() {
                 self.debug.rect(batch, choice.area, [0, 0, 0, 150]);
                 let color = if i == self.selected { HIGHLIGHT } else { WHITE };
-                self.font.draw(batch, &choice.glyphs, TEXT.size, color);
+                self.font
+                    .draw(batch, &choice.glyphs, TEXT.size, color, None);
             }
         }
     }

@@ -11,8 +11,8 @@ use crate::assets::{Archive, Asset, Chara, EntryInfo, FileId, Loaded, Loader, Re
 use crate::chara::Sprite;
 use crate::font::{self, Font, Sheet};
 use crate::layout;
-use crate::render::{Filter, QuadBatch, Renderer, TextureId};
-use crate::scene::{Scene, TEXTBOX};
+use crate::render::{Filter, QuadBatch, Renderer};
+use crate::scene::Scene;
 use crate::sound::Sound;
 use crate::text;
 
@@ -24,7 +24,6 @@ const MAX_CATCH_UP: u32 = 8;
 /// The font's first sheet, whose height is where the second one starts.
 const FONT_SHEETS: [&str; 2] = ["font_a.dds", "font_b.dds"];
 const FONT_A_HEIGHT: u32 = 4096;
-const WINDOW_SHEET: &str = "meswin.dds";
 /// The lip-sync levels of every voice, in `system.mpk`.
 const WAVTABLE: &str = "wavtable.dat";
 
@@ -64,7 +63,6 @@ struct Startup {
     sheet: Option<Sheet>,
     /// The font once both sheets are on the GPU.
     font: Option<Font>,
-    textbox: Option<TextureId>,
     /// `wavtable.dat`, read once the game runs.
     wavtable: Option<FileId>,
 }
@@ -125,7 +123,6 @@ impl<L: Loader> App<L> {
             scripts_listed: false,
             sheet: None,
             font: None,
-            textbox: None,
             wavtable: None,
         };
         let mut app = Self {
@@ -157,8 +154,8 @@ impl<L: Loader> App<L> {
         let Some(State::Loading(_, startup)) = &self.state else {
             return None;
         };
-        // Both font sheets, then the message window.
-        const OTHERS: usize = 3;
+        // Both font sheets.
+        const OTHERS: usize = 2;
         let scripts = self.scripts.listed;
         let total = if startup.scripts_listed {
             scripts + OTHERS
@@ -170,7 +167,7 @@ impl<L: Loader> App<L> {
             (Some(_), None) => 1,
             (None, None) => 0,
         };
-        let done = scripts - self.scripts.missing + sheets + usize::from(startup.textbox.is_some());
+        let done = scripts - self.scripts.missing + sheets;
         // INVARIANT: SG0 has a few hundred files to load at startup.
         Some((done as u32, total as u32))
     }
@@ -306,6 +303,34 @@ impl<L: Loader> App<L> {
                         self.dirty |= scene.chara(sprite);
                         scene.loader.recycle(sheet.rgba);
                     }
+                    (Request::Sheet(archive, id, _), Asset::Blocks(blocks)) => {
+                        let texture = self.renderer.upload_blocks(
+                            blocks.format,
+                            blocks.width,
+                            blocks.height,
+                            blocks.data(),
+                        );
+                        let (w, h) = (blocks.width, blocks.height);
+                        if !scene.surfaces.loaded(archive, id, texture, w, h) {
+                            self.renderer.remove(texture);
+                        }
+                    }
+                    (Request::Sheet(archive, id, _), Asset::Image(image)) => {
+                        let texture = self.renderer.upload(
+                            None,
+                            image.width,
+                            image.height,
+                            image.pixels(),
+                            Filter::Linear,
+                        );
+                        if !scene
+                            .surfaces
+                            .loaded(archive, id, texture, image.width, image.height)
+                        {
+                            self.renderer.remove(texture);
+                        }
+                        scene.loader.recycle(image.rgba);
+                    }
                     (Request::Bytes(Archive::SYSTEM, _), Asset::Bytes(bytes)) => {
                         if let Some(sound) = &mut scene.sound {
                             sound.set_table(bytes);
@@ -337,6 +362,7 @@ impl<L: Loader> App<L> {
                     }
                     Request::Png(_, id) => scene.picture_failed(id.0 as i32),
                     Request::Chara(id) => scene.chara_failed(id.0 as i32),
+                    Request::Sheet(archive, id, _) => scene.surfaces.failed(archive, id),
                     Request::Bytes(archive, id) => {
                         if let Some(sound) = &mut scene.sound {
                             sound.failed(archive, id.0);
@@ -381,20 +407,15 @@ impl<L: Loader> App<L> {
             }
             (Request::Index(archive), Asset::Index(entries)) if archive == Archive::SYSTEM => {
                 let find = |name: &str| find(&entries, name);
-                match (
-                    find(FONT_SHEETS[0]),
-                    find(FONT_SHEETS[1]),
-                    find(WINDOW_SHEET),
-                ) {
-                    (Some(a), Some(b), Some(window)) => {
+                match (find(FONT_SHEETS[0]), find(FONT_SHEETS[1])) {
+                    (Some(a), Some(b)) => {
                         startup.wavtable = find(WAVTABLE);
                         loader.request(Request::FontSheet(Archive::SYSTEM, a, 0));
                         loader.request(Request::FontSheet(Archive::SYSTEM, b, FONT_A_HEIGHT));
-                        loader.request(Request::DdsCrop(Archive::SYSTEM, window, TEXTBOX));
                     }
                     _ => {
                         return State::Message(format!(
-                            "system.mpk ne contient pas la police ou la fenêtre de texte.\n\n{}",
+                            "system.mpk ne contient pas la police du jeu.\n\n{}",
                             self.hint
                         ));
                     }
@@ -414,23 +435,12 @@ impl<L: Loader> App<L> {
                     Err(message) => return State::Message(message),
                 },
             },
-            (Request::DdsCrop(..), Asset::Image(image)) => {
-                startup.textbox = Some(self.renderer.upload(
-                    None,
-                    image.width,
-                    image.height,
-                    image.pixels(),
-                    Filter::Linear,
-                ));
-                loader.recycle(image.rgba);
-            }
             (request, _) => tracing::warn!(?request, "unexpected answer while loading"),
         }
         match startup {
             Startup {
                 scripts_listed: true,
                 font: Some(font),
-                textbox: Some(textbox),
                 ..
             } if self.scripts.missing == 0 => {
                 match Vm::new(&mut self.scripts, START_SCRIPT, self.seed) {
@@ -438,7 +448,7 @@ impl<L: Loader> App<L> {
                         tracing::info!("game started");
                         self.dirty = true;
                         let sound = self.sound.take().map(Sound::new);
-                        let mut scene = Scene::new(loader, font, self.debug, textbox, sound);
+                        let mut scene = Scene::new(loader, font, self.debug, sound);
                         if let (Some(_), Some(id)) = (&scene.sound, startup.wavtable) {
                             scene.loader.request(Request::Bytes(Archive::SYSTEM, id));
                             scene.pending += 1;
@@ -507,8 +517,13 @@ impl<L: Loader> App<L> {
 
     fn compose(&mut self) {
         self.batch.clear();
+        let blocks = self.renderer.supports_bc();
+        if let Some(State::Running(game)) = &mut self.state {
+            game.scene.compose(&mut self.batch, blocks);
+            return;
+        }
         match &self.state {
-            Some(State::Running(game)) => game.scene.compose(&mut self.batch),
+            Some(State::Running(_)) => {}
             Some(State::Loading(..)) | None => {
                 // A few hundred short strings over the whole startup.
                 let text = match self.startup() {

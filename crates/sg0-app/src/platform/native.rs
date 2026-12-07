@@ -49,7 +49,7 @@ pub fn run(event_loop: EventLoop<Loaded>, usrdir: PathBuf, hint: String, seed: u
         instance: wgpu::Instance::new(
             wgpu::InstanceDescriptor::new_without_display_handle_from_env(),
         ),
-        _output: output,
+        output,
         pending: Some((loader, hint, seed, sound)),
         window: None,
         clock: None,
@@ -66,7 +66,7 @@ pub fn run(event_loop: EventLoop<Loaded>, usrdir: PathBuf, hint: String, seed: u
 struct Shell {
     instance: wgpu::Instance,
     /// Plays while it lives; kept on the event loop's thread, which created it.
-    _output: Option<sg0_audio::Output>,
+    output: Option<sg0_audio::Output>,
     /// Handed to the app when the first window gives us a GPU.
     pending: Option<(ThreadLoader, String, u32, Option<sg0_audio::Controller>)>,
     /// When the game's frame 0 was, and how many frames ran since; `None` while in the
@@ -249,6 +249,11 @@ impl ApplicationHandler<Loaded> for Shell {
     }
 
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+        if let Some(output) = &self.output
+            && let Err(error) = output.resume()
+        {
+            tracing::warn!(%error, "the sound could not play again");
+        }
         if let Err(error) = self.start(event_loop) {
             self.error = Some(error);
             event_loop.exit();
@@ -257,10 +262,13 @@ impl ApplicationHandler<Loaded> for Shell {
 
     fn suspended(&mut self, _event_loop: &ActiveEventLoop) {
         self.surface = None;
-        // The game pauses in the background, as on the original.
+        // The game pauses in the background, as on the original, and so does its sound.
         self.clock = None;
-        // TEMP: pause the sound output here and play it again in `resumed` (waits for: a
-        // pause on `sg0_audio::Output`, whose stream is private).
+        if let Some(output) = &self.output
+            && let Err(error) = output.pause()
+        {
+            tracing::warn!(%error, "the sound could not pause");
+        }
     }
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {

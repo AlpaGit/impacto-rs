@@ -3,7 +3,7 @@
 use anyhow::{Result, ensure};
 use impacto_assets::{BcFormat, Dds, RgbaImage};
 
-use super::{Image, Rect, premultiply};
+use super::{Asset, Blocks, Image, Rect, premultiply};
 use crate::font;
 
 /// Decodes the part `rect` of a sheet, premultiplied. The sheet is decoded whole by
@@ -34,6 +34,40 @@ pub fn crop(bytes: &[u8], [x, y, width, height]: Rect, mut image: RgbaImage) -> 
         height,
         opaque,
     })
+}
+
+/// A whole sheet: its first level's GPU blocks as they are in the file when `raw` (the GPU
+/// samples BC itself), else decoded and premultiplied. Gives the file's buffer back when it
+/// is not kept.
+pub fn sheet(bytes: Vec<u8>, raw: bool, image: RgbaImage) -> Result<(Asset, Option<Vec<u8>>)> {
+    if !raw {
+        let dds = Dds::parse(&bytes)?;
+        let rect = [0, 0, dds.width(), dds.height()];
+        let image = crop(&bytes, rect, image)?;
+        return Ok((Asset::Image(image), Some(bytes)));
+    }
+    let (format, width, height, range) = {
+        let dds = Dds::parse(&bytes)?;
+        let level = dds
+            .level(0)
+            .ok_or_else(|| anyhow::anyhow!("the sheet has no image"))?;
+        // Where the level lies in the file, kept whole: no copy of its few megabytes.
+        let start = level.data.as_ptr() as usize - bytes.as_ptr() as usize;
+        (
+            dds.format(),
+            level.width,
+            level.height,
+            start..start + level.data.len(),
+        )
+    };
+    let blocks = Blocks {
+        format,
+        width,
+        height,
+        range,
+        file: bytes,
+    };
+    Ok((Asset::Blocks(blocks), None))
 }
 
 /// Decodes a sheet of the font. Its glyphs are white: only their alpha matters, which this

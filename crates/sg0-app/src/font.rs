@@ -87,6 +87,8 @@ pub struct Placed {
     pub glyph: u16,
     pub x: f32,
     pub y: f32,
+    /// Rank of the glyph in its text, spaces included: the game reveals glyphs in this order.
+    pub rank: u16,
 }
 
 /// How a block of text is laid out, in design pixels.
@@ -172,11 +174,14 @@ impl Font {
         // Index in `out` and pen position just after the last space of the line.
         let mut wrap: Option<(usize, f32)> = None;
         let mut in_ruby = false;
+        let mut rank = 0u16;
         for token in text.tokens() {
             let Ok(token) = token else { break };
             match token {
                 Token::Glyph(glyph) if !in_ruby => {
                     let advance = self.advance(glyph, style.size);
+                    let this = rank;
+                    rank = rank.saturating_add(1);
                     let space = is_space(glyph);
                     if x + advance > style.max_width && out.len() > line_start && !space {
                         // Move the end of the line, from the last space, to a new line.
@@ -198,7 +203,12 @@ impl Font {
                         }
                         continue;
                     }
-                    out.push(Placed { glyph, x, y });
+                    out.push(Placed {
+                        glyph,
+                        x,
+                        y,
+                        rank: this,
+                    });
                     x += advance;
                     if glyph >= FULL_WIDTH {
                         // Japanese wraps after any character.
@@ -224,18 +234,44 @@ impl Font {
     }
 
     /// Draws `placed` at `size`, filled with `color` and outlined in black: every outline
-    /// first, then every fill, as `Game.exe` 0x469340 does.
-    pub fn draw(&self, batch: &mut QuadBatch, placed: &[Placed], size: f32, color: [u8; 4]) {
-        let [.., alpha] = color;
-        let [r, g, b] = OUTLINE;
+    /// first, then every fill, as `Game.exe` 0x469340 does. With `alphas`, each glyph's
+    /// opacity is also scaled by its own (of 255).
+    pub fn draw(
+        &self,
+        batch: &mut QuadBatch,
+        placed: &[Placed],
+        size: f32,
+        color: [u8; 4],
+        alphas: Option<&[u8]>,
+    ) {
+        let [r, g, b, alpha] = color;
+        let alpha_of = |i: usize| match alphas.and_then(|a| a.get(i)) {
+            // Rounded product of two opacities of 255.
+            Some(&a) => ((u16::from(a) * u16::from(alpha) + 127) / 255) as u8,
+            None => alpha,
+        };
+        let [or, og, ob] = OUTLINE;
         for offset in [-PX, PX] {
-            for p in placed {
-                self.glyph(batch, p, size, offset, [r, g, b, alpha]);
+            for (i, p) in placed.iter().enumerate() {
+                let a = alpha_of(i);
+                if a != 0 {
+                    self.glyph(batch, p, size, offset, [or, og, ob, a]);
+                }
             }
         }
-        for p in placed {
-            self.glyph(batch, p, size, 0.0, color);
+        for (i, p) in placed.iter().enumerate() {
+            let a = alpha_of(i);
+            if a != 0 {
+                self.glyph(batch, p, size, 0.0, [r, g, b, a]);
+            }
         }
+    }
+
+    /// Where the pen stands after `placed`'s last glyph at `size`: its x, and its line's y.
+    pub fn end_of(&self, placed: &[Placed], size: f32) -> Option<(f32, f32)> {
+        placed
+            .last()
+            .map(|p| (p.x + self.advance(p.glyph, size), p.y))
     }
 
     fn glyph(&self, batch: &mut QuadBatch, p: &Placed, size: f32, offset: f32, color: [u8; 4]) {
@@ -388,7 +424,7 @@ mod tests {
         let font = font(&[]);
         font.layout(Text::new(&bytes), (100.0, 200.0), STYLE, &mut placed);
         let mut batch = QuadBatch::with_capacity(3);
-        font.draw(&mut batch, &placed, 48.0, [255; 4]);
+        font.draw(&mut batch, &placed, 48.0, [255; 4], None);
         let quads = batch.quads();
         let origins: Vec<[f32; 2]> = quads.iter().map(|q| q.origin).collect();
         assert_eq!(origins, [[98.5, 198.5], [101.5, 201.5], [100.0, 200.0]]);

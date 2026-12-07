@@ -44,9 +44,13 @@ pub async fn request_device(
         .context("no GPU adapter")?;
     let info = adapter.get_info();
     tracing::info!(name = %info.name, backend = ?info.backend, "GPU adapter");
+    // BC textures go to the GPU as they are where it samples them (PC, most browsers);
+    // elsewhere (Mali) they are decoded at load.
+    let features = adapter.features() & wgpu::Features::TEXTURE_COMPRESSION_BC;
     let (device, queue) = adapter
         .request_device(&wgpu::DeviceDescriptor {
             label: Some("sg0"),
+            required_features: features,
             // WebGL 2 limits are the lowest common ground; only the texture size follows the
             // adapter, since some backgrounds are wider than 2048 pixels.
             required_limits: wgpu::Limits::downlevel_webgl2_defaults()
@@ -73,14 +77,31 @@ struct Texture {
     texture: wgpu::Texture,
     bind_group: wgpu::BindGroup,
     filter: Filter,
+    /// A render target's view, for drawing into it.
+    target: Option<wgpu::TextureView>,
+}
+
+/// What the shaders need to know of a texture (`TexInfo` in `shader.wgsl`).
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct TexInfo {
+    /// 1 when the texels are straight alpha (BC blocks, as the game has them), 0 when
+    /// premultiplied.
+    straight: u32,
+    _pad: [u32; 3],
 }
 
 pub struct Renderer {
     device: wgpu::Device,
     queue: wgpu::Queue,
     /// One pipeline per [`Blend`] mode, in [`Self::pipeline`]'s order.
-    pipelines: [wgpu::RenderPipeline; 7],
+    pipelines: [wgpu::RenderPipeline; 8],
     bind_layout: wgpu::BindGroupLayout,
+    /// [`TexInfo`] for premultiplied textures, then for straight ones; shared by every bind
+    /// group.
+    infos: [wgpu::Buffer; 2],
+    /// Format of the screen, which render targets share so that one pipeline draws both.
+    target_format: wgpu::TextureFormat,
     linear: wgpu::Sampler,
     nearest: wgpu::Sampler,
     /// Format of the textures: sRGB when the target is, so that sampling and writing cancel
@@ -157,7 +178,27 @@ impl Renderer {
                     ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
                     count: None,
                 },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
             ],
+        });
+        let infos = [0, 1].map(|straight| {
+            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("texture info"),
+                contents: bytemuck::bytes_of(&TexInfo {
+                    straight,
+                    _pad: [0; 3],
+                }),
+                usage: wgpu::BufferUsages::UNIFORM,
+            })
         });
         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("quads"),
@@ -242,6 +283,16 @@ impl Renderer {
         // premultiplied at load, so bilinear filtering never bleeds the colour of
         // transparent pixels into edges.
         let premultiplied = Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING);
+        // `Game.exe`'s mode 2, SRC_ALPHA + ONE, on premultiplied colours.
+        let add = wgpu::BlendComponent {
+            src_factor: wgpu::BlendFactor::One,
+            dst_factor: wgpu::BlendFactor::One,
+            operation: wgpu::BlendOperation::Add,
+        };
+        let additive = Some(wgpu::BlendState {
+            color: add,
+            alpha: add,
+        });
         let pipelines = [
             pipeline(None, "fs_main", false),
             pipeline(premultiplied, "fs_main", false),
@@ -250,6 +301,7 @@ impl Renderer {
             pipeline(premultiplied, "fs_mono_overlay", false),
             pipeline(premultiplied, "fs_invert", false),
             pipeline(premultiplied, "fs_masked", true),
+            pipeline(additive, "fs_main", false),
         ];
         let sampler = |filter| {
             device.create_sampler(&wgpu::SamplerDescriptor {
@@ -272,6 +324,8 @@ impl Renderer {
             queue,
             pipelines,
             bind_layout,
+            infos,
+            target_format: target,
             linear,
             nearest,
             texture_format,
@@ -291,6 +345,7 @@ impl Renderer {
             Blend::MonoOverlay => 4,
             Blend::Invert => 5,
             Blend::Masked(_) => 6,
+            Blend::Add => 7,
         }
     }
 
@@ -363,7 +418,7 @@ impl Renderer {
             wgpu::util::TextureDataOrder::LayerMajor,
             rgba,
         );
-        self.insert(texture, filter)
+        self.insert(texture, filter, false)
     }
 
     /// A coverage texture (one byte per pixel, as [`Blend::Text`] reads it), empty until
@@ -384,7 +439,7 @@ impl Renderer {
             view_formats: &[],
             texture_binding_view_dimension: None,
         });
-        self.insert(texture, Filter::Linear)
+        self.insert(texture, Filter::Linear, false)
     }
 
     /// Writes `width * height` bytes of coverage at row `y` of a coverage texture.
@@ -414,13 +469,88 @@ impl Renderer {
         );
     }
 
+    /// The GPU samples BC1 and BC3 blocks itself: [`Self::upload_blocks`] works.
+    pub fn supports_bc(&self) -> bool {
+        self.device
+            .features()
+            .contains(wgpu::Features::TEXTURE_COMPRESSION_BC)
+    }
+
+    /// A texture of BC blocks (straight alpha, as the game's DDS files hold them), sampled
+    /// by the GPU as they are. Needs [`Self::supports_bc`].
+    pub fn upload_blocks(
+        &mut self,
+        format: impacto_assets::BcFormat,
+        width: u32,
+        height: u32,
+        data: &[u8],
+    ) -> TextureId {
+        let srgb = self.texture_format.has_srgb_suffix();
+        let (format, block_bytes) = match (format, srgb) {
+            (impacto_assets::BcFormat::Bc1, false) => (wgpu::TextureFormat::Bc1RgbaUnorm, 8),
+            (impacto_assets::BcFormat::Bc1, true) => (wgpu::TextureFormat::Bc1RgbaUnormSrgb, 8),
+            (impacto_assets::BcFormat::Bc3, false) => (wgpu::TextureFormat::Bc3RgbaUnorm, 16),
+            (impacto_assets::BcFormat::Bc3, true) => (wgpu::TextureFormat::Bc3RgbaUnormSrgb, 16),
+        };
+        let size = wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        };
+        let texture = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("blocks"),
+            size,
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        });
+        self.queue.write_texture(
+            texture.as_image_copy(),
+            data,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(width.div_ceil(4) * block_bytes),
+                rows_per_image: None,
+            },
+            size,
+        );
+        self.insert(texture, Filter::Linear, true)
+    }
+
+    /// A texture to draw into (see [`QuadBatch::begin_target`]), then to draw with.
+    // TEMP: used once the app draws sg0-menus (waits for: the VM/menus native-step contract)
+    #[expect(dead_code, reason = "drawn once sg0-menus is wired into the app")]
+    pub fn create_target(&mut self, width: u32, height: u32) -> TextureId {
+        let texture = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("target"),
+            size: wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: self.target_format,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        });
+        self.insert(texture, Filter::Linear, false)
+    }
+
     /// Largest width or height a texture may have.
     pub fn max_texture_side(&self) -> u32 {
         self.device.limits().max_texture_dimension_2d
     }
 
-    fn insert(&mut self, texture: wgpu::Texture, filter: Filter) -> TextureId {
+    fn insert(&mut self, texture: wgpu::Texture, filter: Filter, straight: bool) -> TextureId {
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let info = &self.infos[usize::from(straight)];
         let sampler = match filter {
             Filter::Linear => &self.linear,
             Filter::Nearest => &self.nearest,
@@ -437,12 +567,21 @@ impl Renderer {
                     binding: 1,
                     resource: wgpu::BindingResource::Sampler(sampler),
                 },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: info.as_entire_binding(),
+                },
             ],
         });
+        let target = texture
+            .usage()
+            .contains(wgpu::TextureUsages::RENDER_ATTACHMENT)
+            .then(|| texture.create_view(&wgpu::TextureViewDescriptor::default()));
         let entry = Some(Texture {
             texture,
             bind_group,
             filter,
+            target,
         });
         let slot = match self.textures.iter().position(Option::is_none) {
             Some(free) => {
@@ -484,15 +623,55 @@ impl Renderer {
         let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
-        {
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+        let screen = layout::letterbox(width, height);
+        let mut screen_cleared = false;
+        for (index, pass) in batch.passes().iter().enumerate() {
+            let draws = batch.pass_draws(index);
+            let (view, load, viewport) = match pass.target {
+                Some(id) => {
+                    let Some(Some(Texture {
+                        target: Some(view),
+                        texture,
+                        ..
+                    })) = self.textures.get(id.0 as usize)
+                    else {
+                        panic!("drawing into {id:?}, which is no render target");
+                    };
+                    let size = texture.size();
+                    let load = match pass.clear {
+                        Some(c) => wgpu::LoadOp::Clear(color(c)),
+                        None => wgpu::LoadOp::Load,
+                    };
+                    (
+                        view,
+                        load,
+                        layout::Viewport {
+                            x: 0,
+                            y: 0,
+                            width: size.width,
+                            height: size.height,
+                        },
+                    )
+                }
+                None => {
+                    // The screen is cleared once, by its first pass.
+                    let load = if screen_cleared {
+                        wgpu::LoadOp::Load
+                    } else {
+                        wgpu::LoadOp::Clear(wgpu::Color::BLACK)
+                    };
+                    screen_cleared = true;
+                    (target, load, screen)
+                }
+            };
+            let mut render = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("frame"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: target,
+                    view,
                     depth_slice: None,
                     resolve_target: None,
                     ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        load,
                         store: wgpu::StoreOp::Store,
                     },
                 })],
@@ -501,37 +680,48 @@ impl Renderer {
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
-            let view = layout::letterbox(width, height);
-            if !view.is_empty() && !batch.draws().is_empty() {
-                // Whole pixels, far below f32's exact integer range.
-                pass.set_viewport(
-                    view.x as f32,
-                    view.y as f32,
-                    view.width as f32,
-                    view.height as f32,
-                    0.0,
-                    1.0,
-                );
-                let mut bound = None;
-                for draw in batch.draws() {
-                    let pipeline = Self::pipeline(draw.blend);
-                    if bound != Some(pipeline) {
-                        pass.set_pipeline(&self.pipelines[pipeline]);
-                        bound = Some(pipeline);
-                    }
-                    pass.set_bind_group(0, self.bind_group(draw.texture), &[]);
-                    let instances = match draw.blend {
-                        Blend::Masked(mask) => {
-                            pass.set_bind_group(1, self.bind_group(mask), &[]);
-                            &self.masked
-                        }
-                        _ => &self.instances,
-                    };
-                    pass.set_vertex_buffer(0, instances.slice(draw.first, draw.count));
-                    pass.draw(0..4, 0..draw.count);
+            if viewport.is_empty() || draws.is_empty() {
+                continue;
+            }
+            // Whole pixels, far below f32's exact integer range.
+            render.set_viewport(
+                viewport.x as f32,
+                viewport.y as f32,
+                viewport.width as f32,
+                viewport.height as f32,
+                0.0,
+                1.0,
+            );
+            let mut bound = None;
+            for draw in draws {
+                let pipeline = Self::pipeline(draw.blend);
+                if bound != Some(pipeline) {
+                    render.set_pipeline(&self.pipelines[pipeline]);
+                    bound = Some(pipeline);
                 }
+                render.set_bind_group(0, self.bind_group(draw.texture), &[]);
+                let instances = match draw.blend {
+                    Blend::Masked(mask) => {
+                        render.set_bind_group(1, self.bind_group(mask), &[]);
+                        &self.masked
+                    }
+                    _ => &self.instances,
+                };
+                render.set_vertex_buffer(0, instances.slice(draw.first, draw.count));
+                render.draw(0..4, 0..draw.count);
             }
         }
         self.queue.submit([encoder.finish()]);
+    }
+}
+
+/// An RGBA colour as wgpu takes it.
+fn color([r, g, b, a]: [u8; 4]) -> wgpu::Color {
+    let c = |v: u8| f64::from(v) / 255.0;
+    wgpu::Color {
+        r: c(r),
+        g: c(g),
+        b: c(b),
+        a: c(a),
     }
 }

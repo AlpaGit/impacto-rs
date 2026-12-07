@@ -8,8 +8,10 @@
 mod app;
 pub mod assets;
 mod chara;
+mod dialogue;
 mod font;
 mod layout;
+mod menu;
 pub mod platform;
 mod render;
 mod scene;

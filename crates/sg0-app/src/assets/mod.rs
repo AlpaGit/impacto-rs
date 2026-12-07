@@ -107,6 +107,9 @@ pub enum Request {
     /// A sheet of the game font (a DDS entry) whose first pixel row is that row of the font's
     /// grid of glyphs: its coverage and the ink bounds of its glyphs.
     FontSheet(Archive, FileId, u32),
+    /// A whole DDS sheet (the menus' pictures): its GPU blocks as they are when the flag is
+    /// set (the GPU samples BC), else decoded.
+    Sheet(Archive, FileId, bool),
     /// Character sprite `FileId` of `chara.mpk`: its tile sheet (that PNG entry) and its
     /// layout (the next entry, the `.lay`), as impacto's `Character2D::LoadSync` pairs them.
     Chara(FileId),
@@ -120,6 +123,23 @@ pub enum Asset {
     Image(Image),
     FontSheet(font::Sheet),
     Chara(Chara),
+    Blocks(Blocks),
+}
+
+/// A picture as GPU blocks: `file[range]`, the first level of a DDS file kept whole.
+#[derive(Debug)]
+pub struct Blocks {
+    pub format: impacto_assets::BcFormat,
+    pub width: u32,
+    pub height: u32,
+    pub range: std::ops::Range<usize>,
+    pub file: Vec<u8>,
+}
+
+impl Blocks {
+    pub fn data(&self) -> &[u8] {
+        &self.file[self.range.clone()]
+    }
 }
 
 /// A character sprite: tiles of `sheet` placed by `layout`.
@@ -192,6 +212,18 @@ pub async fn load<S: Source>(
         Request::Png(archive, id) => (archive, id, Decode::Png),
         Request::DdsCrop(archive, id, rect) => (archive, id, Decode::DdsCrop(rect)),
         Request::FontSheet(archive, id, row) => (archive, id, Decode::FontSheet(row)),
+        Request::Sheet(archive, id, raw) => {
+            let result = match source.read(archive, id, std::mem::take(buf)).await {
+                Ok(bytes) => dds::sheet(bytes, raw, image).map(|(asset, back)| {
+                    if let Some(back) = back {
+                        *buf = back;
+                    }
+                    asset
+                }),
+                Err(error) => Err(error),
+            };
+            return Loaded { request, result };
+        }
         Request::Chara(id) => {
             let result = chara(source, id, buf, image).await.map(Asset::Chara);
             return Loaded { request, result };

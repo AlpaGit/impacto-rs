@@ -122,6 +122,9 @@ pub enum Blend {
     Invert,
     /// Through a mask texture: the quads of [`QuadBatch::masked`].
     Masked(TextureId),
+    /// Added to what is under it, scaled by its alpha (`Game.exe`'s blend mode 2: the
+    /// menus' emblems and glowing buttons).
+    Add,
 }
 
 /// Consecutive quads sharing one texture and blend mode: one draw call. `first` indexes
@@ -134,6 +137,16 @@ pub struct Draw {
     pub count: u32,
 }
 
+/// Draws into one target: the screen (`None`), or a texture of
+/// `Renderer::create_target`, cleared first to `clear` when given. They start at draw
+/// `first` and end where the next pass starts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Pass {
+    pub target: Option<TextureId>,
+    pub clear: Option<[u8; 4]>,
+    first: usize,
+}
+
 /// Quads in drawing order. The lists keep their capacity from frame to frame, so a frame
 /// allocates nothing once the batch has grown to the largest scene seen.
 pub struct QuadBatch {
@@ -141,7 +154,15 @@ pub struct QuadBatch {
     /// Kept apart: only fades use them, and their instances are larger.
     masked: Vec<MaskedQuad>,
     draws: Vec<Draw>,
+    /// Never empty: the first pass draws to the screen.
+    passes: Vec<Pass>,
 }
+
+const SCREEN: Pass = Pass {
+    target: None,
+    clear: None,
+    first: 0,
+};
 
 impl QuadBatch {
     pub fn with_capacity(quads: usize) -> Self {
@@ -150,6 +171,12 @@ impl QuadBatch {
             masked: Vec::new(),
             // A new draw starts at each texture change: far fewer than quads in practice.
             draws: Vec::with_capacity(quads / 8 + 1),
+            // A screen pass and, at most, a target and the screen again.
+            passes: {
+                let mut passes = Vec::with_capacity(3);
+                passes.push(SCREEN);
+                passes
+            },
         }
     }
 
@@ -157,6 +184,48 @@ impl QuadBatch {
         self.quads.clear();
         self.masked.clear();
         self.draws.clear();
+        self.passes.clear();
+        self.passes.push(SCREEN);
+    }
+
+    /// The quads from here on draw into `target`, cleared first to `clear` when given,
+    /// until [`Self::end_target`].
+    pub fn begin_target(&mut self, target: TextureId, clear: Option<[u8; 4]>) {
+        self.start_pass(Pass {
+            target: Some(target),
+            clear,
+            first: 0,
+        });
+    }
+
+    /// The quads from here on draw to the screen again, over what it already shows.
+    pub fn end_target(&mut self) {
+        self.start_pass(SCREEN);
+    }
+
+    fn start_pass(&mut self, pass: Pass) {
+        let first = self.draws.len();
+        match self.passes.last_mut() {
+            // A pass without draws is replaced; the screen's first one keeps its clear.
+            Some(last) if last.first == first && (last.target.is_some() || first > 0) => {
+                *last = Pass { first, ..pass };
+            }
+            _ => self.passes.push(Pass { first, ..pass }),
+        }
+    }
+
+    pub fn passes(&self) -> &[Pass] {
+        &self.passes
+    }
+
+    /// The draws of pass `index`.
+    pub fn pass_draws(&self, index: usize) -> &[Draw] {
+        let first = self.passes[index].first;
+        let end = self
+            .passes
+            .get(index + 1)
+            .map_or(self.draws.len(), |p| p.first);
+        &self.draws[first..end]
     }
 
     /// Adds a quad on top of the previous ones; it joins the last draw if it uses the same
@@ -195,8 +264,13 @@ impl QuadBatch {
     }
 
     fn join(&mut self, texture: TextureId, blend: Blend, index: u32) {
+        // A draw never spans two passes.
+        let pass_start = self.passes.last().map_or(0, |p| p.first);
+        let in_pass = self.draws.len() > pass_start;
         match self.draws.last_mut() {
-            Some(draw) if draw.texture == texture && draw.blend == blend => draw.count += 1,
+            Some(draw) if in_pass && draw.texture == texture && draw.blend == blend => {
+                draw.count += 1;
+            }
             _ => self.draws.push(Draw {
                 texture,
                 blend,
@@ -214,6 +288,11 @@ impl QuadBatch {
         &self.masked
     }
 
+    // TEMP: used once the app draws sg0-menus (waits for: the VM/menus native-step contract)
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "drawn once sg0-menus is wired into the app")
+    )]
     pub fn draws(&self) -> &[Draw] {
         &self.draws
     }
@@ -277,6 +356,23 @@ mod tests {
             ]
         );
         assert_eq!(batch.masked()[1].quad, quad(2.0));
+    }
+
+    #[test]
+    fn targets_split_the_draws_into_passes_and_draws_never_span_them() {
+        let (a, t) = (TextureId(0), TextureId(1));
+        let mut batch = QuadBatch::with_capacity(4);
+        batch.push(a, Blend::Alpha, quad(0.0));
+        batch.begin_target(t, Some([0, 0, 0, 255]));
+        batch.push(a, Blend::Alpha, quad(1.0));
+        batch.end_target();
+        batch.push(t, Blend::Add, quad(2.0));
+        batch.push(a, Blend::Alpha, quad(3.0));
+        let passes: Vec<(Option<TextureId>, usize)> = (0..batch.passes().len())
+            .map(|i| (batch.passes()[i].target, batch.pass_draws(i).len()))
+            .collect();
+        assert_eq!(passes, [(None, 1), (Some(t), 1), (None, 2)]);
+        assert_eq!(batch.passes()[1].clear, Some([0, 0, 0, 255]));
     }
 
     #[test]

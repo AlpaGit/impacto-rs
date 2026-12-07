@@ -42,6 +42,19 @@ fn vs_main(
 @group(0) @binding(0) var tex: texture_2d<f32>;
 @group(0) @binding(1) var tex_sampler: sampler;
 
+// 1 when the texture holds straight alpha (BC blocks as the game has them), 0 when its colours
+// are premultiplied.
+struct TexInfo {
+    straight: u32,
+}
+@group(0) @binding(2) var<uniform> info: TexInfo;
+
+// The texel, premultiplied whatever the texture holds.
+fn texel(uv: vec2f) -> vec4f {
+    let t = textureSample(tex, tex_sampler, uv);
+    return select(t, vec4f(t.rgb * t.a, t.a), info.straight != 0u);
+}
+
 fn premultiplied(color: vec4f) -> vec4f {
     return vec4f(color.rgb * color.a, color.a);
 }
@@ -54,7 +67,7 @@ fn straight(texel: vec4f) -> vec4f {
 // sh001tlv: texel times tint.
 @fragment
 fn fs_main(in: Varyings) -> @location(0) vec4f {
-    return textureSample(tex, tex_sampler, in.uv) * premultiplied(in.color);
+    return texel(in.uv) * premultiplied(in.color);
 }
 
 fn luma(c: vec3f) -> f32 {
@@ -64,14 +77,14 @@ fn luma(c: vec3f) -> f32 {
 // sh030tlv: grey by luma, then tinted.
 @fragment
 fn fs_mono(in: Varyings) -> @location(0) vec4f {
-    let t = straight(textureSample(tex, tex_sampler, in.uv));
+    let t = straight(texel(in.uv));
     return premultiplied(vec4f(vec3f(luma(t.rgb)), t.a) * in.color);
 }
 
 // sh031tlv: grey by luma, the tint laid over it in overlay mode.
 @fragment
 fn fs_mono_overlay(in: Varyings) -> @location(0) vec4f {
-    let t = straight(textureSample(tex, tex_sampler, in.uv));
+    let t = straight(texel(in.uv));
     let y = vec3f(luma(t.rgb));
     let low = 2.0 * y * in.color.rgb;
     let high = 1.0 - 2.0 * (1.0 - y) * (1.0 - in.color.rgb);
@@ -81,7 +94,7 @@ fn fs_mono_overlay(in: Varyings) -> @location(0) vec4f {
 // sh032tlv: tinted, then colours inverted.
 @fragment
 fn fs_invert(in: Varyings) -> @location(0) vec4f {
-    let t = straight(textureSample(tex, tex_sampler, in.uv)) * in.color;
+    let t = straight(texel(in.uv)) * in.color;
     return premultiplied(vec4f(1.0 - t.rgb, t.a));
 }
 
@@ -132,5 +145,5 @@ fn fs_masked(in: MaskedVaryings) -> @location(0) vec4f {
     let m = textureSample(mask, mask_sampler, in.mask_uv).a;
     let alpha = saturate(m * in.fade.x + in.fade.y);
     // Premultiplied: scaling alpha scales the whole colour.
-    return textureSample(tex, tex_sampler, in.uv) * in.color * alpha;
+    return texel(in.uv) * in.color * alpha;
 }
