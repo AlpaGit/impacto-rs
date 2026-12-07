@@ -1,6 +1,9 @@
 //! Textured quads collected for one frame and grouped into as few draw calls as possible.
 
 /// One textured rectangle, as the vertex shader reads it (one instance per quad).
+///
+/// Deviation from impacto, which writes four 40-byte vertices per sprite (float colour and
+/// mask coordinates in each): one 36-byte instance, a quarter of the upload per sprite.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct Quad {
