@@ -34,7 +34,8 @@ commenté dans le code (« impacto fait X ; le jeu fait Y, vérifié sur … »)
   rectangles, ses compteurs d'images, ses modes de mélange (l'emblème et les boutons
   s'ajoutent à l'écran) et ses bizarreries (pas de son natif : le jeu appelle une fonction
   vide, les scripts jouent les sons). Le texte système prend ses largeurs dans la table du
-  jeu, pas dans l'encre des glyphes. Écarts : un toucher ouvre l'élément touché du menu
+  jeu, pas dans l'encre des glyphes, et celles du patch français pour les lettres qu'il
+  ajoute (le jeu y laisse une case pleine, que la DLL du patch corrige en mémoire). Écarts : un toucher ouvre l'élément touché du menu
   système (le jeu lirait l'élément survolé avant) ; le moniteur du menu système est dessiné
   directement à l'échelle au lieu de passer par une cible de rendu.
 

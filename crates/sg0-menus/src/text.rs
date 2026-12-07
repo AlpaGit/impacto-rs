@@ -34,9 +34,58 @@ const MAX_GLYPHS: u32 = 255;
 /// squeezed.
 const DEFAULT_MAX_WIDTH: u32 = 0x500;
 
-/// Advance widths of glyphs below 0x15F, in 1/32 of the font size (`Game.exe` 0x5C9B58,
-/// the table of `font_a`, as patched by the installed translation).
-const GLYPH_WIDTHS: [u8; 351] = [
+/// Advance widths of glyphs below 0x15F, in 1/32 of the font size: [`EXE_WIDTHS`] with the
+/// French patch's [`FRENCH_WIDTHS`] applied.
+const GLYPH_WIDTHS: [u8; 351] = patched(EXE_WIDTHS, &FRENCH_WIDTHS);
+
+/// Widths the French patch gives the accented letters it draws into free cells of the font
+/// (project `sg0-fr-patch`, `dll/src/widths.rs`). `Game.exe` leaves 32 there, a full cell; the
+/// patch's DLL rewrites the table in memory at startup, so the patched game spaces them so.
+/// Without the patch those cells are empty and never used.
+const FRENCH_WIDTHS: [(u16, u8); 30] = [
+    (0x118, 18),
+    (0x119, 18),
+    (0x11A, 19),
+    (0x11B, 20),
+    (0x11C, 20),
+    (0x11D, 10),
+    (0x11E, 10),
+    (0x11F, 20),
+    (0x120, 18),
+    (0x121, 18),
+    (0x122, 33),
+    (0x123, 25),
+    (0x124, 25),
+    (0x125, 22),
+    (0x126, 19),
+    (0x127, 19),
+    (0x128, 19),
+    (0x129, 19),
+    (0x12A, 10),
+    (0x12B, 10),
+    (0x12C, 25),
+    (0x12D, 23),
+    (0x12E, 23),
+    (0x12F, 23),
+    (0x133, 34),
+    (0x134, 16),
+    (0x135, 15),
+    (0x136, 18),
+    (0x137, 21),
+    (0x138, 6),
+];
+
+const fn patched(mut table: [u8; 351], patch: &[(u16, u8)]) -> [u8; 351] {
+    let mut i = 0;
+    while i < patch.len() {
+        table[patch[i].0 as usize] = patch[i].1;
+        i += 1;
+    }
+    table
+}
+
+/// The game's table (`Game.exe` 0x5C9B58, for `font_a`).
+const EXE_WIDTHS: [u8; 351] = [
     32, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17,
     17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17,
     17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17,
@@ -129,18 +178,23 @@ const COLORS: [[u32; 2]; 70] = [
     [0x33F12A, 0x000000],
 ];
 
-/// A glyph's table width (1/32 of the size) and advance for `size`, as both routines do.
-fn metrics(glyph: u16, size: u32) -> (u32, u32) {
+/// The width of a glyph in 1/32 of the font size, as the game's text routines take it
+/// (`Game.exe` 0x4644FE): from the table below 0x15F, a full cell up to 0x1EBF, then the
+/// width of glyph 1. Its advance at `size` is `width * size >> 5`.
+pub fn glyph_width(glyph: u16) -> u32 {
     let table = |g: usize| u32::from(GLYPH_WIDTHS[g]);
     match glyph {
-        0..0x15F => {
-            let w = table(usize::from(glyph));
-            (w, (w * size) >> 5)
-        }
+        0..0x15F => table(usize::from(glyph)),
         // Full-width glyphs.
-        0x15F..0x1EC0 => (32, size),
-        _ => (table(1), (table(1) * size) >> 5),
+        0x15F..0x1EC0 => 32,
+        _ => table(1),
     }
+}
+
+/// A glyph's table width and its advance at `size`.
+fn metrics(glyph: u16, size: u32) -> (u32, u32) {
+    let w = glyph_width(glyph);
+    (w, (w * size) >> 5)
 }
 
 /// `Game.exe` 0x4644A0: the width of `text` at `size`, in the 1280x720 space.
@@ -316,6 +370,16 @@ mod tests {
             })
             .unwrap();
         assert_eq!(width(text, 28), ((17 * 28) >> 5) + ((32 * 28) >> 5) + 28);
+    }
+
+    #[test]
+    fn french_letters_take_the_patch_widths() {
+        assert_eq!(glyph_width(0x11F), 20);
+        assert_eq!(
+            glyph_width(0x130),
+            20,
+            "a cell the patch leaves to the game"
+        );
     }
 
     #[test]
