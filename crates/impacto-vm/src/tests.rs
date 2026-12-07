@@ -718,3 +718,42 @@ fn a_hosts_screen_answers_inside_its_instruction() {
         ]
     );
 }
+
+#[test]
+fn the_draw_list_keeps_shown_threads_of_shown_groups_by_priority() {
+    let member = |a: &mut Asm, index: i32, value: i32| {
+        a.ins(0x00, 0x18, &[&e(index), &e(value)]);
+    };
+    let mut a = Asm::default();
+    a.label();
+    member(&mut a, 0, 0x2000_0000); // shown
+    member(&mut a, 32, 30);
+    member(&mut a, 33, 1); // the scene
+    a.ins(0x00, 0x01, &[&e(2), &e(0), &w(1)])
+        .ins(0x00, 0x01, &[&e(3), &e(0), &w(2)])
+        .ins(0x00, 0x01, &[&e(4), &e(0), &w(3)])
+        .ins(0x00, 0x19, &[&e(4), &e(3)]) // group 4 hidden
+        .ins(0x00, 0x06, &[]);
+    a.label();
+    member(&mut a, 0, 0x2000_0000);
+    member(&mut a, 32, 10);
+    member(&mut a, 33, 3); // a fill
+    member(&mut a, 47, 0xFF_0000);
+    a.ins(0x00, 0x06, &[]);
+    a.label();
+    member(&mut a, 32, 5); // not shown
+    a.ins(0x00, 0x06, &[]);
+    a.label();
+    member(&mut a, 0, 0x2000_0000);
+    member(&mut a, 32, 20);
+    a.ins(0x00, 0x06, &[]);
+    let mut run = Run::new(vec![(6, a.script(&[]))]);
+    run.frame(Input::default());
+    let mut out = [crate::DrawItem::default(); crate::MAX_THREADS];
+    let list = run.vm.draw_list(&mut out);
+    let order: Vec<_> = list
+        .iter()
+        .map(|d| (d.priority, d.kind, d.colour))
+        .collect();
+    assert_eq!(order, [(10, 3, 0xFF_0000), (30, 1, 0)]);
+}

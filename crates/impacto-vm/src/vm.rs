@@ -44,6 +44,9 @@ pub(crate) mod word {
     pub const RET_BUF: usize = 20;
     pub const ID: usize = 28;
     pub const SCR_BUF: usize = 29;
+    /// Draw order and what the thread draws (`Game.exe` 0x48C56F, 0x48BE50).
+    pub const DRAW_PRI: usize = 32;
+    pub const DRAW_TYPE: usize = 33;
     pub const VARS: usize = 47;
     /// Dialogue page of the thread's messages (`MesSetID`, `Game.exe` 0x47BA85); impacto
     /// keeps it outside the words.
@@ -99,6 +102,19 @@ impl Default for MessageInput {
 /// The game's rate words: none (the counter holds), fast forward, default auto speed.
 pub(crate) const NO_RATE: u32 = 0xFFFF_1000;
 const FAST_RATE: u32 = 0x3FFF_0000;
+
+/// A thread the frame draws ([`Vm::draw_list`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DrawItem {
+    pub thread: usize,
+    /// Word 32: the order among the drawn threads.
+    pub priority: i32,
+    /// Word 33: what it draws (0x48BE50: 0 message window, 1 scene, 3 a fill of `colour`,
+    /// 4 message pages, 10 system menu and title, 11 system message...).
+    pub kind: i32,
+    /// Word 47, the fill colour of type 3.
+    pub colour: i32,
+}
 
 /// Thread and group state flags (impacto's `ThreadStateFlag`).
 pub(crate) const TF_DESTROY: u32 = 0x0800_0000;
@@ -493,6 +509,38 @@ impl Vm {
     /// The phone's data, for the phone screens.
     pub fn phone(&self) -> &crate::phone::Phone {
         &self.phone
+    }
+
+    /// The threads the frame draws, in the game's order (`Game.exe` 0x48BE50): those shown
+    /// (state bit 0x2000_0000) of the groups shown, group by group, sorted by draw priority
+    /// (word 32), ascending, by the game's exchange sort (0x48C260), which does not keep
+    /// ties in order. The game would also drop threads under a minimum priority (0x2EE758C),
+    /// which the PC build never sets.
+    pub fn draw_list<'a>(&self, out: &'a mut [DrawItem; MAX_THREADS]) -> &'a [DrawItem] {
+        let mut n = 0;
+        for group in self.groups.iter().filter(|g| g.state & TF_DISPLAY != 0) {
+            for &id in &group.members[..group.len] {
+                let t = &self.threads[usize::from(id)];
+                if t.flags() & TF_DISPLAY != 0 {
+                    out[n] = DrawItem {
+                        thread: usize::from(id),
+                        priority: t.words[word::DRAW_PRI],
+                        kind: t.words[word::DRAW_TYPE],
+                        colour: t.words[word::VARS],
+                    };
+                    n += 1;
+                }
+            }
+        }
+        let list = &mut out[..n];
+        for i in 0..n {
+            for j in i..n {
+                if list[j].priority < list[i].priority {
+                    list.swap(i, j);
+                }
+            }
+        }
+        list
     }
 
     /// Frames run since the start; the scripts count time in frames of 1/60 s.

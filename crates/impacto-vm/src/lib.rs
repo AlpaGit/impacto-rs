@@ -44,7 +44,9 @@ pub use event::{Input, Line, MoviePosition, VmEvent, pad};
 pub use native::{Native, NativeCall, NativeHost};
 pub use script::{Script, ScriptError, ScriptId};
 pub use text::{Text, TextError};
-pub use vm::{Fault, MAX_BUFFERS, MAX_GROUPS, MAX_PAGES, MAX_THREADS, ScriptSource, Vm, VmError};
+pub use vm::{
+    DrawItem, Fault, MAX_BUFFERS, MAX_GROUPS, MAX_PAGES, MAX_THREADS, ScriptSource, Vm, VmError,
+};
 
 /// The script STEINS;GATE 0 (Windows) boots from: `_Startup_win.scx`.
 pub const START_SCRIPT: ScriptId = ScriptId(6);
