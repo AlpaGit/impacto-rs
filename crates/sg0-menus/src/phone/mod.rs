@@ -1,0 +1,378 @@
+//! The phone's screens, `Phone(2)`, ported from `Game.exe` (update 0x472B50, draw 0x46BC00
+//! with its capture 0x46B870).
+//!
+//! The VM keeps the phone's data (tables, messages, the conversation under way:
+//! [`impacto_vm::phone`]); this module draws the handset and runs its screens. Two
+//! handsets: the red phone (`$W[6611]` 0), which turns in from below as a 14-frame
+//! animation with its screen warped onto it, and the WOXIA (1), which slides in from the
+//! right. The script counts `$W[6601]` from 0 to 29 to bring it in and picks the screen in
+//! `$W[6602]`; flags 2603 and 2604 ask it to put the phone away.
+//!
+//! Screens so far: home (mode 1).
+
+pub mod home;
+
+use crate::draw::{Alpha, DrawCmd, DrawList, HitRect, Rect, Surface};
+use crate::input::MenuInput;
+use crate::script::ScriptVars;
+use impacto_vm::phone::{Phone, PhoneTables};
+
+const PHONE_B: Surface = Surface::PHONE_B;
+
+/// The phone's work variables.
+pub(crate) mod sw {
+    /// Slide or pick-up counter, 0 (away) to 29 (in hand).
+    pub const SLIDE: usize = 6601;
+    /// The screen shown.
+    pub const MODE: usize = 6602;
+    /// Two counters that capture the screen into a texture while under 101 (screen effects).
+    pub const EFFECT_A: usize = 6603;
+    pub const EFFECT_B: usize = 6610;
+    /// Home cursor: an icon 0 to 3, with bit 0x100 when none is selected.
+    pub const HOME: usize = 6605;
+    pub const LAST: usize = 6606;
+    /// Place in the contacts list.
+    pub const CONTACT: usize = 6607;
+    /// What the script should do once the phone is away.
+    pub const REQUEST: usize = 6608;
+    /// The handset: 0 red, 1 WOXIA.
+    pub const HANDSET: usize = 6611;
+    pub const SPECIAL: usize = 6614;
+    pub const CALL_A: usize = 6643;
+    pub const CALL_B: usize = 6644;
+    pub const CALL_C: usize = 6645;
+    /// A conversation waits for a reply (`Phone(10)`).
+    pub const CONVERSATION: usize = 6656;
+    pub const CAPTURE_A: usize = 6660;
+    pub const CAPTURE_B: usize = 6663;
+    /// Wallpaper and icon layout.
+    pub const WALLPAPER: usize = 2010;
+    pub const ICONS: usize = 2015;
+}
+
+/// The phone is open; the third home app shows; put the phone away (two flags the script
+/// waits on).
+const SF_OPEN: usize = 2600;
+const SF_THIRD_APP: usize = 2602;
+const SF_CLOSE_KEEP: usize = 2603;
+const SF_CLOSE: usize = 2604;
+/// A RINE message came in.
+const SF_NEW_MESSAGE: usize = 2741;
+/// Special screens in place of the home screen.
+const SF_HOME_A: usize = 2740;
+const SF_HOME_B: usize = 2743;
+const SF_HOME_C: usize = 2749;
+/// Hit layer of the handset, which keeps clicks from the scene behind.
+const LAYER_BODY: u8 = 0x14;
+/// Frames of the red phone turning in (`Game.exe` 0x5CB668): sheet `phone3` source x, y
+/// and height (546 wide), drawn from the bottom of the screen or 6 above its top, then the
+/// screen's opacity and its four corners (top left, bottom left, top right, bottom right,
+/// from x 1356).
+const PICK_UP: [[i32; 13]; 14] = [
+    [0, 0, 114, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+    [552, 0, 258, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+    [1104, 0, 390, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+    [1656, 0, 510, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+    [2208, 0, 618, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+    [2208, 624, 726, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+    [1656, 516, 828, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+    [
+        1104, 396, 918, 1, 20, 220, 118, 220, 980, 314, 141, 314, 870,
+    ],
+    [
+        552, 264, 1002, 1, 50, 173, 123, 173, 981, 350, 156, 350, 889,
+    ],
+    [0, 120, 1062, 1, 80, 131, 118, 130, 969, 386, 155, 386, 896],
+    [0, 1188, 1056, 0, 110, 95, 97, 95, 938, 417, 134, 417, 881],
+    [552, 1272, 1008, 0, 140, 65, 58, 65, 888, 441, 92, 441, 848],
+    [1104, 1320, 972, 0, 170, 46, 33, 46, 898, 461, 59, 461, 824],
+    [1656, 1350, 960, 0, 200, 34, 21, 34, 827, 473, 64, 473, 813],
+];
+/// The screen in the 1920x1080 space, without the handset's offset.
+const SCREEN: Rect = Rect::new(1386.0, 24.0, 450.0, 792.0);
+
+/// The phone screens' own state: the handset's offset and opacity (`Game.exe` 0x198A354,
+/// 0x198A358, 0x198A35C) and the contacts shown.
+#[derive(Debug)]
+pub struct PhoneScreen {
+    offset: [f32; 2],
+    alpha: Alpha,
+    /// The contacts listed, as indices in the table (`Game.exe` 0x198A300, 0x198A2FC).
+    contacts: Vec<u8>,
+}
+
+impl Default for PhoneScreen {
+    fn default() -> Self {
+        Self {
+            offset: [0.0; 2],
+            alpha: 256,
+            contacts: Vec::new(),
+        }
+    }
+}
+
+impl PhoneScreen {
+    /// `Phone(1)`'s part on this side (`Game.exe` 0x4705D0): the handset back in place.
+    pub fn reset(&mut self) {
+        self.offset = [0.0; 2];
+        self.alpha = 256;
+    }
+
+    /// `Game.exe` 0x476250: the contacts whose flag is set (or have none) for the
+    /// contacts screen, from its top.
+    fn list_contacts(&mut self, vars: &mut impl ScriptVars, tables: &PhoneTables) {
+        self.contacts.clear();
+        for (i, c) in tables.contacts.iter().enumerate() {
+            if c.flag_a == 0 || vars.flag(usize::from(c.flag_a)) {
+                // INVARIANT: the table holds 11 contacts.
+                self.contacts.push(i as u8);
+            }
+        }
+        vars.set_work(sw::CONTACT, 0);
+    }
+
+    /// `Phone(2)` (`Game.exe` 0x472B50). `hits` are the rectangles of the last draw.
+    pub fn update(
+        &mut self,
+        vars: &mut impl ScriptVars,
+        phone: &Phone,
+        input: &mut MenuInput,
+        hits: &[HitRect],
+    ) {
+        if vars.work(sw::MODE) == 1 && !special_home(vars) {
+            home::update(self, vars, &phone.tables, input, hits);
+        }
+        // The handset swallows the clicks on it.
+        if input.over(hits, LAYER_BODY, 0) {
+            input.click = false;
+            input.right_click = false;
+            input.middle_click = false;
+        }
+    }
+
+    /// `Game.exe` 0x46B870 then 0x46BC00: the screen first drawn into a texture when it
+    /// has to be warped or faded as a whole, then the handset.
+    pub fn draw(&mut self, vars: &mut impl ScriptVars, phone: &Phone, out: &mut DrawList) {
+        let slide = vars.work(sw::SLIDE);
+        let below = |w| (vars.work(w) as u32) < 101;
+        let capture = slide != 0
+            && (vars.work(sw::CAPTURE_A) != 0
+                || vars.work(sw::CAPTURE_B) != 0
+                || (below(sw::EFFECT_A) && below(sw::EFFECT_B))
+                || (vars.work(sw::HANDSET) == 0 && (slide as u32) < 29));
+        if capture {
+            out.push(DrawCmd::BeginTarget {
+                target: Surface::TARGET9,
+                clear: [0, 0, 0, 255],
+            });
+            self.draw_phone(vars, phone, true, false, out);
+            out.push(DrawCmd::EndTarget);
+        }
+        self.draw_phone(vars, phone, false, capture, out);
+    }
+
+    /// `Game.exe` 0x46BC00. `capturing`: drawing into the texture, in place and opaque;
+    /// `captured`: the texture holds the screen.
+    fn draw_phone(
+        &mut self,
+        vars: &mut impl ScriptVars,
+        phone: &Phone,
+        capturing: bool,
+        captured: bool,
+        out: &mut DrawList,
+    ) {
+        let slide = vars.work(sw::SLIDE);
+        if slide == 0 {
+            return;
+        }
+        if slide == 1 && vars.flag(SF_OPEN) {
+            reset_special(vars);
+        }
+        if capturing {
+            self.offset[0] = 0.0;
+            self.alpha = 256;
+        } else if vars.work(sw::HANDSET) == 0 {
+            if (slide as u32) < 29 {
+                self.draw_pick_up(slide, out);
+                return;
+            }
+        } else {
+            // The game computes it unsigned, as the counter never passes 29.
+            self.offset[0] = ((slide * -630 + 0x475E) as u32 / 29) as f32;
+            self.alpha = slide * 256 / 29;
+        }
+        let [x, y] = self.offset;
+        let a = self.alpha;
+        self.draw_body(vars, [x, y], a, out);
+        if captured {
+            let dst = Rect::new(x + SCREEN.x, y + SCREEN.y, SCREEN.w, SCREEN.h);
+            out.stretched(Surface::TARGET9, SCREEN, dst, 0xFF_FFFF, a);
+            return;
+        }
+        let mode = vars.work(sw::MODE);
+        if mode == 1 && !special_home(vars) {
+            home::draw(vars, &phone.tables, [x, y], a, out);
+        }
+        if matches!(mode, 1..=6 | 9 | 10 | 21 | 22) && !(mode == 1 && special_home(vars)) {
+            draw_bottom_bar([x, y], a, out);
+        }
+        draw_status_bar(vars, [x, y], a, out);
+        draw_glass([x, y], a, out);
+    }
+
+    /// `Game.exe` 0x472DA0: the red phone turning in, frame `(slide - 1) / 2`.
+    fn draw_pick_up(&self, slide: i32, out: &mut DrawList) {
+        let Some(f) = PICK_UP.get(((slide - 1) >> 1) as usize) else {
+            return;
+        };
+        let f = f.map(|v| v as f32);
+        let top = if f[3] != 0.0 { 1086.0 - f[2] } else { -6.0 };
+        let src = Rect::new(f[0], f[1], 546.0, f[2]);
+        out.sprite(Surface::PHONE3, src, 1356.0, top, self.alpha);
+        if f[4] != 0.0 {
+            let corner = |i: usize| [f[5 + 2 * i] + 1356.0, f[6 + 2 * i] + top];
+            out.push(DrawCmd::Quad {
+                surface: Surface::TARGET9,
+                src: Rect::new(1386.0, 24.0, 450.0, 720.0),
+                corners: [corner(0), corner(1), corner(2), corner(3)],
+                color: 0xFF_FFFF,
+                alpha: (f[4] as i32 * self.alpha) >> 8,
+            });
+        }
+    }
+
+    /// `Game.exe` 0x46B900: the handset, which keeps the pointer from the scene.
+    fn draw_body(&self, vars: &impl ScriptVars, [x, y]: [f32; 2], a: Alpha, out: &mut DrawList) {
+        let handset = if vars.work(sw::HANDSET) == 0 {
+            Surface::PHONE
+        } else {
+            PHONE_B
+        };
+        out.sprite(
+            handset,
+            Rect::new(0.0, 0.0, 697.0, 1284.0),
+            x + 1266.0,
+            y - 102.0,
+            a,
+        );
+        out.hit(
+            LAYER_BODY,
+            0,
+            Rect::new(x + 1362.0, y - 84.0, 498.0, 1008.0),
+        );
+    }
+
+    /// Something is moving: the slide, the pick-up.
+    pub fn is_animating(&self, vars: &impl ScriptVars) -> bool {
+        (1..29).contains(&vars.work(sw::SLIDE))
+    }
+}
+
+/// One of the special screens replaces the home screen.
+fn special_home(vars: &impl ScriptVars) -> bool {
+    vars.flag(SF_HOME_A) || vars.flag(SF_HOME_B) || vars.flag(SF_HOME_C)
+}
+
+/// `Game.exe` 0x472F70, as the phone comes out: the special screens start over.
+fn reset_special(vars: &mut impl ScriptVars) {
+    vars.set_work(sw::LAST, 0xFF);
+    if !vars.flag(2605) || vars.work(sw::MODE) != 1 {
+        return;
+    }
+    if vars.flag(SF_HOME_A) {
+        let shown = if vars.flag(2744) { 0xFF } else { 0 };
+        vars.set_work(sw::SPECIAL, shown);
+    }
+    if vars.flag(SF_HOME_B) {
+        vars.set_work(sw::CALL_A, 0);
+        vars.set_work(sw::CALL_B, 0x25);
+        vars.set_work(sw::SPECIAL, 0);
+        if vars.flag(2745) {
+            vars.set_work(sw::CALL_C, 0xFF);
+        }
+    }
+    if vars.flag(SF_HOME_C) {
+        vars.set_work(sw::CALL_A, 0);
+        vars.set_work(sw::CALL_B, 0x25);
+        vars.set_work(sw::CALL_C, 0xFF);
+    }
+}
+
+/// `Game.exe` 0x4766E0: the red phone's wallpaper from `pwcg` (`$W[2010]`'s entry of the
+/// wallpaper table, six cells a row), or the WOXIA's own.
+fn draw_wallpaper(
+    vars: &impl ScriptVars,
+    tables: &PhoneTables,
+    [x, y]: [f32; 2],
+    a: Alpha,
+    out: &mut DrawList,
+) {
+    let (sheet, src) = if vars.work(sw::HANDSET) == 0 {
+        let Some(cell) = usize::try_from(vars.work(sw::WALLPAPER))
+            .ok()
+            .and_then(|w| tables.table5.get(w))
+        else {
+            return;
+        };
+        let cell = f32::from(cell[0]);
+        let (col, row) = (cell % 6.0, (cell / 6.0).floor());
+        (
+            Surface::PWCG,
+            Rect::new(col * 456.0 + 6.0, row * 726.0 + 18.0, 450.0, 696.0),
+        )
+    } else {
+        (PHONE_B, Rect::new(1020.0, 792.0, 450.0, 696.0))
+    };
+    out.sprite(sheet, src, x + 1386.0, y + 60.0, a);
+}
+
+/// `Game.exe` 0x472CD0.
+fn draw_bottom_bar([x, y]: [f32; 2], a: Alpha, out: &mut DrawList) {
+    out.sprite(
+        PHONE_B,
+        Rect::new(0.0, 1392.0, 450.0, 60.0),
+        x + 1386.0,
+        y + 756.0,
+        a,
+    );
+}
+
+/// `Game.exe` 0x4762C0: the status bar, its battery (flag 2746) and the new message mark.
+fn draw_status_bar(vars: &impl ScriptVars, [x, y]: [f32; 2], a: Alpha, out: &mut DrawList) {
+    let top = y + 24.0;
+    out.sprite(
+        PHONE_B,
+        Rect::new(0.0, 1458.0, 372.0, 36.0),
+        x + 1386.0,
+        top,
+        a,
+    );
+    let sy = if vars.flag(2746) { 1500.0 } else { 1458.0 };
+    out.sprite(
+        PHONE_B,
+        Rect::new(372.0, sy, 78.0, 36.0),
+        x + 1758.0,
+        top,
+        a,
+    );
+    if vars.flag(SF_NEW_MESSAGE) {
+        out.sprite(
+            PHONE_B,
+            Rect::new(96.0, 1500.0, 36.0, 36.0),
+            x + 1428.0,
+            top,
+            a,
+        );
+    }
+}
+
+/// `Game.exe` 0x4700A0: the glass over the screen.
+fn draw_glass([x, y]: [f32; 2], a: Alpha, out: &mut DrawList) {
+    out.sprite(
+        PHONE_B,
+        Rect::new(1020.0, 0.0, 450.0, 786.0),
+        x + 1386.0,
+        y + 24.0,
+        a,
+    );
+}

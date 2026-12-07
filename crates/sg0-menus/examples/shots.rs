@@ -33,6 +33,7 @@ impl From<RgbaImage> for Tex {
     }
 }
 use impacto_io::MpkArchive;
+use impacto_vm::phone::Phone;
 use impacto_vm::{Script, Text};
 use sg0_menus::backlog::{Backlog, BacklogData, BacklogGlyph, LineVoice};
 use sg0_menus::clearlist::{ClearList, Progress};
@@ -40,6 +41,7 @@ use sg0_menus::draw::Blend;
 use sg0_menus::extras::{ExtrasData, ExtrasMenu, MusicChannel, MusicStatus};
 use sg0_menus::input::{ACCEPT, DOWN};
 use sg0_menus::options::{Config, OptionsMenu};
+use sg0_menus::phone::PhoneScreen;
 use sg0_menus::save::{SaveData, SaveKind, SaveMenu, SaveMode, SlotInfo, SlotStatus};
 use sg0_menus::script::{self as vars, GameRand, ScriptVars};
 use sg0_menus::sysmenu::{SaveState, SystemMenu};
@@ -459,6 +461,40 @@ fn main() -> Result<()> {
         frame(&mut extras, &mut vars, &mut list, MenuInput::default());
     }
     shots.save("extras-movies", &list)?;
+
+    // The phone over a scene: the WOXIA sliding in and at rest, the red phone turning in
+    // and at rest, on the home screen.
+    let phone_script = load_script(usrdir, "_phone.scx")?;
+    let mut phone = Phone::default();
+    let at = phone_script.label(5).ok_or("no phone label 5")? as usize;
+    for rec in phone_script.bytes()[at..].chunks_exact(6) {
+        let w = |i: usize| u16::from_le_bytes([rec[2 * i], rec[2 * i + 1]]);
+        if w(0) == 0xFFFF {
+            break;
+        }
+        phone.tables.table5.push([w(0), w(1), w(2)]);
+    }
+    let mut screen = PhoneScreen::default();
+    for (handset, slide, name) in [
+        (1, 15, "phone-woxia-sliding"),
+        (1, 29, "phone-woxia-home"),
+        (0, 17, "phone-red-turning"),
+        (0, 29, "phone-red-home"),
+    ] {
+        let mut vars = Vars::new();
+        vars.set_work(6611, handset);
+        vars.set_work(6601, slide);
+        vars.set_work(6602, 1);
+        vars.set_work(6605, 1);
+        vars.set_work(6603, 0xFF);
+        vars.set_work(6610, 0xFF);
+        vars.set_work(2010, 2);
+        vars.set_flag(2602, true);
+        list.clear();
+        scene_under(&mut list);
+        screen.draw(&mut vars, &phone, &mut list);
+        shots.save(name, &list)?;
+    }
     Ok(())
 }
 
@@ -750,6 +786,48 @@ impl Shots<'_> {
     }
 }
 
+/// Where `p` falls in the quadrilateral `a b c d` (top left, top right, bottom right,
+/// bottom left), as (u, v) in 0..1, if inside.
+fn inverse_bilinear(
+    p: [f32; 2],
+    a: [f32; 2],
+    b: [f32; 2],
+    c: [f32; 2],
+    d: [f32; 2],
+) -> Option<[f32; 2]> {
+    let sub = |x: [f32; 2], y: [f32; 2]| [x[0] - y[0], x[1] - y[1]];
+    let cross = |x: [f32; 2], y: [f32; 2]| x[0] * y[1] - x[1] * y[0];
+    let (e, f, h) = (sub(b, a), sub(d, a), sub(p, a));
+    let g = [a[0] - b[0] + c[0] - d[0], a[1] - b[1] + c[1] - d[1]];
+    let (k2, k1, k0) = (cross(g, f), cross(e, f) + cross(h, g), cross(h, e));
+    let u_of = |v: f32| {
+        let (dx, dy) = (e[0] + g[0] * v, e[1] + g[1] * v);
+        if dx.abs() > dy.abs() {
+            (h[0] - f[0] * v) / dx
+        } else {
+            (h[1] - f[1] * v) / dy
+        }
+    };
+    let inside = |u: f32, v: f32| (0.0..=1.0).contains(&u) && (0.0..=1.0).contains(&v);
+    if k2.abs() < 1e-6 {
+        let v = -k0 / k1;
+        let u = u_of(v);
+        return inside(u, v).then_some([u, v]);
+    }
+    let w = k1 * k1 - 4.0 * k0 * k2;
+    if w < 0.0 {
+        return None;
+    }
+    let w = w.sqrt();
+    for v in [(-k1 - w) / (2.0 * k2), (-k1 + w) / (2.0 * k2)] {
+        let u = u_of(v);
+        if inside(u, v) {
+            return Some([u, v]);
+        }
+    }
+    None
+}
+
 /// Straight RGBA in 0..1.
 struct Canvas {
     px: Vec<[f32; 4]>,
@@ -937,6 +1015,37 @@ impl Canvas {
                     ]
                 });
             }
+            DrawCmd::Quad {
+                surface,
+                src,
+                corners,
+                color,
+                alpha,
+            } => {
+                let img = textures
+                    .get(&surface)
+                    .ok_or_else(|| format!("no texture for surface {}", surface.0))?;
+                let (tint, a) = (rgb(color), sg0_menus::draw::opacity(alpha));
+                let xs = corners.map(|c| c[0]);
+                let ys = corners.map(|c| c[1]);
+                let lo = [
+                    xs.iter().copied().fold(f32::MAX, f32::min),
+                    ys.iter().copied().fold(f32::MAX, f32::min),
+                ];
+                let hi = [
+                    xs.iter().copied().fold(f32::MIN, f32::max),
+                    ys.iter().copied().fold(f32::MIN, f32::max),
+                ];
+                let bounds = Rect::new(lo[0], lo[1], hi[0] - lo[0], hi[1] - lo[1]);
+                let [tl, bl, tr, br] = corners;
+                self.fill_rect(bounds, Blend::Alpha, |px, py| {
+                    let Some([u, v]) = inverse_bilinear([px, py], tl, tr, br, bl) else {
+                        return [0.0; 4];
+                    };
+                    let t = sample(img, src.x + u * src.w, src.y + v * src.h);
+                    [t[0] * tint[0], t[1] * tint[1], t[2] * tint[2], t[3] * a]
+                });
+            }
             DrawCmd::Fill { dst, color, alpha } => {
                 let (c, a) = (rgb(color), sg0_menus::draw::opacity(alpha));
                 self.fill_rect(dst, Blend::Alpha, |_, _| [c[0], c[1], c[2], a]);
@@ -1003,7 +1112,8 @@ fn load_textures(usrdir: &Path) -> Result<HashMap<Surface, Tex>> {
     let mut mpk = open(usrdir, "system.mpk")?;
     let mut textures = HashMap::new();
     for slot in [
-        4, 5, 6, 7, 76, 77, 80, 96, 150, 151, 152, 153, 154, 155, 156, 157, 159, 164,
+        4, 5, 6, 7, 76, 77, 80, 96, 150, 151, 152, 153, 170, 172, 175, 176, 154, 155, 156, 157,
+        159, 164,
     ] {
         let surface = Surface(slot);
         let name = surface.system_file().ok_or("unnamed slot")?;

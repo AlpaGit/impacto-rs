@@ -43,6 +43,11 @@ impl Surface {
     pub const EXMENU: Self = Self(150);
     pub const EXMENU2: Self = Self(151);
     pub const ALBUM_THUM: Self = Self(152);
+    pub const PWCG: Self = Self(170);
+    pub const PHONE3: Self = Self(172);
+    pub const PHONE: Self = Self(175);
+    pub const PHONE_B: Self = Self(176);
+    pub const PHONE_RINE: Self = Self(179);
     pub const CONFIG: Self = Self(153);
     pub const GSYSMES: Self = Self(141);
     pub const SYSM_SAVEMENU: Self = Self(155);
@@ -178,6 +183,16 @@ pub enum DrawCmd {
         dst: Rect,
         mask: Surface,
         mask_src: Rect,
+        color: u32,
+        alpha: Alpha,
+    },
+    /// `src` of `surface` warped onto a quadrilateral, its corners top left, bottom left, top
+    /// right and bottom right (`Game.exe` 0x46F630, which tessellates it): the phone's
+    /// screen on the turning handset.
+    Quad {
+        surface: Surface,
+        src: Rect,
+        corners: [[f32; 2]; 4],
         color: u32,
         alpha: Alpha,
     },

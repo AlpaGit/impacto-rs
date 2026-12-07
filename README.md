@@ -112,7 +112,8 @@ sg0 verify  <USRDIR>                           # décompresse tout et vérifie l
 6. **Interface de SG0** : boîte de dialogue, historique, sauvegardes, menus, téléphone.
    Menus (`sg0-menus`) : écran titre, menu système, boîtes de message, sauvegarde,
    chargement, options, historique, TIPS, liste des fins et bonus (galerie CG, musiques,
-   vidéos) faits. `cargo run --release -p sg0-menus
+   vidéos) faits ;
+   téléphone en cours (combinés, écran d'accueil). `cargo run --release -p sg0-menus
    --example shots -- <USRDIR> <dossier>` les dessine en PNG sans fenêtre.
 7. **Android** : APK arm64 (`cargo-ndk`), commandes tactiles, données dans le stockage de l'appli.
 8. **Vidéos** : conversion des `.bk2` en un format libre, puis lecture.

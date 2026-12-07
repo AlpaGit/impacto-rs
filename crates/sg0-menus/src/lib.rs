@@ -27,6 +27,7 @@ pub mod emblem;
 pub mod extras;
 pub mod input;
 pub mod options;
+pub mod phone;
 pub mod save;
 pub mod script;
 pub mod sysmenu;

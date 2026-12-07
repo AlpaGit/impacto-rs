@@ -45,6 +45,9 @@ pub struct MenuInput {
     pub right_click: bool,
     /// The middle mouse button went down (bit 2 of 0x32FC7A0): the CG viewer's zoom to 1x.
     pub middle_click: bool,
+    /// The mouse moved this frame (`Game.exe` 0x2EE5386): the phone's home drops its pad
+    /// selection.
+    pub pointer_moved: bool,
     /// Mouse wheel notches this frame, positive away from the user (0x32FC7E0).
     pub wheel: i32,
 }
