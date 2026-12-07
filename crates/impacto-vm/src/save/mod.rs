@@ -604,6 +604,7 @@ impl Vm {
         e.flags_b.copy_from_slice(&self.flags[entry::FLAGS_B]);
         e.words_a.copy_from_slice(&self.globals[entry::WORDS_A]);
         e.words_b.copy_from_slice(&self.globals[entry::WORDS_B]);
+        e.phone.clone_from(&self.phone.state);
         e.thread = entry::SavedThread::default();
         // The main thread, if it is a scene's: group 5, 6 or 7 (0x479A00).
         let main = thread_index(self.globals[vars::SW_MAINTHREAD], self.threads.len());

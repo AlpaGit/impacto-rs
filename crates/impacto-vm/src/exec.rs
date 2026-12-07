@@ -410,6 +410,9 @@ impl Vm {
                 self.unlock_line_tips(self.threads[id].buffer(), at, ctx)?;
             }
             MesMain => {
+                // TEMP: raise flag 1611 while the line waits and clear it when it ends
+                // (`Game.exe` 0x47C668, 0x47CCB1), which lets L2+R2 open the phone (waits for:
+                // the phone screens in sg0-menus; without them nothing could close it).
                 o.byte()?;
                 let page = usize::from(page_index(self.threads[id].words[word::PAGE])?);
                 if self.pages[page].waiting {
@@ -709,6 +712,7 @@ impl Vm {
                 self.set_global(v[0], value)?;
             }
 
+            Phone => return self.op_phone(id, ins, ctx),
             // Sound (`sound.rs`).
             BGMplay | BGMstop | SEplay | SEstop | SSEplay | VoicePlay | VoiceStop | SNDpause
             | ResetSoundAll => return self.sound(id, ins.op, &mut o, ctx),
@@ -834,7 +838,7 @@ impl Vm {
                 }
             }
             SystemMenu | SaveMenu | Option | Album | SoundMenu | MovieMode | ClistInit | Help
-            | MesRev | Phone => {
+            | MesRev => {
                 let kind = o.byte()?;
                 self.eval_all(id, ins)?;
                 (ctx.events)(VmEvent::Screen { op: ins.op, kind });
@@ -900,7 +904,7 @@ impl Vm {
 
     /// Runs every expression operand, as impacto pops them even where it ignores the
     /// values: an expression may assign.
-    fn eval_all(&mut self, id: usize, ins: &Instruction) -> Result<(), Fault> {
+    pub(crate) fn eval_all(&mut self, id: usize, ins: &Instruction) -> Result<(), Fault> {
         for operand in ins.operands() {
             if let Operand::Expr(at) = *operand {
                 self.eval(id, at)?;

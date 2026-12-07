@@ -356,6 +356,8 @@ pub struct Vm {
     /// Effect asked for on each channel, or none (`Game.exe` 0x2ED16E0, a channel record
     /// every 0x98 bytes): a loop asked for again goes on.
     pub(crate) se_requests: [i32; crate::sound::SE_CHANNELS],
+    /// The phone engine's data (`Phone`).
+    pub(crate) phone: Box<crate::phone::Phone>,
     pub(crate) switch_value: i32,
     /// State of the C runtime's `rand()`, which the game's `$Rand` calls.
     pub(crate) rng: u32,
@@ -404,6 +406,7 @@ impl Vm {
             message: MessageInput::default(),
             saves: Box::default(),
             se_requests: [crate::sound::NO_SOUND; crate::sound::SE_CHANNELS],
+            phone: Box::new(crate::phone::Phone::new()),
             switch_value: 0,
             rng: seed,
             frame: 0,
@@ -477,6 +480,11 @@ impl Vm {
             m.rate = FAST_RATE;
         }
         m
+    }
+
+    /// The phone's data, for the phone screens.
+    pub fn phone(&self) -> &crate::phone::Phone {
+        &self.phone
     }
 
     /// Frames run since the start; the scripts count time in frames of 1/60 s.

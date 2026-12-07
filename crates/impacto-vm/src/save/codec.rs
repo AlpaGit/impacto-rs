@@ -8,8 +8,9 @@
 
 use super::SaveError;
 
-/// Version of every blob this code writes; it reads only this one.
-pub(super) const VERSION: u8 = 1;
+/// Version of every blob this code writes; it reads only this one. 2: entries carry the
+/// phone.
+pub(super) const VERSION: u8 = 2;
 
 /// Appends to the raw payload.
 pub(super) struct Writer<'a> {

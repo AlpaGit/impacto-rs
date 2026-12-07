@@ -5,6 +5,7 @@ use crate::expr::tests::{expr, imm, op};
 use crate::script::tests::build;
 use crate::{Input, MoviePosition, ScriptId, ScriptSource, Vm, VmError, VmEvent, pad, vars};
 
+mod phone;
 mod save;
 
 const START: ScriptId = ScriptId(6);

@@ -261,6 +261,7 @@ impl Vm {
     fn load_memory(&mut self) {
         let e = &self.saves.working;
         self.globals[vars::SW_SAVEORIGIN] = e.origin as i32;
+        self.phone.state.clone_from(&e.phone);
         self.flags[entry::FLAGS_A].copy_from_slice(&e.flags_a);
         self.flags[entry::FLAGS_B].copy_from_slice(&e.flags_b);
         self.globals[entry::WORDS_A].copy_from_slice(&e.words_a);

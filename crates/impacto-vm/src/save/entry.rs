@@ -3,6 +3,10 @@
 
 use super::codec::{self, Reader, Writer};
 use super::{SaveError, SaveTime, SlotInfo, SlotStatus};
+use crate::phone::{
+    Conversation, MAX_MEMBERS, MAX_MESSAGES, MAX_REPLIES, Member, Message, MessageKind, PhoneState,
+    Reply,
+};
 
 /// Flags 400 to 799 (entry +0x80) and 2400 to 3199 (+0xB2), as flag bytes.
 pub(crate) const FLAGS_A: std::ops::Range<usize> = 50..100;
@@ -32,8 +36,9 @@ pub(crate) struct SavedThread {
     pub(crate) page: i32,
 }
 
-/// One of the three lists the game copies from its sound engine (0x15123F0, 0x1512588 and
-/// 0x1512718: 20 records of 5 words, counts at 0x1512580, 0x1512584 and 0x15128A8).
+/// One of the three lists of the screen wave effect, filled by instruction 01:30 (handler
+/// 0x486270) and drawn as 160 strips (0x438910, 0x4394C0): 0x15123F0, 0x1512588 and
+/// 0x1512718, 20 records of 5 words, counts at 0x1512580, 0x1512584 and 0x15128A8.
 #[derive(Clone, Copy, Default)]
 pub(crate) struct SoundList {
     pub(crate) len: u32,
@@ -58,11 +63,12 @@ pub(crate) struct Entry {
     pub(crate) words_a: [i32; 600],
     pub(crate) words_b: [i32; 3000],
     pub(crate) thread: SavedThread,
-    // TEMP: fill and restore these lists once sg0-audio models them (waits for: the audio
-    // worker's sound engine); they stay zero until then.
+    // TEMP: fill and restore these lists once instruction 01:30 is ported (waits for: the
+    // wave effect's port, with the renderer that draws it); they stay zero until then.
     pub(crate) sound: [SoundList; 3],
-    // TEMP: the phone's state (+0x3EC0, 0x3ED4 bytes, 0x475ED0 and 0x470620) joins the entry
-    // with a new format version (waits for: the phone model).
+    /// The phone (+0x3EC0, 0x475ED0 and 0x470620): its logical state; the screens' own
+    /// state (typing, scrolling) is theirs.
+    pub(crate) phone: PhoneState,
 }
 
 impl Default for Entry {
@@ -79,14 +85,17 @@ impl Default for Entry {
             words_b: [0; 3000],
             thread: SavedThread::default(),
             sound: [SoundList::default(); 3],
+            phone: PhoneState::default(),
         }
     }
 }
 
 const MAGIC: [u8; 4] = *b"S0SL";
 const HEADER: usize = 20;
-/// Bound of an unpacked entry: every word at its longest varint.
-const MAX_RAW: usize = 150 + 5 * (3600 + 42 + 3 * 101);
+/// Bound of an unpacked entry: every word at its longest varint, the phone's messages too.
+const MAX_RAW: usize = 150
+    + 5 * (3600 + 42 + 3 * 101)
+    + 5 * (2 + 2 * MAX_MEMBERS + MAX_MESSAGES * (5 + 2 * MAX_MEMBERS) + 8 + 2 * MAX_REPLIES);
 
 /// Offset of the lock byte in a blob: after the magic, the version and 15 header bytes.
 const LOCK_AT: usize = 5 + 15;
@@ -159,6 +168,7 @@ impl Entry {
                 w.ints(record);
             }
         }
+        write_phone(&mut w, &self.phone);
         codec::seal(MAGIC, &write_header(&info), raw, out);
         info
     }
@@ -201,6 +211,7 @@ impl Entry {
                 r.ints(record)?;
             }
         }
+        read_phone(&mut r, &mut self.phone)?;
         r.finish()
     }
 }
@@ -227,4 +238,121 @@ fn parse_header(h: &[u8]) -> SlotInfo {
         locked: h[15] & 1 != 0,
         origin: u32_at(16),
     }
+}
+
+fn write_members(w: &mut Writer, members: &[Member]) {
+    // Lossless: at most MAX_MEMBERS.
+    w.uint(members.len() as u32);
+    for m in members {
+        w.int(m.id);
+        w.uint(u32::from(m.active));
+    }
+}
+
+fn read_members(r: &mut Reader, members: &mut [Member; MAX_MEMBERS]) -> Result<u8, SaveError> {
+    let n = r.uint()? as usize;
+    let slots = members.get_mut(..n).ok_or(SaveError::Corrupt)?;
+    for m in slots {
+        m.id = r.int()?;
+        m.active = r.uint()? != 0;
+    }
+    // Lossless: at most MAX_MEMBERS.
+    Ok(n as u8)
+}
+
+fn kind_word(kind: MessageKind) -> i32 {
+    match kind {
+        MessageKind::Text => 0,
+        MessageKind::Stamp => 1,
+        MessageKind::Gap => 2,
+        MessageKind::Unknown(k) => k,
+    }
+}
+
+fn write_phone(w: &mut Writer, p: &PhoneState) {
+    w.int(p.me);
+    write_members(w, &p.members[..usize::from(p.member_count)]);
+    // Lossless: at most MAX_MESSAGES.
+    w.uint(p.messages.len() as u32);
+    for m in &p.messages {
+        w.int(m.sender);
+        w.uint(u32::from(m.mine));
+        w.int(kind_word(m.kind));
+        w.int(m.content);
+        write_members(w, &m.members[..usize::from(m.member_count)]);
+    }
+    match &p.conversation {
+        None => w.uint(0),
+        Some(c) => {
+            w.uint(1);
+            w.uint(u32::from(c.buffer));
+            w.uint(u32::from(c.label));
+            w.int(c.sender);
+            w.int(c.mode);
+            w.uint(u32::from(c.reply_count));
+            for reply in &c.replies[..usize::from(c.reply_count)] {
+                w.int(reply.text);
+                w.uint(u32::from(reply.label));
+            }
+        }
+    }
+}
+
+fn read_phone(r: &mut Reader, p: &mut PhoneState) -> Result<(), SaveError> {
+    let small = |v: u32| u8::try_from(v).map_err(|_| SaveError::Corrupt);
+    let word = |v: u32| u16::try_from(v).map_err(|_| SaveError::Corrupt);
+    p.me = r.int()?;
+    p.member_count = read_members(r, &mut p.members)?;
+    let n = r.uint()? as usize;
+    if n > MAX_MESSAGES {
+        return Err(SaveError::Corrupt);
+    }
+    p.messages.clear();
+    for _ in 0..n {
+        let sender = r.int()?;
+        let mine = r.uint()? != 0;
+        let kind = match r.int()? {
+            0 => MessageKind::Text,
+            1 => MessageKind::Stamp,
+            2 => MessageKind::Gap,
+            k => MessageKind::Unknown(k),
+        };
+        let content = r.int()?;
+        let mut members = [Member::default(); MAX_MEMBERS];
+        let member_count = read_members(r, &mut members)?;
+        p.messages.push(Message {
+            sender,
+            mine,
+            kind,
+            content,
+            members,
+            member_count,
+        });
+    }
+    p.conversation = match r.uint()? {
+        0 => None,
+        1 => {
+            let mut c = Conversation {
+                buffer: small(r.uint()?)?,
+                label: word(r.uint()?)?,
+                sender: r.int()?,
+                mode: r.int()?,
+                ..Conversation::default()
+            };
+            c.reply_count = small(r.uint()?)?;
+            let replies = c
+                .replies
+                .get_mut(..usize::from(c.reply_count))
+                .ok_or(SaveError::Corrupt)?;
+            for reply in replies {
+                *reply = Reply {
+                    text: r.int()?,
+                    label: word(r.uint()?)?,
+                };
+            }
+            Some(c)
+        }
+        _ => return Err(SaveError::Corrupt),
+    };
+    Ok(())
 }

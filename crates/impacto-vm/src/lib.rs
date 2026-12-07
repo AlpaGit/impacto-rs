@@ -26,6 +26,7 @@ mod event;
 mod exec;
 pub mod expr;
 mod msinit;
+pub mod phone;
 pub mod save;
 pub mod script;
 mod sound;

@@ -158,4 +158,10 @@ fn boots_through_the_title_into_the_prologue() {
         vm.slot(SaveKind::Quick, 0).unwrap().status,
         SlotStatus::Empty
     );
+    // The boot read `_phone.scx`'s tables (Phone 0): contacts, stamps, the text base.
+    let t = &vm.phone().tables;
+    assert_eq!(
+        (t.contacts.len(), t.stamps.len(), t.text_base),
+        (11, 42, 152)
+    );
 }
