@@ -13,6 +13,14 @@ use crate::vm::{Fault, Flow, Vm};
 
 /// The host's screens, called from their instructions.
 pub trait NativeHost {
+    /// Whether the host runs the screen of `op` with type byte `kind`; asked before the
+    /// operands are evaluated. When it does not, the VM runs its stand-in as
+    /// [`Vm::frame`] would, so screens can move to the host one at a time.
+    fn handles(&self, op: Op, kind: u8) -> bool {
+        let _ = (op, kind);
+        true
+    }
+
     /// Runs one step of the screen `call` drives. `vm` is the VM between two instructions:
     /// script memory ([`Vm::global`], [`Vm::put_global`], [`Vm::flag`], [`Vm::put_flag`]),
     /// saves, settings and phone. Running frames from here is not allowed.
@@ -47,14 +55,14 @@ pub struct NativeCall<'a> {
 /// Most expressions and bytes of the instructions that go to the host.
 const MAX_ARGS: usize = 8;
 
-/// Whether `ins` runs on the host's screens when there is a host.
-pub(crate) fn is_native(ins: &Instruction) -> bool {
+/// Whether `ins` runs on the host's screens.
+pub(crate) fn is_native(ins: &Instruction, host: &dyn NativeHost) -> bool {
     use Op::*;
     let kind = match ins.operands().first() {
         Some(Operand::Byte(b)) => Some(*b),
         _ => None,
     };
-    match ins.op {
+    let screen = match ins.op {
         TitleMenuNew | SystemMenu | SystemMes | SaveMenu | Option | MesRev | ClistInit | Album
         | SoundMenu | MovieMode | Help => true,
         // Tips(0) registers the table, a VM matter (0x458CB0).
@@ -62,7 +70,8 @@ pub(crate) fn is_native(ins: &Instruction) -> bool {
         // The phone's screens; its other types are data (`phone.rs`).
         Phone => matches!(kind, Some(2 | 4)),
         _ => false,
-    }
+    };
+    screen && host.handles(ins.op, kind.unwrap_or(0))
 }
 
 impl Vm {

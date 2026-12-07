@@ -672,6 +672,11 @@ struct Screens {
 }
 
 impl crate::NativeHost for Screens {
+    // The message box is not ported yet: the VM's stand-in shows it.
+    fn handles(&self, op: crate::Op, _: u8) -> bool {
+        op != crate::Op::SystemMes
+    }
+
     fn native(&mut self, vm: &mut Vm, call: &crate::NativeCall<'_>) -> crate::Native {
         self.calls.push(format!(
             "{} {} {:?} {:?} {:?}",
@@ -711,11 +716,7 @@ fn a_hosts_screen_answers_inside_its_instruction() {
     assert_eq!(vm.global(5), Some(1), "read in the same frame");
     assert_eq!(
         screens.calls,
-        [
-            "SystemMes 3 [0] [] Some((0, 0))",
-            "SystemMenu 1 [] [] None",
-            "SystemMenu 1 [] [] None"
-        ]
+        ["SystemMenu 1 [] [] None", "SystemMenu 1 [] [] None"]
     );
 }
 

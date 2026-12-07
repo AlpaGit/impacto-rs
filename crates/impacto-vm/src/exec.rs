@@ -30,7 +30,7 @@ impl Vm {
     {
         use Op::*;
         if let Some(host) = ctx.native.as_deref_mut()
-            && crate::native::is_native(ins)
+            && crate::native::is_native(ins, host)
         {
             return self.run_native(id, ins, host);
         }
