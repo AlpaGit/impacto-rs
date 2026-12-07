@@ -19,7 +19,9 @@
 //! [`sysmenu::SystemMenu`].
 
 pub mod draw;
+pub mod emblem;
 pub mod input;
+pub mod save;
 pub mod script;
 pub mod sysmenu;
 pub mod sysmes;

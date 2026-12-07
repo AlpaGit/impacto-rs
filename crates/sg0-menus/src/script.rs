@@ -40,6 +40,8 @@ pub const SW_TITLECUR: usize = 2139;
 pub const SW_SYSMENUCT: usize = 2142;
 /// Nonzero while the system menu layer is shown.
 pub const SW_SYSMENUSHOW: usize = 2143;
+/// Fade counter of the screen opened over the system menu (save, backlog, options...).
+pub const SW_SCREENCT: usize = 2147;
 /// The system menu item under the cursor, 0 to 11.
 pub const SW_SYSMENUCUR: usize = 3338;
 /// Opacity of the message box (0 to 256).

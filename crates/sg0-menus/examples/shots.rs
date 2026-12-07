@@ -36,6 +36,7 @@ use impacto_io::MpkArchive;
 use impacto_vm::{Script, Text};
 use sg0_menus::draw::Blend;
 use sg0_menus::input::{ACCEPT, DOWN};
+use sg0_menus::save::{SaveData, SaveKind, SaveMenu, SaveMode, SlotInfo, SlotStatus};
 use sg0_menus::script::{self as vars, GameRand, ScriptVars};
 use sg0_menus::sysmenu::{SaveState, SystemMenu};
 use sg0_menus::sysmes::{Step, SysMes, SysMesOp};
@@ -57,7 +58,7 @@ fn main() -> Result<()> {
     let out = PathBuf::from(out);
     std::fs::create_dir_all(&out)?;
     let mut textures = load_textures(usrdir)?;
-    let script = load_script(usrdir, "_Startup_win.scx")?;
+    let strings = ScriptStrings::load(usrdir)?;
     let mut shots = Shots {
         textures: &mut textures,
         out,
@@ -108,7 +109,6 @@ fn main() -> Result<()> {
     // A message box over a scene: "quit the game?" from _Startup_win.scx.
     let scene = load_png(usrdir, "bg.mpk", "BG01A.png")?;
     shots.textures.insert(Surface::SCENE, scene);
-    let strings = ScriptStrings(&script);
     let mut vars = Vars::new();
     let mut sysmes = SysMes::default();
     let mut input = MenuInput::default();
@@ -176,7 +176,92 @@ fn main() -> Result<()> {
         menu.draw(&vars, &mut list);
     }
     shots.save("sysmenu", &list)?;
+
+    // Save and load screens over the system menu, with a few saves whose thumbnails are
+    // scaled backgrounds.
+    let mut saves = Saves::default();
+    for (slot, bg, date, seconds, chapter, locked) in [
+        (0, "BG01A.png", [2026, 12, 7, 21, 4, 9], 3725, 1, false),
+        (1, "BG01N.png", [2026, 12, 6, 9, 30, 0], 13_000, 3, true),
+        (
+            4,
+            "BG01E.png",
+            [2026, 11, 30, 23, 59, 59],
+            400_000,
+            7,
+            false,
+        ),
+    ] {
+        saves.normal[slot] = SlotInfo {
+            status: SlotStatus::Saved,
+            date,
+            play_seconds: seconds,
+            chapter,
+            locked,
+        };
+        let thumb = load_png(usrdir, "bg.mpk", bg)?;
+        shots
+            .textures
+            .insert(Surface::thumbnail(false, slot), thumb);
+    }
+    saves.normal[6].status = SlotStatus::Broken;
+    saves.last = Some(1);
+    let mut vars = Vars::new();
+    vars.set_work(vars::SW_SYSMENUSHOW, 256);
+    vars.set_work(vars::SW_SYSMENUCT, 96);
+    vars.set_work(vars::SW_SCREENCT, 16);
+    for (mode, name) in [(SaveMode::Save, "save"), (SaveMode::Load, "load")] {
+        let mut screen = SaveMenu::default();
+        screen.init(mode, &mut vars, &saves);
+        for frame in 0..20 {
+            let mut input = MenuInput::default();
+            if frame == 0 {
+                input.fast = sg0_menus::input::UP;
+            }
+            screen.update(&mut vars, &mut saves, &mut input, list.hits());
+            list.clear();
+            menu.draw(&vars, &mut list);
+            screen.draw(&vars, &saves, &strings, &mut list);
+        }
+        shots.save(name, &list)?;
+    }
     Ok(())
+}
+
+/// Save slots in memory.
+struct Saves {
+    normal: [SlotInfo; 48],
+    last: Option<usize>,
+}
+
+impl Default for Saves {
+    fn default() -> Self {
+        Self {
+            normal: [SlotInfo::EMPTY; 48],
+            last: None,
+        }
+    }
+}
+
+impl SaveData for Saves {
+    fn slot(&self, kind: SaveKind, index: usize) -> SlotInfo {
+        match kind {
+            SaveKind::Normal => self.normal[index],
+            SaveKind::Quick => SlotInfo::EMPTY,
+        }
+    }
+    fn set_locked(&mut self, _: SaveKind, index: usize, locked: bool) {
+        self.normal[index].locked = locked;
+    }
+    fn quick_slot(&self, position: usize) -> usize {
+        position
+    }
+    fn quick_saves_full(&self) -> bool {
+        false
+    }
+    fn last_saved(&self) -> Option<usize> {
+        self.last
+    }
 }
 
 fn run_title(
@@ -331,6 +416,12 @@ impl Canvas {
             } => {
                 let img = tex(surface)?;
                 let (tint, a) = (rgb(color), sg0_menus::draw::opacity(alpha));
+                // An empty source is the whole texture.
+                let src = if src.w == 0.0 {
+                    Rect::new(0.0, 0.0, img.w as f32, img.h as f32)
+                } else {
+                    src
+                };
                 self.fill_rect(dst, blend, |px, py| {
                     let u = src.x + (px - dst.x) * src.w / dst.w;
                     let v = src.y + (py - dst.y) * src.h / dst.h;
@@ -458,7 +549,7 @@ fn read(mpk: &mut Archive, name: &str) -> Result<Vec<u8>> {
 fn load_textures(usrdir: &Path) -> Result<HashMap<Surface, Tex>> {
     let mut mpk = open(usrdir, "system.mpk")?;
     let mut textures = HashMap::new();
-    for slot in [4, 5, 6, 7, 76, 77, 80, 96, 157] {
+    for slot in [4, 5, 6, 7, 76, 77, 80, 96, 155, 157, 159] {
         let surface = Surface(slot);
         let name = surface.system_file().ok_or("unnamed slot")?;
         let data = read(&mut mpk, name)?;
@@ -477,15 +568,58 @@ fn load_script(usrdir: &Path, name: &str) -> Result<Script> {
     Ok(Script::new(read(&mut mpk, name)?)?)
 }
 
-struct ScriptStrings<'a>(&'a Script);
+/// Loaded scripts by buffer, and the text tables `_system.scx` and `_tips.scx` set up.
+struct ScriptStrings {
+    scripts: Vec<Script>,
+    tables: [Option<StrRef>; 10],
+}
 
-impl Strings for ScriptStrings<'_> {
+impl ScriptStrings {
+    /// Buffer 0 `_Startup_win.scx`, 1 `_system.scx`, 2 `_tips.scx`, tables as their
+    /// `SetTextTable` calls set them.
+    fn load(usrdir: &Path) -> Result<Self> {
+        let scripts = vec![
+            load_script(usrdir, "_Startup_win.scx")?,
+            load_script(usrdir, "_system.scx")?,
+            load_script(usrdir, "_tips.scx")?,
+        ];
+        let mut tables = [None; 10];
+        for (table, buffer, label) in [
+            (0, 1, 12),
+            (1, 1, 13),
+            (3, 1, 16),
+            (4, 1, 15),
+            (5, 1, 14),
+            (9, 1, 11),
+            (2, 2, 1),
+        ] {
+            let script: &Script = &scripts[buffer];
+            let at = script.label(label).ok_or("no label")? as usize;
+            let base = u16::from_le_bytes([script.bytes()[at], script.bytes()[at + 1]]);
+            tables[table] = Some(StrRef {
+                buffer: buffer as u8,
+                index: base,
+            });
+        }
+        Ok(Self { scripts, tables })
+    }
+}
+
+impl Strings for ScriptStrings {
     fn text(&self, s: StrRef) -> Option<Text<'_>> {
-        let at = self.0.string(s.index)? as usize;
-        Some(Text::new(&self.0.bytes()[at..]))
+        let script = self.scripts.get(usize::from(s.buffer))?;
+        let at = script.string(s.index)? as usize;
+        Some(Text::new(&script.bytes()[at..]))
     }
     fn eval(&self, _: StrRef, _: usize) -> i32 {
         0
+    }
+    fn table(&self, table: usize, index: u16) -> Option<StrRef> {
+        let base = (*self.tables.get(table)?)?;
+        Some(StrRef {
+            buffer: base.buffer,
+            index: base.index + index,
+        })
     }
 }
 

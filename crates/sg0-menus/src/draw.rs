@@ -41,6 +41,7 @@ impl Surface {
     pub const MENUCHIP: Self = Self(96);
     pub const GSYSMES: Self = Self(141);
     pub const SYSM_SAVEMENU: Self = Self(155);
+    pub const SAVEMENU: Self = Self(159);
     pub const SYSM_TIPS: Self = Self(157);
     /// Render target 6: the title's emblem is drawn into it, then masked onto the screen.
     pub const TARGET6: Self = Self(206);
@@ -49,6 +50,13 @@ impl Surface {
     pub const SCENE: Self = Self(208);
     /// Render target 9: the monitor of the system menu with the scene in it.
     pub const TARGET9: Self = Self(209);
+
+    /// The thumbnail of save `slot` (quick saves after the 48 normal ones): the game keeps
+    /// them in surfaces 210 to 305 (`Game.exe` 0x454F80).
+    pub fn thumbnail(quick: bool, slot: usize) -> Self {
+        // INVARIANT: slots are below 48.
+        Self(210 + slot as u16 + if quick { 48 } else { 0 })
+    }
 
     /// The `system.mpk` file `_system.scx` loads into this slot, if any.
     pub fn system_file(self) -> Option<&'static str> {
@@ -115,7 +123,8 @@ pub enum Blend {
 /// One drawing operation.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum DrawCmd {
-    /// `src` of `surface` stretched onto `dst` (`Game.exe` 0x44CBA0 and 0x44F270).
+    /// `src` of `surface` stretched onto `dst` (`Game.exe` 0x44CBA0 and 0x44F270). An empty
+    /// `src` stands for the whole texture, as the game draws save thumbnails.
     Sprite {
         surface: Surface,
         src: Rect,

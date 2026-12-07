@@ -22,6 +22,10 @@ pub trait Strings {
     fn text(&self, s: StrRef) -> Option<Text<'_>>;
     /// The value of the expression at byte `at` of the string (colour codes).
     fn eval(&self, s: StrRef, at: usize) -> i32;
+    /// Entry `index` of text table `table`, as `SetTextTable(table, label)` set it: the
+    /// string numbered the label's first word plus `index`, in that script (`Game.exe`
+    /// 0x47DB00 sets, 0x4645A0 reads).
+    fn table(&self, table: usize, index: u16) -> Option<StrRef>;
 }
 
 /// The 1280x720 layout space to the 1920x1080 screen.
@@ -279,27 +283,9 @@ pub fn draw(out: &mut DrawList, strings: &impl Strings, s: StrRef, run: TextRun)
                 if squeeze {
                     advance = advance * max_width / total;
                 }
-                let (col, row) = (u32::from(g & 63), u32::from(g >> 6));
-                let mut src = Rect::new(
-                    (col * 32 + 1) as f32 * SCALE,
-                    (row * 32 + 1) as f32 * SCALE,
-                    (w as f32 - 2.0) * SCALE,
-                    45.0,
-                );
-                let mut surface = Surface::FONT_A;
-                if src.y > FONT_A_HEIGHT {
-                    src.y -= FONT_A_HEIGHT;
-                    surface = Surface::FONT_B;
-                }
                 // INVARIANT: advances are at most a font size, far below i32::MAX.
                 let right = x + advance as i32;
-                let dst = Rect::new(
-                    x as f32 * SCALE,
-                    top,
-                    (right - x) as f32 * SCALE,
-                    bottom - top,
-                );
-                out.stretched(surface, src, dst, color, run.alpha);
+                glyph(out, g, w, [x, right], [top, bottom], color, run.alpha);
                 x = right;
                 drawn += 1;
             }
@@ -312,6 +298,170 @@ pub fn draw(out: &mut DrawList, strings: &impl Strings, s: StrRef, run: TextRun)
             Ok(_) => {}
             Err(_) => break,
         }
+    }
+}
+
+/// One glyph cell of the font onto columns `x` (layout space) and rows `y` (screen
+/// pixels), as the game's routines cut it: one unit inside the cell, `width - 2` wide.
+fn glyph(
+    out: &mut DrawList,
+    g: u16,
+    width: u32,
+    x: [i32; 2],
+    y: [f32; 2],
+    color: u32,
+    alpha: Alpha,
+) {
+    let (col, row) = (u32::from(g & 63), u32::from(g >> 6));
+    let mut src = Rect::new(
+        (col * 32 + 1) as f32 * SCALE,
+        (row * 32 + 1) as f32 * SCALE,
+        (width as f32 - 2.0) * SCALE,
+        45.0,
+    );
+    let mut surface = Surface::FONT_A;
+    if src.y > FONT_A_HEIGHT {
+        src.y -= FONT_A_HEIGHT;
+        surface = Surface::FONT_B;
+    }
+    let dst = Rect::new(
+        x[0] as f32 * SCALE,
+        y[0],
+        (x[1] - x[0]) as f32 * SCALE,
+        y[1] - y[0],
+    );
+    out.stretched(surface, src, dst, color, alpha);
+}
+
+/// `Game.exe` 0x460C40: glyph codes drawn one after the other, without squeeze or colour
+/// codes, at `size` from `(x, y)` in the layout space. Returns where the run ends.
+pub fn draw_glyphs(
+    out: &mut DrawList,
+    glyphs: &[u16],
+    [x, y]: [i32; 2],
+    size: u32,
+    color: u32,
+    alpha: Alpha,
+) -> i32 {
+    let rows = [y as f32 * SCALE, (y + size as i32) as f32 * SCALE];
+    let mut x = x;
+    for &g in glyphs {
+        let (w, advance) = metrics(g, size);
+        // INVARIANT: an advance is at most a font size.
+        let right = x + advance as i32;
+        glyph(out, g, w, [x, right], rows, color, alpha);
+        x = right;
+    }
+    x
+}
+
+/// `Game.exe` 0x48B6B0: `n` in decimal, right-aligned with spaces in `width` characters, or
+/// cut to its first `width` characters. Writes into `out` and returns the text.
+pub fn padded(n: i64, width: usize, out: &mut [u8; 20]) -> &[u8] {
+    let mut digits = [0u8; 20];
+    let mut len = 0;
+    let negative = n < 0;
+    let mut v = n.unsigned_abs();
+    loop {
+        // INVARIANT: v % 10 < 10.
+        digits[len] = b'0' + (v % 10) as u8;
+        len += 1;
+        v /= 10;
+        if v == 0 {
+            break;
+        }
+    }
+    if negative {
+        digits[len] = b'-';
+        len += 1;
+    }
+    digits[..len].reverse();
+    let width = width.min(out.len());
+    if len < width {
+        let pad = width - len;
+        out[..pad].fill(b' ');
+        out[pad..width].copy_from_slice(&digits[..len]);
+    } else {
+        out[..width].copy_from_slice(&digits[..width]);
+    }
+    &out[..width]
+}
+
+/// `Game.exe` 0x4648D0: `n` as full-width digit glyphs, `digits` long (0: as long as the
+/// number), padded with glyph `0` when `zeros`, else with the empty glyph 0.
+pub fn number_glyphs(n: i64, digits: usize, zeros: bool, out: &mut [u16; 10]) -> &[u16] {
+    let mut text = [0u8; 20];
+    let text = padded(n, 10, &mut text);
+    let start = if digits == 0 {
+        text.iter().take_while(|&&c| c == b' ').count()
+    } else {
+        10 - digits.min(10)
+    };
+    let len = text.len() - start;
+    for (g, &c) in out.iter_mut().zip(&text[start..]) {
+        *g = if c == b' ' {
+            if zeros { 0x80 } else { 0 }
+        } else {
+            u16::from(c) + 0x50
+        };
+    }
+    &out[..len]
+}
+
+/// The characters the ASCII routines know, in the order of the font's first cells
+/// (`Game.exe` 0x5CB158). Byte 0xDF is how the game spells the degree sign.
+const ASCII: &[u8] =
+    b"_0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz /:-;!?'.@#%~*&`()\xDF^>+";
+
+/// `Game.exe` 0x45D5C0: the width of an ASCII string, half the size per character; 0 when
+/// it has more than `max` characters.
+pub fn ascii_width(text: &[u8], max: usize, size: u32) -> i32 {
+    if text.len() > max {
+        return 0;
+    }
+    // INVARIANT: the strings drawn are a few characters long.
+    (text.len() as u32 * (size >> 1)) as i32
+}
+
+/// `Game.exe` 0x463B20: an ASCII string in the font's first cells, half the size apart.
+/// `_` is drawn as a lowered `-`; unknown characters as cell 0.
+pub fn draw_ascii(
+    out: &mut DrawList,
+    text: &[u8],
+    [x, y]: [i32; 2],
+    size: u32,
+    color: u32,
+    alpha: Alpha,
+) {
+    let alpha = alpha.min(0xFF);
+    let mut x = x;
+    for &c in text {
+        let (cell, lower) = match ASCII.iter().position(|&a| a == c) {
+            Some(0) => (0x42, (size * 15) >> 5),
+            Some(i) if i < 0x55 => (i as u32, 0),
+            _ => (0, 0),
+        };
+        let width = u32::from(GLYPH_WIDTHS[cell as usize]);
+        let (sx, row) = if cell < 0x40 {
+            (cell * 32, 0)
+        } else {
+            ((cell - 0x40) * 32, 32)
+        };
+        let src = Rect::new(
+            sx as f32 * SCALE,
+            (row + 1) as f32 * SCALE,
+            width as f32 * SCALE,
+            45.0,
+        );
+        let top = y + lower as i32;
+        let dst = Rect::new(
+            x as f32 * SCALE,
+            top as f32 * SCALE,
+            ((width * size) >> 5) as f32 * SCALE,
+            size as f32 * SCALE,
+        );
+        out.stretched(Surface::FONT_A, src, dst, color, alpha);
+        x += (size >> 1) as i32;
     }
 }
 
@@ -347,6 +497,13 @@ pub(crate) mod testing {
         fn eval(&self, _: StrRef, _: usize) -> i32 {
             0
         }
+        fn table(&self, table: usize, index: u16) -> Option<StrRef> {
+            // Table n starts at string 10 * n.
+            Some(StrRef {
+                buffer: 0,
+                index: table as u16 * 10 + index,
+            })
+        }
     }
 }
 
@@ -370,6 +527,33 @@ mod tests {
             })
             .unwrap();
         assert_eq!(width(text, 28), ((17 * 28) >> 5) + ((32 * 28) >> 5) + 28);
+    }
+
+    #[test]
+    fn numbers_pad_and_cut_like_the_game() {
+        let mut buf = [0; 20];
+        assert_eq!(padded(7, 2, &mut buf), b" 7");
+        assert_eq!(padded(1234, 2, &mut buf), b"12");
+        let mut glyphs = [0; 10];
+        assert_eq!(number_glyphs(7, 2, true, &mut glyphs), [0x80, 0x87]);
+        assert_eq!(number_glyphs(42, 0, true, &mut glyphs), [0x84, 0x82]);
+    }
+
+    #[test]
+    fn ascii_is_monospaced_and_underscore_is_a_lowered_dash() {
+        let mut out = DrawList::with_capacity(4);
+        draw_ascii(&mut out, b"1_", [10, 20], 20, 0xFF_FFFF, 256);
+        let dst: Vec<Rect> = out
+            .cmds()
+            .iter()
+            .map(|c| match *c {
+                DrawCmd::Sprite { dst, .. } => dst,
+                _ => unreachable!(),
+            })
+            .collect();
+        assert_eq!(dst[0].x, 15.0);
+        assert_eq!(dst[1].x, 30.0);
+        assert_eq!(dst[1].y, (20.0 + 9.0) * 1.5);
     }
 
     #[test]

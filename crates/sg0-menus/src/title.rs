@@ -13,7 +13,8 @@
 //! (`Game.exe` 0x489C20); the scripts play the ones that are heard. impacto's title menus
 //! play their own sounds; SG0 does not.
 
-use crate::draw::{Alpha, Blend, DrawCmd, DrawList, HitRect, Rect, Surface};
+use crate::draw::{Alpha, DrawCmd, DrawList, HitRect, Rect, Surface};
+use crate::emblem::{Emblem, Which};
 use crate::input::{ACCEPT, CANCEL, DOWN, MenuInput, START, UP};
 use crate::script::{
     GameRand, SF_EXTRA, SF_MENUHIDE, SF_TITLEEND, SW_TITLECUR, SW_TITLEDISPCT, SW_TITLEMODE,
@@ -120,17 +121,6 @@ const EXTRA_MENU_SHORT: Submenu = Submenu {
     ],
 };
 
-/// The menu emblem in the top left corner (`Game.exe` 0x456940, entry 6 of the table at
-/// 0x5C95F0, sheet from 0x5C9710): "TITLE MENU" turning in `sysm_tips`, a ring turning the
-/// other way, both revealed through a gradient mask; no icon (its rectangle is empty) and no
-/// button bar.
-const EMBLEM: Rect = Rect::new(1200.0, 1086.0, 600.0, 600.0);
-const EMBLEM_RING: Rect = Rect::new(2472.0, 606.0, 600.0, 600.0);
-/// The mask: the 600x600 square right of the ring's, at the top of `sysm_tips`.
-const EMBLEM_MASK_X: f32 = 2472.0;
-const EMBLEM_AT: [i32; 2] = [-212, -70];
-const EMBLEM_ICON: Rect = Rect::new(1926.0, 0.0, 192.0, 198.0);
-
 /// Flickering details over the portraits (`Game.exe` 0x45B030).
 const FLICKER_A: Rect = Rect::new(1956.0, 0.0, 750.0, 300.0);
 const FLICKER_A_AT: [f32; 2] = [-102.0, 450.0];
@@ -176,12 +166,6 @@ struct Flicker {
     shown: [bool; 3],
     /// 0 to 2: one, two or three dots.
     dots: u32,
-}
-
-#[derive(Debug, Default)]
-struct Emblem {
-    pulse: u32,
-    angle: u16,
 }
 
 impl TitleMenu {
@@ -400,7 +384,7 @@ impl TitleMenu {
                 self.draw_flicker(rng, out, alpha, alpha);
                 self.draw_items(out, mode, extra, alpha);
                 self.draw_logo(out, false, alpha);
-                self.draw_emblem(out, alpha);
+                self.emblem.draw(out, Which::Title, alpha);
             }
             // 0x45CAF0: leaving the menu.
             4 => {
@@ -408,7 +392,7 @@ impl TitleMenu {
                 background(out, alpha);
                 self.draw_items(out, mode, extra, alpha);
                 self.draw_logo(out, true, alpha);
-                self.draw_emblem(out, alpha);
+                self.emblem.draw(out, Which::Title, alpha);
             }
             // 0x45CB70: the logo fades in.
             11 => {
@@ -597,63 +581,6 @@ impl TitleMenu {
         for x in &DOT_X[first..] {
             out.sprite(Surface::TITLE_CHIP, DOT, *x, DOT_Y, dots_alpha);
         }
-    }
-
-    /// `Game.exe` 0x456940 with entry 6: the "TITLE MENU" emblem.
-    fn draw_emblem(&mut self, out: &mut DrawList, alpha: Alpha) {
-        let e = &mut self.emblem;
-        e.pulse = (e.pulse + 1) & 63;
-        let pulse = if e.pulse < 33 {
-            e.pulse + 128
-        } else {
-            192 - e.pulse
-        };
-        e.angle = e.angle.wrapping_add(200);
-        let [x, y] = EMBLEM_AT;
-        let center = [(x + 300) as f32, (y + 300) as f32];
-        let turn = |a: u16| f32::from(a) * std::f32::consts::TAU / 65536.0;
-        out.push(DrawCmd::BeginTarget {
-            target: Surface::TARGET6,
-            clear: [0, 0, 0, 255],
-        });
-        for (src, angle) in [(EMBLEM, e.angle), (EMBLEM_RING, 0xFFFF - e.angle)] {
-            out.push(DrawCmd::Rotated {
-                surface: Surface::SYSM_TIPS,
-                src,
-                center,
-                size: [600.0, 600.0],
-                angle: turn(angle),
-                color: 0xFF_FFFF,
-                alpha: 256,
-                blend: Blend::Alpha,
-            });
-        }
-        out.push(DrawCmd::EndTarget);
-        // Only the part on screen is composited, added to the screen (blend mode 2 set at
-        // 0x456BC6): the black of the target adds nothing.
-        let (top, height, mask_y) = if y < 0 { (0, y + 600, -y) } else { (y, 600, 0) };
-        out.push(DrawCmd::Masked {
-            surface: Surface::TARGET6,
-            src: Rect::new(0.0, top as f32, (x + 600) as f32, height as f32),
-            mask: Surface::SYSM_TIPS,
-            mask_at: [(EMBLEM_MASK_X as i32 - x) as f32, mask_y as f32],
-            dst: [0.0, top as f32],
-            color: 0xFF_FFFF,
-            level: ((alpha as u32 * 0x110) >> 8) as i32,
-            range: 16,
-            blend: Blend::Add,
-        });
-        let scale = (pulse * 2) as f32 / 256.0;
-        out.push(DrawCmd::Rotated {
-            surface: Surface::SYSM_TIPS,
-            src: EMBLEM_ICON,
-            center,
-            size: [EMBLEM_ICON.w * scale, EMBLEM_ICON.h * scale],
-            angle: 0.0,
-            color: 0xFF_FFFF,
-            alpha: (alpha as f32 * 0.75) as Alpha,
-            blend: Blend::Alpha,
-        });
     }
 }
 
