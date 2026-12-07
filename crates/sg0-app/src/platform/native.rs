@@ -53,6 +53,7 @@ pub fn run(event_loop: EventLoop<Loaded>, usrdir: PathBuf, hint: String, seed: u
             wgpu::InstanceDescriptor::new_without_display_handle_from_env(),
         ),
         output,
+        sound_paused: false,
         pending: Some((loader, hint, seed, sound)),
         window: None,
         clock: None,
@@ -69,6 +70,9 @@ struct Shell {
     instance: wgpu::Instance,
     /// Plays while it lives; kept on the event loop's thread, which created it.
     output: Option<sg0_audio::Output>,
+    /// The output was paused in the background; it plays from the start, so only a resume
+    /// after a suspend restarts it.
+    sound_paused: bool,
     /// Handed to the app when the first window gives us a GPU.
     pending: Option<(ThreadLoader, String, u32, Option<sg0_audio::Controller>)>,
     /// When the game's frame 0 was, and how many frames ran since; `None` while in the
@@ -253,10 +257,11 @@ impl ApplicationHandler<Loaded> for Shell {
     }
 
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
-        if let Some(output) = &self.output
-            && let Err(error) = output.resume()
-        {
-            tracing::warn!(%error, "the sound could not play again");
+        if let (true, Some(output)) = (self.sound_paused, &self.output) {
+            match output.resume() {
+                Ok(()) => self.sound_paused = false,
+                Err(error) => tracing::warn!(%error, "the sound could not play again"),
+            }
         }
         if let Err(error) = self.start(event_loop) {
             self.error = Some(error);
@@ -268,10 +273,11 @@ impl ApplicationHandler<Loaded> for Shell {
         self.surface = None;
         // The game pauses in the background, as on the original, and so does its sound.
         self.clock = None;
-        if let Some(output) = &self.output
-            && let Err(error) = output.pause()
-        {
-            tracing::warn!(%error, "the sound could not pause");
+        if let (false, Some(output)) = (self.sound_paused, &self.output) {
+            match output.pause() {
+                Ok(()) => self.sound_paused = true,
+                Err(error) => tracing::warn!(%error, "the sound could not pause"),
+            }
         }
     }
 
