@@ -156,6 +156,19 @@ impl Surfaces {
         }
     }
 
+    /// The render target of `surface`, or `None` until it exists: it is then asked for
+    /// ([`Self::wanted_target`]).
+    pub fn target(&mut self, surface: Surface) -> Option<TextureId> {
+        let slot = self.slots.get_mut(usize::from(surface.0))?;
+        match *slot {
+            Slot::Ready { texture, .. } => Some(texture),
+            _ => {
+                self.want_target(surface);
+                None
+            }
+        }
+    }
+
     fn want_target(&mut self, surface: Surface) {
         if let Some(slot @ Slot::Empty) = self.slots.get_mut(usize::from(surface.0)) {
             *slot = Slot::TargetWanted;

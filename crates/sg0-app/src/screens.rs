@@ -8,6 +8,7 @@ use std::cell::RefCell;
 
 use impacto_vm::{Native, NativeCall, NativeHost, Op, Vm};
 use sg0_menus::script::{SW_SYSMENUCT, SW_SYSMENUSHOW};
+use sg0_menus::sysmenu::{SaveState, SystemMenu};
 use sg0_menus::title::TitleMenu;
 use sg0_menus::{DrawList, GameRand, MenuInput, ScriptVars};
 
@@ -19,6 +20,9 @@ const LIST_CAPACITY: usize = 512;
 
 pub struct Screens {
     title: TitleMenu,
+    system: SystemMenu,
+    /// The system menu was drawn this frame: it shows the frame under it in its monitor.
+    shows_scene: bool,
     /// This frame's input for the menus; the steps clear what they act on.
     input: MenuInput,
     /// What the menus drew this frame; its hit rectangles are what the next frame's steps
@@ -30,6 +34,8 @@ impl Default for Screens {
     fn default() -> Self {
         Self {
             title: TitleMenu::default(),
+            system: SystemMenu::default(),
+            shows_scene: false,
             input: MenuInput::default(),
             list: DrawList::with_capacity(LIST_CAPACITY),
         }
@@ -47,6 +53,7 @@ impl Screens {
     /// VM's, and only when a thread of that type is drawn.
     pub fn draw(&mut self, vm: &mut Vm) {
         self.list.clear();
+        self.shows_scene = false;
         let vars = Vars(RefCell::new(vm));
         let word = |i| vars.work(i);
         if word(SW_SYSMENUSHOW) == 0 && word(SW_SYSMENUCT) == 0 && !vars.flag(SF_TITLE) {
@@ -54,10 +61,18 @@ impl Screens {
         }
         if vars.flag(SF_TITLE) {
             self.title.draw(&vars, &mut &vars, &mut self.list);
+        } else {
+            self.system.draw(&vars, &mut self.list);
+            // 0x48BE50 runs 0x456F70, the monitor, only while the layer is shown.
+            self.shows_scene = word(SW_SYSMENUSHOW) != 0;
         }
-        // TEMP: the system menu when the title is not up, then the screen opened over it
-        // ($W[2148]: save, backlog, TIPS, options, extras) (waits for: those screens wired
-        // in, one by one)
+        // TEMP: the screen opened over the menus ($W[2148]: save, backlog, TIPS, options,
+        // extras) (waits for: those screens wired in, one by one)
+    }
+
+    /// The system menu shows the frame drawn under it ([`sg0_menus::Surface::SCENE`]).
+    pub fn shows_scene(&self) -> bool {
+        self.shows_scene
     }
 
     /// What the menus drew this frame.
@@ -69,7 +84,7 @@ impl Screens {
 impl NativeHost for Screens {
     fn handles(&self, op: Op, _kind: u8) -> bool {
         // TEMP: the other screens (waits for: each one wired in, in turn)
-        matches!(op, Op::TitleMenuNew)
+        matches!(op, Op::TitleMenuNew | Op::SystemMenu)
     }
 
     fn native(&mut self, vm: &mut Vm, call: &NativeCall<'_>) -> Native {
@@ -77,6 +92,15 @@ impl NativeHost for Screens {
         let mut vars = Vars(RefCell::new(vm));
         match (call.op, call.kind) {
             (Op::TitleMenuNew, 0) => self.title.init(&mut vars),
+            (Op::SystemMenu, 0) => {
+                let saves = save_state(vars.0.get_mut());
+                self.system.init(&mut vars, saves);
+            }
+            (Op::SystemMenu, 1) => {
+                let saves = save_state(vars.0.get_mut());
+                let hits = self.list.hits();
+                self.system.update(&mut vars, saves, &mut self.input, hits);
+            }
             (Op::TitleMenuNew, 1) => {
                 self.title
                     .update(&mut vars, &mut self.input, self.list.hits())
@@ -88,6 +112,13 @@ impl NativeHost for Screens {
         let input = vars.0.get_mut().input_mut();
         input.pressed &= !(before.pressed & !self.input.pressed);
         Native::Done
+    }
+}
+
+/// What the system menu reads of the saves.
+fn save_state(vm: &Vm) -> SaveState {
+    SaveState {
+        quick_saves_full: vm.quick_saves_locked(),
     }
 }
 

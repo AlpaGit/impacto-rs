@@ -141,10 +141,11 @@ sg0 verify  <USRDIR>                           # décompresse tout et vérifie l
    Menus (`sg0-menus`) : écran titre, menu système, boîtes de message, sauvegarde,
    chargement, options, historique, TIPS, liste des fins et bonus (galerie CG, musiques,
    vidéos) faits ;
-   téléphone en cours (combinés, accueil, contacts, messages RINE, options : fonds d'écran et sonneries, Amadeus, appels entrants). Branchés dans `sg0-app` (le jeu démarre sur le
-   vrai écran titre, au clavier, à la souris ou au doigt) : écran titre ; les autres suivent un
-   par un. `cargo run --release -p sg0-menus
+   téléphone en cours (combinés, accueil, contacts, messages RINE, options : fonds d'écran et sonneries, Amadeus, appels entrants). `cargo run --release -p sg0-menus
    --example shots -- <USRDIR> <dossier>` les dessine en PNG sans fenêtre.
+   Branchés dans `sg0-app` (le jeu démarre sur le vrai écran titre, au clavier, à la souris
+   ou au doigt) : écran titre, menu système (son moniteur montre l'image du jeu dessinée
+   dessous, comme la cible 8 du jeu) ; les autres suivent un par un.
 7. **Android** : APK arm64 (`cargo-ndk`), commandes tactiles, données dans le stockage de l'appli.
 8. **Vidéos** : conversion des `.bk2` en MP4 (H.264, AAC) faite, avec le décodeur du jeu ;
    table des vidéos, modes et comptage des images du jeu dans `sg0-movies`. Reste la

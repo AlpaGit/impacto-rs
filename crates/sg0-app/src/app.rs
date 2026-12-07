@@ -583,7 +583,13 @@ impl<L: Loader> App<L> {
         let blocks = self.renderer.supports_bc();
         if let Some(State::Running(game)) = &mut self.state {
             let scene = &mut game.scene;
-            scene.compose(&mut self.batch, blocks, game.screens.list());
+            let screens = &game.screens;
+            scene.compose(
+                &mut self.batch,
+                blocks,
+                screens.list(),
+                screens.shows_scene(),
+            );
             // Render targets the menus drew into for the first time, there from the next
             // frame on.
             while let Some(surface) = scene.surfaces.wanted_target() {

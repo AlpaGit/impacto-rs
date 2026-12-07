@@ -4,7 +4,7 @@
 //! label 96)` of `_system.scx` gives, in 1280x720 units (scaled here to 1920x1080).
 
 use impacto_vm::{DrawItem, Input, MAX_THREADS, MoviePosition, Text, Vm, VmEvent, pad, vars};
-use sg0_menus::DrawList;
+use sg0_menus::{DrawList, Surface};
 
 use crate::assets::{Archive, FileId, Loader, Request};
 use crate::chara::{self, Character, Loading, Params, Sprite};
@@ -490,8 +490,21 @@ impl<L: Loader> Scene<L> {
 
     /// Draws the scene; `blocks`: sheets may load as BC blocks.
     /// What each drawn thread shows, in the draw list's order (`Game.exe` 0x48BE50); the
-    /// menus drew `menus` this frame.
-    pub fn compose(&mut self, batch: &mut QuadBatch, blocks: bool, menus: &DrawList) {
+    /// menus drew `menus` this frame. When they show the scene (`scene_shown`), what is drawn
+    /// before them goes into [`Surface::SCENE`] instead of the screen: the game draws every
+    /// frame into that target (8), which the system menu's monitor reads (0x456F70).
+    pub fn compose(
+        &mut self,
+        batch: &mut QuadBatch,
+        blocks: bool,
+        menus: &DrawList,
+        scene_shown: bool,
+    ) {
+        let mut capturing = false;
+        if scene_shown && let Some(target) = self.surfaces.target(Surface::SCENE) {
+            batch.begin_target(target, Some([0, 0, 0, 255]));
+            capturing = true;
+        }
         for i in 0..self.draw_count {
             let item = self.draws[i];
             match item.kind {
@@ -507,6 +520,10 @@ impl<L: Loader> Scene<L> {
                     self.debug.rect(batch, full, [r, g, b, alpha]);
                 }
                 DRAW_MENUS => {
+                    if capturing {
+                        batch.end_target();
+                        capturing = false;
+                    }
                     let (loader, pending) = (&mut self.loader, &mut self.pending);
                     let mut painter = Painter {
                         surfaces: &mut self.surfaces,
@@ -524,6 +541,9 @@ impl<L: Loader> Scene<L> {
                 // 0x448E00 (30), 0x430690 (31) (waits for: each of those screens ported)
                 _ => {}
             }
+        }
+        if capturing {
+            batch.end_target();
         }
     }
 
