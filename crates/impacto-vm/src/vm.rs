@@ -1064,6 +1064,25 @@ impl Vm {
     pub(crate) fn take_advance(&mut self) -> bool {
         std::mem::take(&mut self.input.advance)
     }
+
+    /// Whether keyboard action `action` is held, or pressed this frame and then taken
+    /// (0x46AFD0, 0x46B010).
+    pub(crate) fn key_action(&mut self, action: i32, pressed: bool) -> Result<bool, Fault> {
+        let bit = usize::try_from(action)
+            .ok()
+            .filter(|&a| a < crate::event::KEY_ACTIONS)
+            .map(|a| 1u128 << a)
+            .ok_or(Fault::OutOfRange {
+                what: "keyboard action",
+                index: action,
+            })?;
+        if !pressed {
+            return Ok(self.input.keys_held & bit != 0);
+        }
+        let down = self.input.keys_pressed & bit != 0;
+        self.input.keys_pressed &= !bit;
+        Ok(down)
+    }
 }
 
 fn global_slot(globals: &mut [i32], index: i32) -> Result<&mut i32, ExprError> {

@@ -114,7 +114,21 @@ pub struct Input {
     /// Fast forward is held: `Mwait` and `SkipWait` end at once, `GetSystemStatus(5)` says so
     /// (the game's 0x2EE565C).
     pub skip: bool,
+    /// Keyboard actions held, bit `n` for action `n` of the game's key table (0x197A350,
+    /// [`KEY_ACTIONS`] actions of up to 8 keys each; 0x46AFD0).
+    pub keys_held: u128,
+    /// Keyboard actions pressed this frame (0x46B010). A script's test that sees one takes
+    /// it for the rest of the frame, as the game clears the action's keys (0x46B04B).
+    pub keys_pressed: u128,
+    /// Mouse buttons pressed this frame (0x32FC7A0): bit 0 primary, 1 secondary, 2 middle.
+    pub mouse_pressed: u8,
+    /// Mouse wheel notches this frame, positive away from the user (0x32FC7E0).
+    pub wheel: i32,
 }
+
+/// Keyboard actions of the game's key table (0x197A350, 0x20 bytes each, 0x6400 bytes
+/// cleared by 0x46B0C0).
+pub const KEY_ACTIONS: usize = 100;
 
 /// Position of a playing movie, in the movie's own frames.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

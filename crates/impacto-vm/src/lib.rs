@@ -40,7 +40,7 @@ mod vm;
 mod tests;
 
 pub use decode::{DecodeError, Disassembly, Instruction, Op, Operand, decode};
-pub use event::{Input, Line, MoviePosition, VmEvent, pad};
+pub use event::{Input, KEY_ACTIONS, Line, MoviePosition, VmEvent, pad};
 pub use native::{Native, NativeCall, NativeHost};
 pub use script::{Script, ScriptError, ScriptId};
 pub use text::{Text, TextError};

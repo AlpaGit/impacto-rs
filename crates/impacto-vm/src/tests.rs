@@ -802,3 +802,38 @@ fn a_hosts_text_reads_text_tables_and_colour_codes_from_the_scripts() {
     assert!(run.vm.string_expr(0, 2, 1).is_err());
     assert_eq!(run.global(5), 7);
 }
+
+#[test]
+fn keyboard_shortcuts_and_clicks_jump_and_a_press_is_taken_once() {
+    let mut a = Asm::default();
+    a.label();
+    // KeyboardOnJump(3, F4's action 54, pressed, label 1), Halt.
+    a.ins(0x00, 0x59, &[&[3], &e(54), &e(1), &w(1)])
+        .ins(0x00, 0x06, &[]);
+    a.label();
+    // $W[1] = 1, the same test again (label 2), Unk0058(1, secondary click, label 3), Halt.
+    a.set_global(1, 1)
+        .ins(0x00, 0x59, &[&[3], &e(54), &e(1), &w(2)])
+        .ins(0x00, 0x58, &[&[1], &e(2), &w(3)])
+        .ins(0x00, 0x06, &[]);
+    a.label();
+    a.set_global(2, 1).ins(0x00, 0x06, &[]);
+    a.label();
+    a.set_global(3, 1).ins(0x00, 0x06, &[]);
+    let script = a.script(&[]);
+
+    let mut run = Run::new(vec![(6, script.clone())]);
+    run.frame(Input {
+        keys_pressed: 1 << 54,
+        mouse_pressed: 2,
+        ..Input::default()
+    });
+    assert_eq!((run.global(1), run.global(2), run.global(3)), (1, 0, 1));
+
+    let mut idle = Run::new(vec![(6, script)]);
+    idle.frame(Input {
+        keys_held: 1 << 54,
+        ..Input::default()
+    });
+    assert_eq!(idle.global(1), 0);
+}

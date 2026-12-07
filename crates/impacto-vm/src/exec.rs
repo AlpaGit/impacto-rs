@@ -294,22 +294,47 @@ impl Vm {
                     self.jump(id, label)?;
                 }
             }
-            // The keyboard shortcuts of the PC version, tested like `KeyOnJump` (0x47F980);
-            // the input has no keyboard, so no key is down.
+            // The keyboard shortcuts of the PC version (0x47F980): with type bit 1, a keyboard
+            // action held (mode 0) or pressed (mode 1); the jump when the state equals type
+            // bit 0. Another mode compares the key operand itself.
             KeyboardOnJump => {
                 let kind = o.byte()?;
                 let key = self.eval(id, o.expr()?)?;
-                let down = self.eval(id, o.expr()?)?;
+                let mode = self.eval(id, o.expr()?)?;
                 let label = o.label()?;
-                let state = if matches!(down, 0 | 1) { 0 } else { key };
+                let state = match mode {
+                    // Without bit 1 the game tests a DirectInput key code (0x4C6330), which
+                    // SG0's scripts never do.
+                    0 | 1 if kind & 2 == 0 => return Err(Fault::Unsupported(kind)),
+                    0 | 1 => i32::from(self.key_action(key, mode == 1)?),
+                    _ => key,
+                };
                 if i32::from(kind & 1) == state {
                     self.jump(id, label)?;
                 }
             }
-            // Mouse tests of the PC version (`ClickOnJump`, `Unk0058`), used by SG0 with type
-            // 1 only, which jumps on a click: the input has no mouse.
-            ClickOnJump | Unk0058 => {
-                self.eval_all(id, ins)?;
+            // On PC it evaluates and jumps nowhere (0x47F4D0).
+            ClickOnJump => self.eval_all(id, ins)?,
+            // The mouse test of the PC version (0x47F770): a mask of the buttons pressed
+            // (bits 0 to 2), any button (0x200000) and the wheel (8 away, 0x100000 toward
+            // the user); type 1 jumps on one of them, 0 on none.
+            Unk0058 => {
+                let kind = o.byte()?;
+                if matches!(kind, 2 | 3) {
+                    // A click in a rectangle; not in SG0's scripts.
+                    return Err(Fault::Unsupported(kind));
+                }
+                let mask = self.eval(id, o.expr()?)?;
+                let label = o.label()?;
+                let i = &self.input;
+                let hit = (mask & 7) & i32::from(i.mouse_pressed) != 0
+                    // The game also reads 0x32FC7A4 here, beside the buttons.
+                    || (mask & 0x20_0000 != 0 && i.mouse_pressed != 0)
+                    || (mask & 8 != 0 && i.wheel > 0)
+                    || (mask & 0x10_0000 != 0 && i.wheel < 0);
+                if kind == u8::from(hit) {
+                    self.jump(id, label)?;
+                }
             }
             PressStartNew => match o.byte()? {
                 // The game jumps to the first label for types 0 and 3 and reads nothing

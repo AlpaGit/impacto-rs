@@ -74,8 +74,7 @@ impl Vm {
 
     /// `MovieMain`: 0 waits for the end, 1 answers whether it plays, 2 stops, 3 cleans up
     /// once it ended; 20 to 23 the same on channel 1. While 0 and 3 run, a cancelable movie
-    /// ends on logical button 14 (A or B by default; the game also takes a click, which the
-    /// host sends as A).
+    /// ends on logical button 14 (A or B by default) or a click (0x47E157).
     pub(crate) fn movie_main<S, F>(
         &mut self,
         id: usize,
@@ -90,7 +89,7 @@ impl Vm {
         let mut flow = Flow::Next;
         if matches!(kind, 0 | 3 | 20 | 23)
             && self.movie_cancel[channel]
-            && self.input.pressed & pad::CUSTOM[14] != 0
+            && (self.input.pressed & pad::CUSTOM[14] != 0 || self.input.mouse_pressed != 0)
         {
             self.set_engine_flag(vars::SF_MOVIEPLAY + channel, false);
             self.set_engine_flag(vars::SF_MOVIECANCEL + channel, true);
