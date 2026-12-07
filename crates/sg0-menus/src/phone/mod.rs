@@ -9,8 +9,9 @@
 //! `$W[6602]`; flags 2603 and 2604 ask it to put the phone away.
 //!
 //! Screens so far: home (mode 1), contacts (9), the call question (10), RINE's messages (7),
-//! the options (3) with the wallpapers (4, 22) and ringtones (5).
+//! the options (3) with the wallpapers (4, 22) and ringtones (5), and Amadeus (19).
 
+pub mod amadeus;
 pub mod contacts;
 pub mod home;
 pub mod rine;
@@ -21,7 +22,7 @@ pub use settings::PhoneSound;
 use crate::draw::{Alpha, DrawCmd, DrawList, HitRect, Rect, Surface};
 use crate::input::MenuInput;
 use crate::script::ScriptVars;
-use crate::text::{StrRef, Strings};
+use crate::text::{self, Font, StrRef, Strings, TextRun};
 use impacto_vm::pad;
 use impacto_vm::phone::{Phone, PhoneTables};
 
@@ -41,13 +42,14 @@ pub(crate) mod sw {
     pub const LAST: usize = 6606;
     /// Place in the contacts list.
     pub const CONTACT: usize = 6607;
-    /// What the script should do once the phone is away.
+    /// What the script should do once the phone is away, and whom a call is for.
     pub const REQUEST: usize = 6608;
+    pub const CALLEE: usize = 6609;
     /// The handset: 0 red, 1 WOXIA.
     pub const HANDSET: usize = 6611;
     pub const SPECIAL: usize = 6614;
-    pub const CALL_A: usize = 6643;
-    pub const CALL_B: usize = 6644;
+    pub const LOGO_TICK: usize = 6643;
+    pub const LOGO_FRAME: usize = 6644;
     pub const CALL_C: usize = 6645;
     /// A conversation waits for a reply (`Phone(10)`).
     pub const CONVERSATION: usize = 6656;
@@ -164,6 +166,7 @@ impl PhoneScreen {
             4 => settings::update_wallpaper(self, vars, tables, input),
             5 => settings::update_ringtone(self, vars, tables, sound, input, hits),
             22 => settings::update_confirm(vars, input),
+            19 => amadeus::update(vars, input),
             _ => {}
         }
         // The handset swallows the clicks on it.
@@ -257,6 +260,7 @@ impl PhoneScreen {
                 settings::draw_wallpaper(self, tables, [x, y], a, out);
                 contacts::dialog(tables, strings, (0x10, 5, None), 0, [x, y], a, out);
             }
+            19 => amadeus::draw(vars, tables, strings, [x, y], a, out),
             _ => {}
         }
         if matches!(mode, 1..=6 | 9 | 10 | 21 | 22) && !(mode == 1 && special_home(vars)) {
@@ -335,6 +339,39 @@ fn close_keys(vars: &mut impl ScriptVars, input: &mut MenuInput) -> bool {
     true
 }
 
+/// Puts the phone away for the script to act on `request` (`$W[6608]`): 1 calls a contact,
+/// 3 opens RINE in the script, 4 Amadeus in the script, 5 calls Amadeus.
+fn leave(vars: &mut impl ScriptVars, request: i32) {
+    vars.set_work(sw::REQUEST, request);
+    for flag in [SF_CLOSE, 2620, 2606] {
+        vars.set_flag(flag, true);
+    }
+}
+
+/// A phone text at `size` with its black shadow one unit down and right.
+fn label(
+    out: &mut DrawList,
+    strings: &impl Strings,
+    s: StrRef,
+    (x, y): (i32, i32),
+    color: u32,
+    size: u32,
+    a: Alpha,
+) {
+    for (d, c) in [(1, 0), (0, color)] {
+        let run = TextRun {
+            x: x + d,
+            y: y + d,
+            max_width: 220,
+            color: c,
+            size,
+            alpha: a,
+            font: Font::Phone,
+        };
+        text::draw(out, strings, s, run);
+    }
+}
+
 /// One of the special screens replaces the home screen.
 fn special_home(vars: &impl ScriptVars) -> bool {
     vars.flag(SF_HOME_A) || vars.flag(SF_HOME_B) || vars.flag(SF_HOME_C)
@@ -351,16 +388,16 @@ fn reset_special(vars: &mut impl ScriptVars) {
         vars.set_work(sw::SPECIAL, shown);
     }
     if vars.flag(SF_HOME_B) {
-        vars.set_work(sw::CALL_A, 0);
-        vars.set_work(sw::CALL_B, 0x25);
+        vars.set_work(sw::LOGO_TICK, 0);
+        vars.set_work(sw::LOGO_FRAME, 0x25);
         vars.set_work(sw::SPECIAL, 0);
         if vars.flag(2745) {
             vars.set_work(sw::CALL_C, 0xFF);
         }
     }
     if vars.flag(SF_HOME_C) {
-        vars.set_work(sw::CALL_A, 0);
-        vars.set_work(sw::CALL_B, 0x25);
+        vars.set_work(sw::LOGO_TICK, 0);
+        vars.set_work(sw::LOGO_FRAME, 0x25);
         vars.set_work(sw::CALL_C, 0xFF);
     }
 }

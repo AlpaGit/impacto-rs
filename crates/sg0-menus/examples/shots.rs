@@ -670,6 +670,18 @@ fn main() -> Result<()> {
     step(&mut vars, &mut screen, key(ACCEPT, 0));
     frame(&mut vars, &mut screen, &mut list);
     shots.save("phone-ringtones", &list)?;
+
+    // Amadeus: its logo halfway, then still.
+    vars.set_flag(2602, true);
+    vars.set_work(6602, 19);
+    for _ in 0..36 {
+        frame(&mut vars, &mut screen, &mut list);
+    }
+    shots.save("phone-amadeus-logo", &list)?;
+    for _ in 0..40 {
+        frame(&mut vars, &mut screen, &mut list);
+    }
+    shots.save("phone-amadeus", &list)?;
     Ok(())
 }
 

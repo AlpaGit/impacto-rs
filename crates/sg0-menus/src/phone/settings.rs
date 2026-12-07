@@ -2,11 +2,11 @@
 //! carousel (mode 4: 0x4728E0, 0x46F170; mode 22 confirms a new one) and its ringtones (mode
 //! 5: 0x471970, 0x46CD80), which ring as the cursor moves.
 
-use super::{PHONE_B, PhoneScreen, close_keys, phone_text, sw};
+use super::{PHONE_B, PhoneScreen, close_keys, label, phone_text, sw};
 use crate::draw::{Alpha, DrawCmd, DrawList, HitRect, Rect, Surface};
 use crate::input::{ACCEPT, CANCEL, MenuInput};
 use crate::script::ScriptVars;
-use crate::text::{self, Font, StrRef, Strings, TextRun};
+use crate::text::Strings;
 use impacto_vm::pad;
 use impacto_vm::phone::PhoneTables;
 
@@ -234,30 +234,6 @@ pub(super) fn update_ringtone(
     vars.set_work(SW_RINGTONE, i32::from(chosen));
     if let Some(r) = tables.folders.get(usize::from(chosen)) {
         vars.set_work(SW_RING_SOUND, i32::from(r[0]));
-    }
-}
-
-/// A phone text at `size` with its black shadow one unit down and right.
-fn label(
-    out: &mut DrawList,
-    strings: &impl Strings,
-    s: StrRef,
-    (x, y): (i32, i32),
-    color: u32,
-    size: u32,
-    a: Alpha,
-) {
-    for (d, c) in [(1, 0), (0, color)] {
-        let run = TextRun {
-            x: x + d,
-            y: y + d,
-            max_width: 220,
-            color: c,
-            size,
-            alpha: a,
-            font: Font::Phone,
-        };
-        text::draw(out, strings, s, run);
     }
 }
 

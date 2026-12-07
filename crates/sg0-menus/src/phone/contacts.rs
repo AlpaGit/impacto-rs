@@ -2,11 +2,11 @@
 //! confirmation over them (mode 10: update 0x470C50, draw 0x46C430 with the phone's dialog
 //! box 0x473090).
 
-use super::{PHONE_B, PhoneScreen, close_keys, phone_text, sw};
+use super::{PHONE_B, PhoneScreen, close_keys, label, phone_text, sw};
 use crate::draw::{Alpha, DrawCmd, DrawList, HitRect, Rect, Surface};
 use crate::input::{ACCEPT, CANCEL, LEFT, MenuInput, RIGHT};
 use crate::script::ScriptVars;
-use crate::text::{self, Font, Strings, TextRun, Wrap};
+use crate::text::{self, Font, Strings, Wrap};
 use impacto_vm::pad;
 use impacto_vm::phone::PhoneTables;
 
@@ -19,8 +19,6 @@ const TITLE: u16 = 10;
 const CALL: u16 = 8;
 const YES: u16 = 5;
 const NO: u16 = 6;
-/// Who to call, for the script (`$W[6609]`), with `$W[6608]` 1.
-const SW_CALLEE: usize = 6609;
 /// The answers' colours: under the cursor, else.
 const CHOSEN: u32 = 0xFF_FFFF;
 const OTHER: u32 = 0x2E_99F7;
@@ -113,16 +111,13 @@ pub(super) fn update_call(
     }
     match vars.work(sw::LAST) {
         0 => {
-            vars.set_work(sw::REQUEST, 1);
             let callee = usize::try_from(vars.work(sw::CONTACT))
                 .ok()
                 .and_then(|c| screen.contacts.get(c));
             if let Some(&c) = callee {
-                vars.set_work(SW_CALLEE, i32::from(c));
+                vars.set_work(sw::CALLEE, i32::from(c));
             }
-            vars.set_flag(super::SF_CLOSE, true);
-            vars.set_flag(2620, true);
-            vars.set_flag(2606, true);
+            super::leave(vars, 1);
         }
         1 => vars.set_work(sw::MODE, 9),
         _ => {}
@@ -194,12 +189,13 @@ pub(super) fn draw(
     // Texts in the 1280x720 space, as the game converts the handset's pixels.
     let (lx, ly) = (left as i32, y as i32);
     let title = phone_text(tables, TITLE);
-    shadowed(
+    label(
         out,
         strings,
         title,
         ((lx * 2 + 96) / 3, (ly * 2 + 144) / 3),
         0x34_3434,
+        20,
         a,
     );
     for (i, &c) in screen.contacts.iter().enumerate() {
@@ -208,7 +204,7 @@ pub(super) fn draw(
         };
         let name = phone_text(tables, contact.name);
         let at = ((lx * 2 + 204) / 3, (ly * 2 + 264 + 132 * i as i32) / 3);
-        shadowed(out, strings, name, at, 0xFF_FFFF, a);
+        label(out, strings, name, at, 0xFF_FFFF, 20, a);
     }
 }
 
@@ -225,29 +221,6 @@ pub(super) fn draw_call(
     draw(screen, vars, tables, strings, at, a, out);
     let answer = vars.work(sw::LAST);
     dialog(tables, strings, (CALL, YES, Some(NO)), answer, at, a, out);
-}
-
-/// A phone text at size 20 with its black shadow one unit down and right.
-fn shadowed(
-    out: &mut DrawList,
-    strings: &impl Strings,
-    s: text::StrRef,
-    (x, y): (i32, i32),
-    color: u32,
-    a: Alpha,
-) {
-    for (dx, c) in [(1, 0), (0, color)] {
-        let run = TextRun {
-            x: x + dx,
-            y: y + dx,
-            max_width: 220,
-            color: c,
-            size: 20,
-            alpha: a,
-            font: Font::Phone,
-        };
-        text::draw(out, strings, s, run);
-    }
 }
 
 /// `Game.exe` 0x473090: the phone's dialog box, its message and one or two answers, the
@@ -305,7 +278,7 @@ pub(super) fn dialog(
     let w = width(first);
     let start = lx - (w >> 1);
     let label = |out: &mut DrawList, s, tx: i32, color| {
-        shadowed(out, strings, s, (tx, row), color, a);
+        label(out, strings, s, (tx, row), color, 20, a);
     };
     let hit = |out: &mut DrawList, i, hx: i32, w: i32| {
         out.hit(

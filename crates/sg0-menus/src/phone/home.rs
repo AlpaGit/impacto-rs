@@ -160,30 +160,21 @@ fn activate(screen: &mut PhoneScreen, vars: &mut impl ScriptVars, tables: &Phone
             } else if !vars.flag(2748) {
                 vars.set_work(sw::MODE, 7);
             } else {
-                vars.set_work(sw::REQUEST, 3);
-                leave(vars);
+                super::leave(vars, 3);
             }
         }
         2 if third => {
-            vars.set_work(sw::CALL_A, 0);
-            vars.set_work(sw::CALL_B, 0);
+            vars.set_work(sw::LOGO_TICK, 0);
+            vars.set_work(sw::LOGO_FRAME, 0);
             if !vars.flag(2750) {
                 vars.set_work(sw::MODE, 19);
             } else {
-                vars.set_work(sw::REQUEST, 4);
-                leave(vars);
+                super::leave(vars, 4);
             }
         }
         3 => vars.set_work(sw::MODE, 3),
         _ => {}
     }
-}
-
-/// Puts the phone away for the script to act on `$W[6608]`.
-fn leave(vars: &mut impl ScriptVars) {
-    vars.set_flag(super::SF_CLOSE, true);
-    vars.set_flag(2620, true);
-    vars.set_flag(2606, true);
 }
 
 /// `Game.exe` 0x46CCE0: the wallpaper, dimmed while an icon is selected, and the icons.
