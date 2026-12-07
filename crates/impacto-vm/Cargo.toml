@@ -1,0 +1,14 @@
+[package]
+name = "impacto-vm"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "SC3 script virtual machine of the MAGES. engine, as used by STEINS;GATE 0 (port of impacto's vm module)"
+
+[dependencies]
+thiserror.workspace = true
+tracing = { version = "0.1", default-features = false, features = ["std"] }
+
+[dev-dependencies]
+impacto-io = { path = "../impacto-io" }

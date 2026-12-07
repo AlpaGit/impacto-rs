@@ -23,6 +23,12 @@ commenté dans le code (« impacto fait X ; le jeu fait Y, vérifié sur … »)
 - **Textures DDS** : impacto les décompresse toujours sur le processeur. Ici, elles partent
   telles quelles au GPU quand il gère le BC : 4 fois moins de mémoire vidéo en BC3, 8 fois
   moins en BC1, et pas de décodage au chargement.
+- **Machine virtuelle SC3**, vérifiée contre `Game.exe` (chaque écart porte l'adresse qui le
+  justifie dans le code) : 525 appels conditionnels (`FlagOnCall`) qu'impacto ignorait,
+  l'ordre d'exécution des threads (priorité signée décroissante, pas un tri à bulles non
+  signé), la disposition des enregistrements de thread, le résultat des affectations, la table
+  de sinus, le `rand()` et les chargements de scripts du jeu. Là où le jeu boucle ou lit
+  n'importe quoi, le moteur renvoie une erreur claire avec le script et l'adresse.
 
 ## Compiler
 
@@ -56,9 +62,10 @@ sg0 verify  <USRDIR>                           # décompresse tout et vérifie l
 ## Feuille de route
 
 1. **Archives MPK** : fait (`impacto-io`), vérifié sur les 17 845 fichiers du jeu.
-2. **Machine virtuelle SC3** : lecture des scripts, jeu d'instructions de SG0 (proche de celui
-   de Chaos;Child dans impacto).
-3. **Ressources** : PNG, `.lay`, DDS (décodés en RGBA, le GPU Mali ne lit pas le DXT), Ogg.
+2. **Machine virtuelle SC3** : fait (`impacto-vm`, outil `sg0-script`), la route se joue sans
+   fenêtre jusqu'au bout. Reste à vérifier contre `Game.exe` : téléphone, sauvegardes, menus.
+3. **Ressources** : fait (`impacto-assets`, `sg0-assets`) : PNG, `.lay`, DDS (BC brut au GPU
+   qui le gère, décodé en RGBA sur Mali), Ogg Vorbis.
 4. **Rendu 2D** avec wgpu (Vulkan sur Android, Direct3D 12 ou Vulkan sur PC), fenêtre et
    entrées avec winit.
 5. **Interface de SG0** : boîte de dialogue, historique, sauvegardes, menus, téléphone.

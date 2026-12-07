@@ -1,0 +1,1034 @@
+//! What each instruction does: impacto's `inst_*.cpp` (Chaos;Child paths) checked against
+//! the handlers of `Game.exe` (tables at 0xDCC198, 0xDCBFB0 and 0xDCC320 for groups 00, 01
+//! and 10); deviations from impacto name the address they follow.
+//!
+//! Control flow, memory and threads behave as in the game. Graphics, sound and video
+//! instructions only become [`VmEvent`]s; the instructions that wait for the presentation
+//! layer wait for the frame's [`Input`](crate::Input) instead. Instructions whose effect only
+//! matters to a renderer or a save system that does not exist yet are traced and skipped.
+
+use crate::decode::{Instruction, Op, Operand};
+use crate::event::{Line, VmEvent, pad};
+use crate::script::{Script, ScriptId};
+use crate::text::Text;
+use crate::vars;
+use crate::vm::{
+    CALL_STACK, Ctx, Fault, Flow, Loading, MAX_BUFFERS, MAX_CHOICES, MAX_PAGES, Operands,
+    ScriptSource, StringRef, TF_DESTROY, TF_PAUSE, Vm, thread_pointer, word,
+};
+
+impl Vm {
+    pub(crate) fn exec<S, F>(
+        &mut self,
+        id: usize,
+        ins: &Instruction,
+        ctx: &mut Ctx<S, F>,
+    ) -> Result<Flow, Fault>
+    where
+        S: ScriptSource,
+        F: FnMut(VmEvent<'_>),
+    {
+        use Op::*;
+        let mut o = Operands::new(ins);
+        match ins.op {
+            Expression => {
+                self.eval(id, o.expr()?)?;
+            }
+
+            // Threads.
+            End => {
+                self.threads[id].words[word::FLAGS] = TF_DESTROY as i32;
+                return Ok(Flow::Block);
+            }
+            CreateThread => {
+                let group = self.eval(id, o.expr()?)?;
+                let buffer = self.eval(id, o.expr()?)?;
+                let label = o.label()?;
+                let address = self.label_in(buffer, label)?;
+                let new = self.create_thread(group)?;
+                let thread = &mut self.threads[new];
+                thread.words[word::SCR_BUF] = buffer;
+                thread.set_ip(address);
+                // Each learns the other's pointer, the id with the high bit set
+                // (`Game.exe` 0x47FB03); impacto passes bare ids, so its `CopyThreadWork`
+                // from thread 0 copies from the running thread instead.
+                thread.words[word::SCR_PARAM] = thread_pointer(id);
+                self.threads[id].words[word::SCR_PARAM] = thread_pointer(new);
+                tracing::trace!(thread = new, group, buffer, label, "thread created");
+                // impacto runs the new thread at once, then goes on with this one.
+                self.run_thread(new, ctx)
+                    .map_err(|e| Fault::Thread(Box::new(e)))?;
+            }
+            ThreadControl => {
+                let group = self.eval(id, o.expr()?)?;
+                let control = self.eval(id, o.expr()?)?;
+                self.control_group(group, control)?;
+            }
+            GetSelfPointer => {
+                self.threads[id].words[word::SCR_PARAM] = thread_pointer(id);
+            }
+            MemberWrite => {
+                let (index, value) = self.eval2(id, &mut o)?;
+                *self.thread_word(id, index)? = value;
+            }
+            CopyThreadWork => {
+                let mut v = [0; 4];
+                for slot in &mut v {
+                    *slot = self.eval(id, o.expr()?)?;
+                }
+                let [src, dst, begin, count] = v;
+                // 0 is the running thread, anything else a thread pointer (0x4813E0).
+                let src = if src == 0 { id } else { self.thread_of(src)? };
+                let dst = if dst == 0 { id } else { self.thread_of(dst)? };
+                for i in 0..count {
+                    let value = *self.thread_word(src, word::VARS as i32 + begin + i)?;
+                    *self.thread_word(dst, word::VARS as i32 + begin + i)? = value;
+                }
+            }
+            Wait | Mwait => {
+                let frames = self.eval(id, o.expr()?)?;
+                if ins.op == Mwait {
+                    // A second expression the game evaluates and ignores (0x481CB7).
+                    self.eval(id, o.expr()?)?;
+                }
+                // `Game.exe` 0x47FE97: a signed counter, loaded with the low 10 bits of the
+                // frames; impacto keeps it unsigned and unmasked, so a negative count waits
+                // for ever there and 1023 frames here. Fast forward ends a `Mwait`.
+                let counter = &mut self.threads[id].words[word::WAIT_COUNT];
+                *counter = if *counter > 0 {
+                    *counter - 1
+                } else {
+                    frames & 0x3FF
+                };
+                if ins.op == Mwait && self.input.skip {
+                    *counter = 0;
+                }
+                if *counter > 0 {
+                    return Ok(Flow::Retry);
+                }
+            }
+            Halt => {
+                self.threads[id].words[word::FLAGS] |= TF_PAUSE as i32;
+                return Ok(Flow::Retry);
+            }
+
+            // Control flow.
+            Jump => {
+                let label = o.label()?;
+                self.jump(id, label)?;
+            }
+            JumpTable => {
+                let index = self.eval(id, o.expr()?)?;
+                let table = o.label()?;
+                let script = self.thread_script(id)?;
+                let at = script.label(table).ok_or(Fault::BadLabel(table))? as usize;
+                let entry = usize::try_from(index)
+                    .ok()
+                    .and_then(|i| script.bytes().get(at + 2 * i..at + 2 * i + 2))
+                    .ok_or(Fault::BadLabel(table))?;
+                let label = u16::from_le_bytes([entry[0], entry[1]]);
+                self.jump(id, label)?;
+            }
+            If => {
+                let check = o.byte()? != 0;
+                let value = self.eval(id, o.expr()?)?;
+                let label = o.label()?;
+                if (value != 0) == check {
+                    self.jump(id, label)?;
+                }
+            }
+            // The game compares the whole byte with the flag (0x480299): a byte other than
+            // 0 or 1 never matches (impacto: any non-zero byte is 1).
+            FlagOnJump => {
+                let check = o.byte()?;
+                let flag = self.eval(id, o.expr()?)?;
+                let label = o.label()?;
+                if u8::from(self.get_flag(flag)?) == check {
+                    self.jump(id, label)?;
+                }
+            }
+            FlagOnWait => {
+                let check = o.byte()?;
+                let flag = self.eval(id, o.expr()?)?;
+                if u8::from(self.get_flag(flag)?) == check {
+                    return Ok(Flow::Retry);
+                }
+            }
+            // SG0's conditional calls (`Game.exe` 0x47F510, 0x47F640), skipped when the call
+            // stack is full as there; impacto has neither.
+            FlagOnCall | FlagOnCallFar => {
+                let check = o.byte()?;
+                let flag = self.eval(id, o.expr()?)?;
+                let buffer = if ins.op == FlagOnCallFar {
+                    self.eval(id, o.expr()?)?
+                } else {
+                    self.threads[id].buffer()
+                };
+                let label = o.label()?;
+                let return_id = o.return_id()?;
+                let depth = self.threads[id].words[word::RET_COUNT] as usize;
+                if depth != CALL_STACK && u8::from(self.get_flag(flag)?) == check {
+                    self.call(id, buffer, label, return_id)?;
+                }
+            }
+            Call | CallFar => {
+                let buffer = if ins.op == CallFar {
+                    self.eval(id, o.expr()?)?
+                } else {
+                    self.threads[id].buffer()
+                };
+                let label = o.label()?;
+                let return_id = o.return_id()?;
+                // The game skips a call when the stack is full (0x480075), and a `Return`
+                // on an empty stack; both are script bugs, reported here.
+                self.call(id, buffer, label, return_id)?;
+            }
+            JumpFar => {
+                let buffer = self.eval(id, o.expr()?)?;
+                let label = o.label()?;
+                let address = self.label_in(buffer, label)?;
+                let thread = &mut self.threads[id];
+                thread.words[word::SCR_BUF] = buffer;
+                thread.set_ip(address);
+            }
+            Return => {
+                let thread = &self.threads[id];
+                let depth = thread.words[word::RET_COUNT];
+                if depth <= 0 {
+                    return Err(Fault::CallStackEmpty);
+                }
+                if depth > CALL_STACK as i32 {
+                    return Err(Fault::CallStackOverflow);
+                }
+                let depth = (depth - 1) as usize;
+                let buffer = thread.words[word::RET_BUF + depth];
+                let return_id = thread.words[word::RET_ID + depth] as u16;
+                let address = self
+                    .script(buffer)?
+                    .return_address(return_id)
+                    .ok_or(Fault::BadReturn(return_id))?;
+                let thread = &mut self.threads[id];
+                thread.words[word::RET_COUNT] = depth as i32;
+                thread.words[word::SCR_BUF] = buffer;
+                thread.set_ip(address);
+            }
+            Loop => {
+                let label = o.label()?;
+                let count = self.eval(id, o.expr()?)?;
+                let address = self.label_in(self.threads[id].buffer(), label)?;
+                let words = &mut self.threads[id].words;
+                if words[word::LOOP_LABEL] != i32::from(label) {
+                    words[word::LOOP_LABEL] = i32::from(label);
+                    words[word::LOOP_COUNT] = count;
+                }
+                // A count of 0 stays 0 and does not loop (0x480212); impacto loops ~2^32 times.
+                if words[word::LOOP_COUNT] != 0 {
+                    words[word::LOOP_COUNT] -= 1;
+                }
+                if words[word::LOOP_COUNT] != 0 {
+                    self.threads[id].set_ip(address);
+                } else {
+                    words[word::LOOP_LABEL] = 0xFFFF;
+                }
+            }
+            Switch => {
+                self.switch_value = self.eval(id, o.expr()?)?;
+            }
+            Case => {
+                let value = self.eval(id, o.expr()?)?;
+                let label = o.label()?;
+                if value == self.switch_value {
+                    self.jump(id, label)?;
+                }
+            }
+            ScriptLoad => {
+                let buffer = self.eval(id, o.expr()?)?;
+                let script = self.eval(id, o.expr()?)?;
+                return self.script_load(id, buffer, script, None, ctx);
+            }
+            LoadJump => {
+                let script = self.eval(id, o.expr()?)?;
+                let label = o.label()?;
+                let buffer = self.threads[id].buffer();
+                return self.script_load(id, buffer, script, Some(label), ctx);
+            }
+
+            // Flags.
+            SetFlag | ResetFlag => {
+                let flag = self.eval(id, o.expr()?)?;
+                self.set_flag(flag, ins.op == SetFlag)?;
+            }
+
+            // Input.
+            KeyOnJump => {
+                let kind = o.byte()?;
+                let buttons = self.eval(id, o.expr()?)?;
+                let down = self.eval(id, o.expr()?)?;
+                let label = o.label()?;
+                // impacto: a logical button past the table tests nothing.
+                let mask = if kind & 2 != 0 {
+                    usize::try_from(buttons)
+                        .ok()
+                        .and_then(|b| pad::CUSTOM.get(b).copied())
+                        .unwrap_or(0)
+                } else {
+                    buttons as u32
+                };
+                // 0 held, 1 pressed, 2-3 repeats (pressed here); past 3 the game compares
+                // the button number itself (0x480458).
+                let state = match down {
+                    0 => i32::from(self.input.held & mask != 0),
+                    1..=3 => i32::from(self.input.pressed & mask != 0),
+                    _ => buttons,
+                };
+                // The game jumps when the state equals bit 0 of the type for logical buttons,
+                // the whole type otherwise (0x48045B): type 0 or 2 jumps while the button is
+                // not down. impacto jumps whenever it is down.
+                let expected = if kind & 2 != 0 { kind & 1 } else { kind };
+                if i32::from(expected) == state {
+                    self.jump(id, label)?;
+                }
+            }
+            // The keyboard shortcuts of the PC version, tested like `KeyOnJump` (0x47F980);
+            // the input has no keyboard, so no key is down.
+            KeyboardOnJump => {
+                let kind = o.byte()?;
+                let key = self.eval(id, o.expr()?)?;
+                let down = self.eval(id, o.expr()?)?;
+                let label = o.label()?;
+                let state = if matches!(down, 0 | 1) { 0 } else { key };
+                if i32::from(kind & 1) == state {
+                    self.jump(id, label)?;
+                }
+            }
+            // Mouse tests of the PC version (`ClickOnJump`, `Unk0058`), used by SG0 with type
+            // 1 only, which jumps on a click: the input has no mouse.
+            ClickOnJump | Unk0058 => {
+                self.eval_all(id, ins)?;
+            }
+            PressStartNew => match o.byte()? {
+                // The game jumps to the first label for types 0 and 3 and reads nothing
+                // more (0x482D50). Types 2 and 3 appear only in the console start scripts.
+                0 | 3 => {
+                    let label = o.label()?;
+                    self.jump(id, label)?;
+                }
+                1 | 5 => {}
+                kind => return Err(Fault::Unsupported(kind)),
+            },
+            // SG0: `(0, frames)` arms a counter of `(frames or 180) << 8`, `(1)` waits while
+            // it is not 0 (0x482BE0). Fast forward clears it; otherwise the game takes its
+            // rate from a word that only fast forward sets, so the counter does not move.
+            SkipWait => match o.byte()? {
+                0 => {
+                    let frames = self.eval(id, o.expr()?)?;
+                    let frames = if frames == 0 { 180 } else { frames };
+                    self.skip_wait = frames.wrapping_shl(8);
+                }
+                1 => {
+                    if self.input.skip {
+                        self.skip_wait = 0;
+                    }
+                    if self.skip_wait != 0 {
+                        return Ok(Flow::Retry);
+                    }
+                }
+                _ => {}
+            },
+
+            // Messages.
+            MesSetID => {
+                let kind = o.byte()? & 0x7F;
+                let page = match kind {
+                    0 => {
+                        o.word()?;
+                        0
+                    }
+                    1 => {
+                        o.word()?;
+                        self.eval(id, o.expr()?)?
+                    }
+                    _ => self.eval(id, o.expr()?)?,
+                };
+                self.threads[id].page = page_index(page)?;
+            }
+            Mes => {
+                let kind = o.byte()?;
+                if kind & 0x80 != 0 {
+                    // Lines from separate message files, not used by SG0.
+                    return Err(Fault::Unsupported(kind));
+                }
+                let voice = if kind & 1 != 0 {
+                    Some(self.eval(id, o.expr()?)?)
+                } else {
+                    None
+                };
+                let mut character = self.eval(id, o.expr()?)?;
+                let animation = if kind & 2 != 0 {
+                    Some(self.eval(id, o.expr()?)?)
+                } else {
+                    None
+                };
+                let line = o.string()?;
+                // impacto: "if (characterId == 32) characterId = 0".
+                if character == 32 {
+                    character = 0;
+                }
+                let page = self.threads[id].page;
+                let script_id = self.script_id_of(id)?;
+                let p = usize::from(page);
+                self.globals[vars::SW_LINEID + 2 * p] = i32::from(line);
+                self.globals[vars::SW_SCRIPTID + 2 * p] = script_id.0 as i32;
+                self.pages[p].waiting = true;
+                let script = self.thread_script(id)?;
+                let at = script.string(line).ok_or(Fault::BadString(line))?;
+                let text = Text::new(&script.bytes()[at as usize..]);
+                (ctx.events)(VmEvent::Line(Line {
+                    page,
+                    script: script_id,
+                    line,
+                    character,
+                    voice,
+                    animation,
+                    text,
+                }));
+            }
+            MesMain => {
+                o.byte()?;
+                let page = usize::from(self.threads[id].page);
+                if self.pages[page].waiting {
+                    if !self.take_advance() {
+                        return Ok(Flow::Retry);
+                    }
+                    self.pages[page].waiting = false;
+                    self.set_engine_flag(vars::SF_SHOWWAITICON + page, false);
+                }
+            }
+            MessWindow => {
+                let kind = o.byte()?;
+                if (5..=7).contains(&kind) {
+                    let page = self.eval(id, o.expr()?)?;
+                    self.threads[id].page = page_index(page)?;
+                }
+                let page = self.threads[id].page;
+                let open_flag = vars::SF_MESWINDOW0OPENFL + usize::from(page);
+                let open = match kind {
+                    1 | 6 => true,
+                    0 | 4 | 5 | 7 => false,
+                    // 2 and 3 wait for the window's fade, which the host does not report.
+                    _ => return Ok(Flow::Next),
+                };
+                if self.engine_flag(open_flag) != open {
+                    self.set_engine_flag(open_flag, open);
+                    self.globals[vars::SW_MESWINDOW0ALPHA + usize::from(page)] =
+                        if open { 256 } else { 0 };
+                    (ctx.events)(VmEvent::Window { page, open });
+                    // impacto waits one frame for the fade to start, except for these two.
+                    if kind != 4 && kind != 7 {
+                        return Ok(Flow::Block);
+                    }
+                }
+            }
+            MesCls => match o.byte()? {
+                // Hide every page: their lines are done.
+                1 => self.pages = Default::default(),
+                kind => return Err(Fault::Unsupported(kind)),
+            },
+            // MesSync plays lines that `Mes` queued with the sync bit; here `Mes` shows every
+            // line at once, so there is nothing left to synchronise.
+            MesSync | MesVoiceWait => {}
+
+            // Choices.
+            Sel => match o.byte()? {
+                0 => {
+                    o.word()?;
+                    self.eval(id, o.expr()?)?;
+                    self.selection.choices.len = 0;
+                }
+                kind @ (1 | 2) => {
+                    let string = o.string()?;
+                    let item = self.string_ref(id, string)?;
+                    self.selection.choices.push(item)?;
+                    if kind == 2 {
+                        self.eval(id, o.expr()?)?;
+                    }
+                }
+                kind => return Err(Fault::Unsupported(kind)),
+            },
+            Select => match o.byte()? {
+                0 => {
+                    let mut texts = [Text::new(&[]); MAX_CHOICES];
+                    let n = self.texts(self.selection.choices.as_slice(), &mut texts)?;
+                    (ctx.events)(VmEvent::Choices(&texts[..n]));
+                }
+                1 => {
+                    let count = self.selection.choices.len as i32;
+                    match self.take_answer() {
+                        Some(pick) if (0..count).contains(&pick) => self.selection.picked = pick,
+                        _ => return Ok(Flow::Retry),
+                    }
+                }
+                2 => {
+                    let dest = self.eval(id, o.expr()?)?;
+                    self.set_global(dest, self.selection.picked)?;
+                }
+                kind => return Err(Fault::Unsupported(kind)),
+            },
+            SystemMes => {
+                let mode = o.byte()?;
+                o.byte()?;
+                if mode & 0x80 != 0 {
+                    return Err(Fault::Unsupported(mode));
+                }
+                let mut kind = mode & 0x3F;
+                if kind > 0x10 {
+                    kind -= 0x10;
+                }
+                let sb = &mut self.system_box;
+                match kind {
+                    0 | 1 => {
+                        sb.messages.len = 0;
+                        sb.choices.len = 0;
+                        sb.shown = false;
+                    }
+                    2 => {
+                        self.eval(id, o.expr()?)?;
+                    }
+                    3 | 4 => {
+                        let string = o.string()?;
+                        let item = self.string_ref(id, string)?;
+                        let list = if kind == 3 {
+                            &mut self.system_box.messages
+                        } else {
+                            &mut self.system_box.choices
+                        };
+                        list.push(item)?;
+                    }
+                    5 => {
+                        if !self.system_box.shown {
+                            self.system_box.shown = true;
+                            let mut messages = [Text::new(&[]); MAX_CHOICES];
+                            let mut choices = [Text::new(&[]); MAX_CHOICES];
+                            let m =
+                                self.texts(self.system_box.messages.as_slice(), &mut messages)?;
+                            let c = self.texts(self.system_box.choices.as_slice(), &mut choices)?;
+                            (ctx.events)(VmEvent::SystemMessage {
+                                messages: &messages[..m],
+                                choices: &choices[..c],
+                            });
+                        }
+                        let count = self.system_box.choices.len as i32;
+                        if count > 0 {
+                            match self.take_answer() {
+                                Some(pick) if (0..count).contains(&pick) => {
+                                    self.globals[vars::SW_SYSSEL] = pick;
+                                }
+                                _ => return Ok(Flow::Retry),
+                            }
+                        } else if !self.take_advance() && self.input.pressed & pad::A == 0 {
+                            return Ok(Flow::Retry);
+                        }
+                    }
+                    // Fades, which the host does not report.
+                    6..=8 => {}
+                    _ => return Err(Fault::Unsupported(mode)),
+                }
+            }
+            TitleMenuNew => match o.byte()? {
+                1 => self.title_menu(ctx),
+                0 | 2 | 3 => {}
+                kind => return Err(Fault::Unsupported(kind)),
+            },
+
+            // Graphics.
+            BGload => {
+                let (buffer, id_) = self.eval2(id, &mut o)?;
+                let slot = layer(buffer);
+                self.globals[vars::SW_BG1NO + vars::BG_STRUCT * usize::from(slot)] = id_;
+                (ctx.events)(VmEvent::Background { slot, id: id_ });
+            }
+            BGrelease => {
+                let slot = layer(self.eval(id, o.expr()?)?);
+                (ctx.events)(VmEvent::BackgroundRelease { slot });
+            }
+            BGswap => {
+                let (a, b) = self.eval2(id, &mut o)?;
+                (ctx.events)(VmEvent::BackgroundSwap {
+                    a: layer(a),
+                    b: layer(b),
+                });
+            }
+            CHAload => {
+                o.byte()?;
+                let (buffer, chara) = self.eval2(id, &mut o)?;
+                let slot = usize::from(layer(buffer));
+                let face = chara >> 16;
+                if face != 0 {
+                    self.globals[vars::SW_CHA1FACE + vars::CHA_STRUCT * slot] = face;
+                }
+                self.globals[vars::SW_CHA1NO + vars::CHA_STRUCT * slot] = chara & 0xFFFF;
+                (ctx.events)(VmEvent::Character {
+                    slot: slot as u8,
+                    id: chara & 0xFFFF,
+                    face,
+                });
+            }
+            CHArelease => {
+                let slot = layer(self.eval(id, o.expr()?)?);
+                (ctx.events)(VmEvent::CharacterRelease { slot });
+            }
+            CHAswap => {
+                let (a, b) = self.eval2(id, &mut o)?;
+                (ctx.events)(VmEvent::CharacterSwap {
+                    a: layer(a),
+                    b: layer(b),
+                });
+            }
+            LoadPic => {
+                let (surface, archive) = self.eval2(id, &mut o)?;
+                let file = self.eval(id, o.expr()?)?;
+                (ctx.events)(VmEvent::Picture {
+                    surface,
+                    archive,
+                    file,
+                });
+            }
+            ReleaseSurf => {
+                let surface = self.eval(id, o.expr()?)?;
+                (ctx.events)(VmEvent::PictureRelease { surface });
+            }
+            Calc => {
+                let kind = o.byte()?;
+                let mut v = [0; 4];
+                for slot in &mut v {
+                    *slot = self.eval(id, o.expr()?)?;
+                }
+                let value = match kind {
+                    // `offset + base * sin(angle)`, the sine in 16.16 from the game's table
+                    // (0x47B2B2); impacto computes it in floating point.
+                    3 => {
+                        let [_, base, angle, offset] = v;
+                        offset.wrapping_add(base.wrapping_mul(sine(angle as u16)))
+                    }
+                    // `(multiplier * value * 10 / divider + 5) / 10`, in single precision
+                    // and truncated as in the game (0x47B376); impacto computes in double.
+                    5 => {
+                        let [_, value, multiplier, divider] = v;
+                        let x =
+                            (multiplier as f32 * value as f32 * 10.0 / divider as f32 + 5.0) / 10.0;
+                        truncate(x)
+                    }
+                    kind => return Err(Fault::Unsupported(kind)),
+                };
+                self.set_global(v[0], value)?;
+            }
+
+            // Sound.
+            BGMplay => {
+                let looped = o.byte()? != 0;
+                let track = self.eval(id, o.expr()?)?;
+                if o.has_more() {
+                    self.eval(id, o.expr()?)?;
+                }
+                self.globals[vars::SW_BGMREQNO] = track;
+                (ctx.events)(VmEvent::Bgm { track, looped });
+            }
+            BGMstop => {
+                o.byte()?;
+                (ctx.events)(VmEvent::BgmStop);
+            }
+            SEplay => {
+                let channel = o.byte()?;
+                if o.byte()? != 2 {
+                    let (se, looped) = self.eval2(id, &mut o)?;
+                    (ctx.events)(VmEvent::Se {
+                        channel,
+                        id: se,
+                        looped: looped != 0,
+                    });
+                }
+            }
+            SEstop => {
+                let channel = o.byte()?;
+                (ctx.events)(VmEvent::SeStop { channel });
+            }
+            SSEplay => {
+                let se = self.eval(id, o.expr()?)?;
+                (ctx.events)(VmEvent::SystemSe { id: se });
+            }
+            VoicePlay => {
+                let channel = o.byte()?;
+                let (file, _looped) = self.eval2(id, &mut o)?;
+                (ctx.events)(VmEvent::Voice { channel, file });
+            }
+            VoiceStop => {
+                let channel = o.byte()?;
+                self.eval(id, o.expr()?)?;
+                (ctx.events)(VmEvent::VoiceStop { channel });
+            }
+
+            // Video, as impacto's PlayMovie and MovieMain: flags tell the scripts where the
+            // player is; `Vm::follow_movie` updates them from the host's input.
+            PlayMovie => {
+                let mode = o.byte()?;
+                if mode == 99 {
+                    // Resuming a movie when a save is loaded: two expressions instead of a
+                    // view byte; the scripts only do it from saves.
+                    return Err(Fault::Unsupported(mode));
+                }
+                let view = o.byte()?;
+                let (movie, cancel) = self.eval2(id, &mut o)?;
+                let channel = usize::from(mode / 20 != 0);
+                let w = 20 * channel;
+                self.set_engine_flag(vars::SF_MOVIEFL + channel, cancel != 0);
+                self.globals[vars::SW_MOVIE_PLAYNO + w] = movie;
+                self.globals[vars::SW_MOVIE_PLAYMODE + w] = i32::from(mode) + w as i32;
+                self.globals[vars::SW_MOVIE_PLAYVIEW + w] = i32::from(view);
+                self.globals[vars::SW_MOVIE_LOADNO + w] = 0xFFFF;
+                self.set_engine_flag(vars::SF_MOVIE_DRAWWAIT + channel, true);
+                self.set_engine_flag(vars::SF_MOVIEPLAY + channel, true);
+                self.set_engine_flag(vars::SF_MOVIECANCEL + channel, false);
+                self.movie_channel = Some(channel);
+                (ctx.events)(VmEvent::Movie {
+                    id: movie,
+                    mode,
+                    view,
+                    cancelable: cancel != 0,
+                });
+                return Ok(Flow::Block);
+            }
+            MovieMain => {
+                let kind = o.byte()?;
+                let channel = usize::from(kind >= 20);
+                let playing = self.engine_flag(vars::SF_MOVIEPLAY + channel);
+                match kind % 20 {
+                    // Wait for the end.
+                    0 => {
+                        if playing {
+                            return Ok(Flow::Retry);
+                        }
+                        self.set_engine_flag(vars::SF_MOVIELOADPLAYFL + channel, false);
+                        self.set_engine_flag(vars::SF_MOVIE_DRAWWAIT + channel, false);
+                        self.clear_movie_numbers(channel);
+                    }
+                    // Stop.
+                    2 => {
+                        self.set_engine_flag(vars::SF_MOVIEPLAY + channel, false);
+                        self.set_engine_flag(vars::SF_MOVIELOADPLAYFL + channel, false);
+                        self.set_engine_flag(vars::SF_MOVIE_DRAWWAIT + channel, false);
+                        self.clear_movie_numbers(channel);
+                        self.movie_channel = None;
+                        (ctx.events)(VmEvent::MovieStop);
+                    }
+                    // Clean up once ended, without waiting.
+                    3 => {
+                        if !playing {
+                            self.set_engine_flag(vars::SF_MOVIELOADPLAYFL + channel, false);
+                            self.clear_movie_numbers(channel);
+                        }
+                    }
+                    _ => return Err(Fault::Unsupported(kind)),
+                }
+            }
+
+            // Saves and system screens.
+            Save => {
+                let kind = o.byte()?;
+                // TEMP: answer from real save data once there is one (waits for: the save
+                // system of sg0-app); until then storage always reports success.
+                if matches!(kind, 1 | 4 | 41 | 47) {
+                    self.globals[vars::SW_SAVEERRORCODE] = 0;
+                }
+                (ctx.events)(VmEvent::Save { kind });
+            }
+            GetSystemStatus => {
+                let kind = self.eval(id, o.expr()?)?;
+                // `Game.exe` 0x482830. Kinds 1 to 4 and 15 tell whether a sound channel is
+                // idle, 11 to 14 and 17 a value of a playing one: the VM plays no sound, so
+                // channels are idle. 5 is fast forward, 10 auto mode. SG0 asks for 1, 2, 5
+                // and 10; impacto answers 1 for 1 and 11 and nothing for 2.
+                let value = match kind {
+                    1..=4 | 15 => 1,
+                    11..=14 | 17 => 0,
+                    5 => i32::from(self.input.skip),
+                    10 => i32::from(self.input.auto_mode),
+                    // Past the game's table the answer is left as it was.
+                    ..=-1 | 18.. => self.threads[id].words[word::SCR_PARAM],
+                    // 0, 6 to 9 and 16 read engine state not modeled here.
+                    other => return Err(Fault::Unsupported(other as u8)),
+                };
+                self.threads[id].words[word::SCR_PARAM] = value;
+            }
+            // SG0: the game only steps over its type byte (0x485A80).
+            Unk101B => {}
+            SystemMenu | SaveMenu | Option | Album | SoundMenu | MovieMode | ClistInit | Help
+            | Tips | MesRev | LoadData | Phone => {
+                let kind = o.byte()?;
+                self.eval_all(id, ins)?;
+                (ctx.events)(VmEvent::Screen { op: ins.op, kind });
+            }
+
+            // Effects for a renderer, platform services and bookkeeping that do not change
+            // what the scripts do next.
+            MSinit | BGsetLink | BGeffectWave | CharaLayerLoad | CreateSurf | SetMesModeFormat
+            | SetNGmoji | SetTextTable | SetRevMes | SysSel | LoadMovie | PlayMovieMemory
+            | SFDpause | VoiceTableLoad | BGMflag | BGMduelPlay | SNDpause | ResetSoundAll
+            | SNDloadStop | SysSeload | AutoSave | SetDic | SetEVflag | SetCutin | SetPlayMode
+            | Presence | SetAchievement | SetPlayer | SignIn | UPLmenuUI | PadAct
+            | SetPadCustom | SystemDataReset | PackFileAddBind | SetX360SysMesPos
+            | GlobalSystemMessage | AchChkTitle | DebugPrint | ScreenChange | ExitGame => {
+                self.eval_all(id, ins)?;
+                tracing::trace!(op = %ins.op, "skipped");
+            }
+        }
+        Ok(Flow::Next)
+    }
+
+    /// impacto's `TitleMenuNew(1)` for Chaos;Child: the "press start" prompt, then the menu.
+    fn title_menu<S, F>(&mut self, ctx: &mut Ctx<S, F>)
+    where
+        F: FnMut(VmEvent<'_>),
+    {
+        let mode = self.globals[vars::SW_TITLEMODE];
+        let prompt = mode == vars::TITLE_PRESS_TO_START
+            && self.globals[vars::SW_TITLEDISPCT] == vars::TITLE_PROMPT_SHOWN;
+        if (prompt || mode == vars::TITLE_MAIN) && self.title_mode != mode {
+            self.title_mode = mode;
+            (ctx.events)(VmEvent::TitleMenu { mode });
+        }
+        if prompt {
+            if self.input.pressed & pad::A != 0 {
+                self.globals[vars::SW_TITLEMODE] = vars::TITLE_START_TRANSITION;
+                self.globals[vars::SW_TITLEDISPCT] = 0;
+                self.globals[vars::SW_TITLEMOVIECT] = 0;
+                self.set_engine_flag(vars::SF_TITLEEND, true);
+            } else {
+                self.globals[vars::SW_TITLEMOVIECT] += 1;
+            }
+        } else if mode == vars::TITLE_MAIN {
+            // What impacto's title menu does when an item is picked.
+            if let Some(item) = self.take_answer() {
+                self.globals[vars::SW_TITLECUR] = item;
+                self.set_engine_flag(vars::SF_TITLEEND, true);
+                self.title_mode = -1;
+            }
+        }
+    }
+
+    /// Runs every expression operand, as impacto pops them even where it ignores the
+    /// values: an expression may assign.
+    fn eval_all(&mut self, id: usize, ins: &Instruction) -> Result<(), Fault> {
+        for operand in ins.operands() {
+            if let Operand::Expr(at) = *operand {
+                self.eval(id, at)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn clear_movie_numbers(&mut self, channel: usize) {
+        self.globals[vars::SW_MOVIE_PLAYNO + 20 * channel] = 0xFFFF;
+        self.globals[vars::SW_MOVIE_LOADNO + 20 * channel] = 0xFFFF;
+    }
+
+    fn eval2(&mut self, id: usize, o: &mut Operands) -> Result<(i32, i32), Fault> {
+        let a = self.eval(id, o.expr()?)?;
+        Ok((a, self.eval(id, o.expr()?)?))
+    }
+
+    fn jump(&mut self, id: usize, label: u16) -> Result<(), Fault> {
+        let address = self
+            .thread_script(id)?
+            .label(label)
+            .ok_or(Fault::BadLabel(label))?;
+        self.threads[id].set_ip(address);
+        Ok(())
+    }
+
+    fn label_in(&self, buffer: i32, label: u16) -> Result<u32, Fault> {
+        self.script(buffer)?
+            .label(label)
+            .ok_or(Fault::BadLabel(label))
+    }
+
+    /// Pushes a return and jumps to `label` of `buffer` (`Call`, `CallFar`, `FlagOnCall`).
+    fn call(&mut self, id: usize, buffer: i32, label: u16, return_id: u16) -> Result<(), Fault> {
+        let address = self.label_in(buffer, label)?;
+        let thread = &mut self.threads[id];
+        let depth = thread.words[word::RET_COUNT] as usize;
+        if depth >= CALL_STACK {
+            return Err(Fault::CallStackOverflow);
+        }
+        thread.words[word::RET_ID + depth] = i32::from(return_id);
+        thread.words[word::RET_BUF + depth] = thread.buffer();
+        thread.words[word::RET_COUNT] += 1;
+        thread.words[word::SCR_BUF] = buffer;
+        thread.set_ip(address);
+        Ok(())
+    }
+
+    /// `ScriptLoad` (`jump` = `None`) and `LoadJump`, as `Game.exe` 0x47FBB0 and 0x480700 do
+    /// them: the first run starts the load and waits, the next one puts the script in place.
+    /// impacto loads at once and keeps the threads of the buffer running in the new script.
+    fn script_load<S: ScriptSource, F>(
+        &mut self,
+        id: usize,
+        buffer: i32,
+        script: i32,
+        jump: Option<u16>,
+        ctx: &mut Ctx<S, F>,
+    ) -> Result<Flow, Fault> {
+        let b = usize::try_from(buffer)
+            .ok()
+            .filter(|&b| b < MAX_BUFFERS)
+            .ok_or(Fault::BadBuffer(buffer))?;
+        let script_id = ScriptId(u32::try_from(script).map_err(|_| Fault::BadScriptId(script))?);
+        self.set_engine_flag(vars::SF_SYSTEMMENUDISABLE2, true);
+        let Some(loading) = self.loading.take() else {
+            if jump.is_none() && !self.engine_flag(vars::SF_LOADKEEPTHREADS) {
+                self.end_threads_in(b);
+                for flag in vars::LOAD_CLEARED_FLAGS {
+                    self.set_engine_flag(flag, false);
+                }
+            }
+            let into = if jump.is_some() {
+                vars::LOAD_STAGING_BUFFER
+            } else {
+                b
+            };
+            let mut bytes = self.empty_buffer(into);
+            if self.engine_flag(vars::SF_LOADCANCEL) {
+                // The game leaves flag 1222 set here.
+                self.globals[vars::SW_SCRIPTNO0 + into] = 0xFFFF;
+                return Ok(Flow::Next);
+            }
+            bytes.clear();
+            ctx.scripts
+                .read(script_id, &mut bytes)
+                .map_err(|e| Fault::Load {
+                    script: script_id,
+                    source: Box::new(e),
+                })?;
+            self.globals[vars::SW_LOADING] += 1;
+            self.loading = Some(Loading { bytes });
+            return Ok(Flow::Retry);
+        };
+        let new = Script::new(loading.bytes)?;
+        if let Some(label) = jump {
+            let address = new.label(label).ok_or(Fault::BadLabel(label))?;
+            self.empty_buffer(b);
+            self.threads[id].set_buffer(b);
+            self.threads[id].set_ip(address);
+        }
+        let slot = &mut self.buffers[b];
+        slot.script = Some(new);
+        slot.id = Some(script_id);
+        tracing::debug!(buffer = b, script = script_id.0, "script loaded");
+        self.globals[vars::SW_SCRIPTNO0 + b] = script;
+        self.globals[vars::SW_LOADEND] = 0;
+        self.globals[vars::SW_LOADING] -= 1;
+        self.set_engine_flag(vars::SF_SYSTEMMENUDISABLE2, false);
+        Ok(Flow::Next)
+    }
+
+    /// The thread a script's thread pointer names.
+    fn thread_of(&self, pointer: i32) -> Result<usize, Fault> {
+        let t = (pointer & 0x7FFF_FFFF) as usize;
+        if t < self.threads.len() {
+            Ok(t)
+        } else {
+            Err(Fault::BadThread(pointer))
+        }
+    }
+
+    fn script_id_of(&self, id: usize) -> Result<ScriptId, Fault> {
+        let buffer = self.threads[id].buffer();
+        usize::try_from(buffer)
+            .ok()
+            .and_then(|b| self.buffers.get(b))
+            .and_then(|b| b.id)
+            .ok_or(Fault::BadBuffer(buffer))
+    }
+
+    fn string_ref(&self, id: usize, string: u16) -> Result<StringRef, Fault> {
+        let at = self
+            .thread_script(id)?
+            .string(string)
+            .ok_or(Fault::BadString(string))?;
+        Ok(StringRef {
+            // Lossless: the buffer holds the thread's script, so it is below MAX_BUFFERS.
+            buffer: self.threads[id].buffer() as u8,
+            script: self.script_id_of(id)?,
+            at,
+        })
+    }
+
+    /// Fills `out` with the texts of `items`; returns how many.
+    fn texts<'a>(
+        &'a self,
+        items: &[StringRef],
+        out: &mut [Text<'a>; MAX_CHOICES],
+    ) -> Result<usize, Fault> {
+        for (slot, item) in out.iter_mut().zip(items) {
+            let buffer = &self.buffers[usize::from(item.buffer)];
+            // A script loaded into the buffer since the item was added has other strings.
+            let bytes = buffer
+                .script
+                .as_ref()
+                .filter(|_| buffer.id == Some(item.script))
+                .and_then(|s| s.bytes().get(item.at as usize..))
+                .ok_or(Fault::BadBuffer(i32::from(item.buffer)))?;
+            *slot = Text::new(bytes);
+        }
+        Ok(items.len())
+    }
+
+    fn thread_word(&mut self, id: usize, index: i32) -> Result<&mut i32, Fault> {
+        usize::try_from(index)
+            .ok()
+            .and_then(|i| self.threads[id].words.get_mut(i))
+            .ok_or(Fault::BadThreadWord(index))
+    }
+}
+
+/// Scripts name background and character layers by bit (1, 2, 4...); impacto's
+/// `GetBufferId` turns that into an index.
+fn layer(buffer: i32) -> u8 {
+    if buffer > 0 { buffer.ilog2() as u8 } else { 0 }
+}
+
+/// The game's sine in 16.16 fixed point, over a circle of 65536 (`Game.exe` 0x42FA60): a
+/// quarter table of 1024 steps holding `floor(65536 * sin)`. Every entry lies at least 0.0009
+/// from an integer, so `f64::sin` gives the same floors on any platform.
+fn sine(angle: u16) -> i32 {
+    let quarter = |i: u32| -> i32 {
+        if i >= 0x400 {
+            return 0x10000;
+        }
+        (65536.0 * (f64::from(i) * std::f64::consts::PI / 2048.0).sin()).floor() as i32
+    };
+    let i = (u32::from(angle) + 8) >> 4 & 0xFFF;
+    match i & 0xC00 {
+        0x000 => quarter(i),
+        0x400 => quarter(0x800 - i),
+        0x800 => -quarter(i - 0x800),
+        _ => -quarter(0x1000 - i),
+    }
+}
+
+/// x86's `cvttss2si`: truncation, with 0x8000_0000 for NaN and out-of-range values.
+fn truncate(x: f32) -> i32 {
+    // NaN is outside every range.
+    if (-2_147_483_648.0..2_147_483_648.0).contains(&x) {
+        x as i32
+    } else {
+        i32::MIN
+    }
+}
+
+fn page_index(page: i32) -> Result<u8, Fault> {
+    u8::try_from(page)
+        .ok()
+        .filter(|&p| usize::from(p) < MAX_PAGES)
+        .ok_or(Fault::BadPage(page))
+}

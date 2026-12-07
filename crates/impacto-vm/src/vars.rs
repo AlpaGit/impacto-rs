@@ -1,0 +1,77 @@
+//! Indices of the script work memory (`ScrWork`, `$W`) and of the flags (`$F`) that the
+//! engine itself reads or writes, as named by impacto (`profiles/common/scriptvars.lua`).
+//! STEINS;GATE 0 shares this layout with Chaos;Child.
+
+/// Size of the script work memory, in 32-bit words.
+pub const GLOBALS: usize = 8000;
+/// Number of flags.
+pub const FLAGS: usize = 8000;
+
+pub const SW_MESWINDOW0ALPHA: usize = 2105;
+pub const SW_TITLEMODE: usize = 2115;
+pub const SW_TITLEMOVIECT: usize = 2116;
+pub const SW_TITLEDISPCT: usize = 2119;
+/// The title menu item picked (`SW_TITLECUR1` of Chaos;Child).
+pub const SW_TITLECUR: usize = 2139;
+pub const SW_SYSSEL: usize = 2128;
+pub const SW_LINEID: usize = 2345;
+pub const SW_SCRIPTID: usize = 2346;
+pub const SW_SAVEERRORCODE: usize = 3333;
+/// Percentage of the game installed (consoles install while playing; on PC, always 100).
+pub const SW_SINSTALL_ALL: usize = 3373;
+pub const SW_SCRIPTNO0: usize = 4340;
+pub const SW_BG1NO: usize = 4507;
+pub const SW_CHA1NO: usize = 5109;
+pub const SW_CHA1FACE: usize = 5112;
+/// Words per background and per character in the blocks above.
+pub const BG_STRUCT: usize = 40;
+pub const CHA_STRUCT: usize = 40;
+pub const SW_BGMREQNO: usize = 4310;
+
+pub const SF_CHAANIME: usize = 1213;
+/// Also set while `ScriptLoad` or `LoadJump` reads a script (`Game.exe` 0x47FBDE).
+pub const SF_SYSTEMMENUDISABLE2: usize = 1222;
+pub const SF_TITLEEND: usize = 1241;
+pub const SF_SHOWWAITICON: usize = 1251;
+pub const SF_MESWINDOW0OPENFL: usize = 2502;
+
+/// Movies, per player channel (0 or 1): flags `+ channel`, words `+ 20 * channel`.
+pub const SF_MOVIE_DRAWWAIT: usize = 1236;
+pub const SF_MOVIEPLAY: usize = 1823;
+pub const SF_MOVIECANCEL: usize = 1856;
+pub const SF_MOVIELOADPLAYFL: usize = 2486;
+pub const SF_MOVIEFL: usize = 2493;
+pub const SW_MOVIE_PLAYNO: usize = 6333;
+pub const SW_MOVIE_PLAYMODE: usize = 6334;
+pub const SW_MOVIE_PLAYVIEW: usize = 6335;
+pub const SW_MOVIE_LOADNO: usize = 6336;
+pub const SW_MOVIEFRAME: usize = 6343;
+pub const SW_MOVIETOTALFRAME: usize = 6345;
+
+/// Title menu modes of Chaos;Child on PS4 (impacto's `TitleMenuMode::PS4`), also SG0's.
+pub const TITLE_PRESS_TO_START: i32 = 1;
+pub const TITLE_START_TRANSITION: i32 = 2;
+pub const TITLE_MAIN: i32 = 3;
+/// `SW_TITLEDISPCT` once the "press start" prompt is fully shown.
+pub const TITLE_PROMPT_SHOWN: i32 = 60;
+
+/// SG0's phone, not in impacto: while a script sets `SF_PHONEOPEN`, the engine steps
+/// `SW_PHONEANIM` up to `PHONE_OPENED`, then down to 0 once the flag is cleared; the scripts
+/// wait for both ends (`macrosys2.scx`, labels 345 and 355) and never write the steps.
+pub const SF_PHONEOPEN: usize = 2600;
+pub const SW_PHONEANIM: usize = 6601;
+pub const PHONE_OPENED: i32 = 29;
+
+/// SG0's script loads (`Game.exe` 0x47FBB0, 0x480700), our names. While this flag is set,
+/// `ScriptLoad` leaves the threads of its buffer and `LOAD_CLEARED_FLAGS` alone; the start
+/// script sets it around the title screen.
+pub const SF_LOADKEEPTHREADS: usize = 1262;
+pub const LOAD_CLEARED_FLAGS: [usize; 6] = [1291, 1292, 1293, 1294, 1295, 1296];
+/// Cancels a load before it starts: the buffer stays empty, its `SW_SCRIPTNO` takes 0xFFFF.
+pub const SF_LOADCANCEL: usize = 1850;
+/// Loads in progress.
+pub const SW_LOADING: usize = 3329;
+/// Set to 0 when a load ends; scripts test it.
+pub const SW_LOADEND: usize = 3301;
+/// `LoadJump` reads its script into this buffer before it replaces the thread's.
+pub const LOAD_STAGING_BUFFER: usize = 8;
