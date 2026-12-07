@@ -36,6 +36,7 @@ use impacto_io::MpkArchive;
 use impacto_vm::{Script, Text};
 use sg0_menus::draw::Blend;
 use sg0_menus::input::{ACCEPT, DOWN};
+use sg0_menus::options::{Config, OptionsMenu};
 use sg0_menus::save::{SaveData, SaveKind, SaveMenu, SaveMode, SlotInfo, SlotStatus};
 use sg0_menus::script::{self as vars, GameRand, ScriptVars};
 use sg0_menus::sysmenu::{SaveState, SystemMenu};
@@ -225,6 +226,42 @@ fn main() -> Result<()> {
         }
         shots.save(name, &list)?;
     }
+
+    // Options, each page, then halfway through a page change.
+    let mut config = Config::default();
+    let mut options = OptionsMenu::default();
+    options.init(&mut vars, &mut config);
+    vars.set_work(vars::SW_SCREENCT, 32);
+    config.voice_on[2] = 0;
+    for page in 0..4 {
+        for frame in 0..40 {
+            let mut input = MenuInput::default();
+            if frame == 0 && page > 0 {
+                input.pressed = impacto_vm::pad::R1;
+            }
+            if frame == 34 {
+                input.repeated = sg0_menus::input::DOWN;
+            }
+            options.update(&mut vars, &mut config, &mut input, list.hits());
+            list.clear();
+            menu.draw(&vars, &mut list);
+            options.draw(&vars, &config, &mut list);
+        }
+        shots.save(&format!("options-{page}"), &list)?;
+    }
+    let mut input = MenuInput {
+        pressed: impacto_vm::pad::R1,
+        ..MenuInput::default()
+    };
+    options.update(&mut vars, &mut config, &mut input, list.hits());
+    for _ in 0..15 {
+        let mut input = MenuInput::default();
+        options.update(&mut vars, &mut config, &mut input, list.hits());
+    }
+    list.clear();
+    menu.draw(&vars, &mut list);
+    options.draw(&vars, &config, &mut list);
+    shots.save("options-changing-page", &list)?;
     Ok(())
 }
 
@@ -549,7 +586,7 @@ fn read(mpk: &mut Archive, name: &str) -> Result<Vec<u8>> {
 fn load_textures(usrdir: &Path) -> Result<HashMap<Surface, Tex>> {
     let mut mpk = open(usrdir, "system.mpk")?;
     let mut textures = HashMap::new();
-    for slot in [4, 5, 6, 7, 76, 77, 80, 96, 155, 157, 159] {
+    for slot in [4, 5, 6, 7, 76, 77, 80, 96, 153, 155, 157, 159] {
         let surface = Surface(slot);
         let name = surface.system_file().ok_or("unnamed slot")?;
         let data = read(&mut mpk, name)?;

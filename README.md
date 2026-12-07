@@ -78,8 +78,8 @@ sg0 verify  <USRDIR>                           # décompresse tout et vérifie l
 4. **Rendu 2D** avec wgpu (Vulkan sur Android, Direct3D 12 ou Vulkan sur PC), fenêtre et
    entrées avec winit.
 5. **Interface de SG0** : boîte de dialogue, historique, sauvegardes, menus, téléphone.
-   Menus (`sg0-menus`) : écran titre, menu système, boîtes de message, sauvegarde et
-   chargement faits ; restent options, historique, TIPS et bonus. `cargo run --release -p sg0-menus
+   Menus (`sg0-menus`) : écran titre, menu système, boîtes de message, sauvegarde,
+   chargement et options faits ; restent historique, TIPS et bonus. `cargo run --release -p sg0-menus
    --example shots -- <USRDIR> <dossier>` les dessine en PNG sans fenêtre.
 6. **Android** : APK arm64 (`cargo-ndk`), commandes tactiles, données dans le stockage de l'appli.
 7. **Vidéos** : conversion des `.bk2` en un format libre, puis lecture.

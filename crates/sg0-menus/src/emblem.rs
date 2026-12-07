@@ -36,7 +36,8 @@ pub enum Which {
     Tips = 4,
     Options = 5,
     Title = 6,
-    Help = 7,
+    /// The options' voice page: the options emblem with its own button guide.
+    Voices = 7,
 }
 
 const TABLE: [Entry; 8] = [

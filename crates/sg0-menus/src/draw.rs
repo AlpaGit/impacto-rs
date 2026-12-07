@@ -39,6 +39,7 @@ impl Surface {
     pub const FONT_B: Self = Self(77);
     pub const DATA01: Self = Self(80);
     pub const MENUCHIP: Self = Self(96);
+    pub const CONFIG: Self = Self(153);
     pub const GSYSMES: Self = Self(141);
     pub const SYSM_SAVEMENU: Self = Self(155);
     pub const SAVEMENU: Self = Self(159);

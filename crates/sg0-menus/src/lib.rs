@@ -21,6 +21,7 @@
 pub mod draw;
 pub mod emblem;
 pub mod input;
+pub mod options;
 pub mod save;
 pub mod script;
 pub mod sysmenu;

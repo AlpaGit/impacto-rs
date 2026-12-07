@@ -17,11 +17,18 @@ pub const ACCEPT: u32 = pad::CUSTOM[5];
 pub const CANCEL: u32 = pad::CUSTOM[6];
 /// Y: protects a save against overwriting.
 pub const LOCK: u32 = pad::CUSTOM[18];
+/// X: a pad button the options screen keeps from the scripts while it changes page.
+pub const X: u32 = pad::X;
+/// L1, R1, L2, R2: change the options page.
+pub const SHOULDERS: u32 = pad::L1 | pad::R1 | pad::L2 | pad::R2;
+pub const NEXT_PAGE: u32 = pad::R1 | pad::R2;
 
 /// One frame of input. The menus consume what they act on by clearing its bits, as the game
 /// does, so that the scripts run after them do not act on it twice.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct MenuInput {
+    /// [`pad`] bits held down (`Game.exe` 0x1979F14).
+    pub held: u32,
     /// [`pad`] bits pressed this frame (`Game.exe` 0x1979F10).
     pub pressed: u32,
     /// Pressed this frame or repeating while held (0x1979F18): cursor moves use these.
@@ -32,6 +39,8 @@ pub struct MenuInput {
     pub pointer: Option<[f32; 2]>,
     /// The primary mouse button or a tap went down this frame (bit 0 of 0x32FC7A0).
     pub click: bool,
+    /// The primary mouse button or a finger is down (bit 0 of 0x32FC7A8): sliders follow it.
+    pub pointer_held: bool,
     /// The secondary mouse button went down (bit 1 of 0x32FC7A0): cancels, like the pad's B.
     pub right_click: bool,
     /// Mouse wheel notches this frame, positive away from the user (0x32FC7E0).
