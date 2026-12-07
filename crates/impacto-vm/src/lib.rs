@@ -25,6 +25,7 @@ pub mod decode;
 mod event;
 mod exec;
 pub mod expr;
+mod movie;
 mod msinit;
 pub mod phone;
 pub mod save;

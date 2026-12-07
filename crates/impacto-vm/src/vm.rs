@@ -373,6 +373,8 @@ pub struct Vm {
     pub(crate) title_choice: Option<(i32, i32)>,
     /// Player channel of the movie the host plays, between `PlayMovie` and its end.
     pub(crate) movie_channel: Option<usize>,
+    /// Per channel, `PlayMovie`'s cancel operand (0x2ED1380).
+    pub(crate) movie_cancel: [bool; 2],
 }
 
 impl Vm {
@@ -417,6 +419,7 @@ impl Vm {
             title_mode: -1,
             title_choice: None,
             movie_channel: None,
+            movie_cancel: [false; 2],
         };
         for (slot, id) in vm.free.iter_mut().rev().zip(0u8..) {
             *slot = id;

@@ -312,9 +312,16 @@ fn movies_follow_the_player() {
     a.ins(0x00, 0x00, &[]);
     let mut run = Run::new(vec![(6, a.script(&[]))]);
     let events = run.frame(Input::default());
+    // Effects and voices stop first (`Game.exe` 0x47DDB5).
     assert_eq!(
         events,
-        ["Movie { id: 4, mode: 1, view: 0, cancelable: false }"]
+        [
+            "SeStop { channel: 255, fade: 0 }",
+            "VoiceStop { channel: 0, fade: 0 }",
+            "VoiceStop { channel: 1, fade: 0 }",
+            "VoiceStop { channel: 2, fade: 0 }",
+            "Movie { id: 4, mode: 1, view: 0, cancelable: false }"
+        ]
     );
     assert_eq!(run.vm.flag(vars::SF_MOVIEPLAY), Some(true));
     let playing = Input {
@@ -613,4 +620,43 @@ fn a_line_moves_its_speakers_mouth_until_it_ends() {
         ..Input::default()
     });
     assert_eq!(run.vm.flag(vars::SF_CHAANIME), Some(false));
+}
+
+#[test]
+fn a_resumed_movie_can_be_cancelled_and_an_empty_slot_plays_nothing() {
+    let mut a = Asm::default();
+    a.label();
+    // PlayMovie(slot 35, empty), then the resume form: PlayMovie(99, mode 0, view 2,
+    // movie 6, cancelable), MovieMain(0), $W[7] = 1.
+    a.ins(0x01, 0x22, &[&[0], &[0], &e(35), &e(1)])
+        .ins(0x01, 0x22, &[&[99], &e(0), &e(2), &e(6), &e(1)])
+        .ins(0x01, 0x23, &[&[0]]);
+    a.set_global(7, 1).ins(0x00, 0x06, &[]);
+    let mut run = Run::new(vec![(6, a.script(&[]))]);
+    let events = run.frame(Input::default());
+    assert_eq!(
+        events.last().map(String::as_str),
+        Some("Movie { id: 6, mode: 0, view: 2, cancelable: true }")
+    );
+    assert_eq!(run.global(vars::SW_MOVIE_PLAYVIEW), 2);
+    assert_eq!(run.vm.flag(vars::SF_MOVIEFL), Some(true));
+    let playing = Input {
+        movie: Some(MoviePosition {
+            frame: 10,
+            frames: 300,
+        }),
+        ..Input::default()
+    };
+    run.frame(playing);
+    assert_eq!(run.global(7), 0);
+    // B ends it: the player is told to stop, the script goes on next frame.
+    let cancel = Input {
+        pressed: pad::B,
+        ..playing
+    };
+    assert_eq!(run.frame(cancel), ["MovieStop"]);
+    assert_eq!(run.vm.flag(vars::SF_MOVIECANCEL), Some(true));
+    assert_eq!(run.global(vars::SW_MOVIE_PLAYNO), 0xFFFF);
+    run.frame(Input::default());
+    assert_eq!(run.global(7), 1);
 }

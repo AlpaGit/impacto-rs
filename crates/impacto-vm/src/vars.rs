@@ -121,10 +121,15 @@ pub const SF_MESWINDOW0OPENFL: usize = 2502;
 
 /// Movies, per player channel (0 or 1): flags `+ channel`, words `+ 20 * channel`.
 pub const SF_MOVIE_DRAWWAIT: usize = 1236;
-pub const SF_MOVIEPLAY: usize = 1823;
+/// `Game.exe` 0x47DD53 (0x73B, 0x73C); impacto's 1823 is not SG0's.
+pub const SF_MOVIEPLAY: usize = 1851;
 pub const SF_MOVIECANCEL: usize = 1856;
+/// Channel 0 only (0x47E11F).
 pub const SF_MOVIELOADPLAYFL: usize = 2486;
-pub const SF_MOVIEFL: usize = 2493;
+/// The movie may be cancelled (0x47DD63: 2492 for channel 0, 2493 for 1).
+pub const SF_MOVIEFL: usize = 2492;
+/// While set, `PlayMovie` leaves the effect channels playing (0x47DDB5); our name.
+pub const SF_MOVIEKEEPSE: usize = 2488;
 pub const SW_MOVIE_PLAYNO: usize = 6333;
 pub const SW_MOVIE_PLAYMODE: usize = 6334;
 pub const SW_MOVIE_PLAYVIEW: usize = 6335;

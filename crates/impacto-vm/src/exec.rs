@@ -730,69 +730,9 @@ impl Vm {
             BGMplay | BGMstop | SEplay | SEstop | SSEplay | VoicePlay | VoiceStop | SNDpause
             | ResetSoundAll => return self.sound(id, ins.op, &mut o, ctx),
 
-            // Video, as impacto's PlayMovie and MovieMain: flags tell the scripts where the
-            // player is; `Vm::follow_movie` updates them from the host's input.
-            PlayMovie => {
-                let mode = o.byte()?;
-                if mode == 99 {
-                    // Resuming a movie when a save is loaded: two expressions instead of a
-                    // view byte; the scripts only do it from saves.
-                    return Err(Fault::Unsupported(mode));
-                }
-                let view = o.byte()?;
-                let (movie, cancel) = self.eval2(id, &mut o)?;
-                let channel = usize::from(mode / 20 != 0);
-                let w = 20 * channel;
-                self.set_engine_flag(vars::SF_MOVIEFL + channel, cancel != 0);
-                self.globals[vars::SW_MOVIE_PLAYNO + w] = movie;
-                self.globals[vars::SW_MOVIE_PLAYMODE + w] = i32::from(mode) + w as i32;
-                self.globals[vars::SW_MOVIE_PLAYVIEW + w] = i32::from(view);
-                self.globals[vars::SW_MOVIE_LOADNO + w] = 0xFFFF;
-                self.set_engine_flag(vars::SF_MOVIE_DRAWWAIT + channel, true);
-                self.set_engine_flag(vars::SF_MOVIEPLAY + channel, true);
-                self.set_engine_flag(vars::SF_MOVIECANCEL + channel, false);
-                self.movie_channel = Some(channel);
-                (ctx.events)(VmEvent::Movie {
-                    id: movie,
-                    mode,
-                    view,
-                    cancelable: cancel != 0,
-                });
-                return Ok(Flow::Block);
-            }
-            MovieMain => {
-                let kind = o.byte()?;
-                let channel = usize::from(kind >= 20);
-                let playing = self.engine_flag(vars::SF_MOVIEPLAY + channel);
-                match kind % 20 {
-                    // Wait for the end.
-                    0 => {
-                        if playing {
-                            return Ok(Flow::Retry);
-                        }
-                        self.set_engine_flag(vars::SF_MOVIELOADPLAYFL + channel, false);
-                        self.set_engine_flag(vars::SF_MOVIE_DRAWWAIT + channel, false);
-                        self.clear_movie_numbers(channel);
-                    }
-                    // Stop.
-                    2 => {
-                        self.set_engine_flag(vars::SF_MOVIEPLAY + channel, false);
-                        self.set_engine_flag(vars::SF_MOVIELOADPLAYFL + channel, false);
-                        self.set_engine_flag(vars::SF_MOVIE_DRAWWAIT + channel, false);
-                        self.clear_movie_numbers(channel);
-                        self.movie_channel = None;
-                        (ctx.events)(VmEvent::MovieStop);
-                    }
-                    // Clean up once ended, without waiting.
-                    3 => {
-                        if !playing {
-                            self.set_engine_flag(vars::SF_MOVIELOADPLAYFL + channel, false);
-                            self.clear_movie_numbers(channel);
-                        }
-                    }
-                    _ => return Err(Fault::Unsupported(kind)),
-                }
-            }
+            // Video (`movie.rs`).
+            PlayMovie => return self.play_movie(id, &mut o, ctx),
+            MovieMain => return self.movie_main(id, &mut o, ctx),
 
             // Saves and system screens.
             Save => return self.op_save(&mut o, ctx),
@@ -937,11 +877,6 @@ impl Vm {
                 .swap(records + 40 * a + i, records + 40 * b + i);
         }
         self.globals.swap(surfaces + a, surfaces + b);
-    }
-
-    fn clear_movie_numbers(&mut self, channel: usize) {
-        self.globals[vars::SW_MOVIE_PLAYNO + 20 * channel] = 0xFFFF;
-        self.globals[vars::SW_MOVIE_LOADNO + 20 * channel] = 0xFFFF;
     }
 
     pub(crate) fn eval2(&mut self, id: usize, o: &mut Operands) -> Result<(i32, i32), Fault> {
