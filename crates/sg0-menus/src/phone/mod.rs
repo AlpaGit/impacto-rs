@@ -8,12 +8,15 @@
 //! right. The script counts `$W[6601]` from 0 to 29 to bring it in and picks the screen in
 //! `$W[6602]`; flags 2603 and 2604 ask it to put the phone away.
 //!
-//! Screens so far: home (mode 1), contacts (9), the call question (10) and RINE's messages
-//! (7).
+//! Screens so far: home (mode 1), contacts (9), the call question (10), RINE's messages (7),
+//! the options (3) with the wallpapers (4, 22) and ringtones (5).
 
 pub mod contacts;
 pub mod home;
 pub mod rine;
+pub mod settings;
+
+pub use settings::PhoneSound;
 
 use crate::draw::{Alpha, DrawCmd, DrawList, HitRect, Rect, Surface};
 use crate::input::MenuInput;
@@ -106,6 +109,7 @@ pub struct PhoneScreen {
     contacts: Vec<u8>,
     /// The RINE messages measured so far, as the VM holds them.
     laid: Vec<rine::Laid>,
+    settings: settings::Settings,
 }
 
 impl Default for PhoneScreen {
@@ -116,6 +120,7 @@ impl Default for PhoneScreen {
             contacts: Vec::new(),
             // Built once, as long as the VM's message array.
             laid: Vec::with_capacity(impacto_vm::phone::MAX_MESSAGES),
+            settings: settings::Settings::default(),
         }
     }
 }
@@ -145,14 +150,20 @@ impl PhoneScreen {
         &mut self,
         vars: &mut impl ScriptVars,
         phone: &Phone,
+        sound: &mut impl PhoneSound,
         input: &mut MenuInput,
         hits: &[HitRect],
     ) {
+        let tables = &phone.tables;
         match vars.work(sw::MODE) {
             1 if !special_home(vars) => home::update(self, vars, &phone.tables, input, hits),
             9 => contacts::update(self, vars, &phone.tables, input, hits),
             10 => contacts::update_call(self, vars, input, hits),
             7 => rine::update_view(vars, input, true),
+            3 => settings::update(self, vars, tables, sound, input, hits),
+            4 => settings::update_wallpaper(self, vars, tables, input),
+            5 => settings::update_ringtone(self, vars, tables, sound, input, hits),
+            22 => settings::update_confirm(vars, input),
             _ => {}
         }
         // The handset swallows the clicks on it.
@@ -239,6 +250,13 @@ impl PhoneScreen {
             9 => contacts::draw(self, vars, tables, strings, [x, y], a, out),
             10 => contacts::draw_call(self, vars, tables, strings, [x, y], a, out),
             7 => rine::draw(self, vars, phone, strings, [x, y], a, out),
+            3 => settings::draw(self, vars, tables, strings, [x, y], a, out),
+            4 => settings::draw_wallpaper(self, tables, [x, y], a, out),
+            5 => settings::draw_ringtone(self, vars, tables, strings, [x, y], a, out),
+            22 => {
+                settings::draw_wallpaper(self, tables, [x, y], a, out);
+                contacts::dialog(tables, strings, (0x10, 5, None), 0, [x, y], a, out);
+            }
             _ => {}
         }
         if matches!(mode, 1..=6 | 9 | 10 | 21 | 22) && !(mode == 1 && special_home(vars)) {

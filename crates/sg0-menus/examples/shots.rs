@@ -535,12 +535,12 @@ fn main() -> Result<()> {
         pressed: ACCEPT,
         ..MenuInput::default()
     };
-    screen.update(&mut vars, &phone, &mut accept, &[]);
+    screen.update(&mut vars, &phone, &mut Silent, &mut accept, &[]);
     let mut down = MenuInput {
         repeated: impacto_vm::pad::DOWN,
         ..MenuInput::default()
     };
-    screen.update(&mut vars, &phone, &mut down, &[]);
+    screen.update(&mut vars, &phone, &mut Silent, &mut down, &[]);
     list.clear();
     scene_under(&mut list);
     screen.draw(&mut vars, &phone, &strings, &mut list);
@@ -549,12 +549,12 @@ fn main() -> Result<()> {
         pressed: ACCEPT,
         ..MenuInput::default()
     };
-    screen.update(&mut vars, &phone, &mut accept, &[]);
+    screen.update(&mut vars, &phone, &mut Silent, &mut accept, &[]);
     let mut left = MenuInput {
         repeated: sg0_menus::input::LEFT,
         ..MenuInput::default()
     };
-    screen.update(&mut vars, &phone, &mut left, &[]);
+    screen.update(&mut vars, &phone, &mut Silent, &mut left, &[]);
     list.clear();
     scene_under(&mut list);
     screen.draw(&mut vars, &phone, &strings, &mut list);
@@ -576,7 +576,7 @@ fn main() -> Result<()> {
             w: le(at + 4),
             h: le(at + 6),
         });
-        at += 10;
+        at += 8;
     }
     phone.tables.text_base = le(word_at(8)?);
     use impacto_vm::phone::{Member, Message, MessageKind};
@@ -613,6 +613,63 @@ fn main() -> Result<()> {
     scene_under(&mut list);
     screen.draw(&mut vars, &phone, &strings, &mut list);
     shots.save("phone-rine", &list)?;
+
+    // Options: wallpapers and ringtones (label 4: four words each, up to 0xFFFF).
+    let mut at = word_at(4)?;
+    while le(at) != 0xFFFF {
+        phone
+            .tables
+            .folders
+            .push([le(at), le(at + 2), le(at + 4), le(at + 6)]);
+        at += 8;
+    }
+    let mut vars = Vars::new();
+    for (k, v) in [
+        (6611, 0),
+        (6601, 29),
+        (6602, 1),
+        (6605, 3),
+        (6603, 0xFF),
+        (6610, 0xFF),
+        (2010, 2),
+    ] {
+        vars.set_work(k, v);
+    }
+    let step = |vars: &mut Vars, screen: &mut PhoneScreen, input: MenuInput| {
+        let mut input = input;
+        screen.update(vars, &phone, &mut Silent, &mut input, &[]);
+    };
+    let key = |pressed: u32, repeated: u32| MenuInput {
+        pressed,
+        repeated,
+        ..MenuInput::default()
+    };
+    let frame = |vars: &mut Vars, screen: &mut PhoneScreen, list: &mut DrawList| {
+        list.clear();
+        scene_under(list);
+        screen.draw(vars, &phone, &strings, list);
+    };
+    step(&mut vars, &mut screen, key(ACCEPT, 0));
+    frame(&mut vars, &mut screen, &mut list);
+    shots.save("phone-options", &list)?;
+    step(&mut vars, &mut screen, key(ACCEPT, 0));
+    step(&mut vars, &mut screen, key(0, impacto_vm::pad::RIGHT));
+    for _ in 0..7 {
+        step(&mut vars, &mut screen, MenuInput::default());
+    }
+    frame(&mut vars, &mut screen, &mut list);
+    shots.save("phone-wallpapers", &list)?;
+    for _ in 0..9 {
+        step(&mut vars, &mut screen, MenuInput::default());
+    }
+    step(&mut vars, &mut screen, key(ACCEPT, 0));
+    frame(&mut vars, &mut screen, &mut list);
+    shots.save("phone-wallpaper-set", &list)?;
+    step(&mut vars, &mut screen, key(ACCEPT, 0));
+    step(&mut vars, &mut screen, key(0, impacto_vm::pad::DOWN));
+    step(&mut vars, &mut screen, key(ACCEPT, 0));
+    frame(&mut vars, &mut screen, &mut list);
+    shots.save("phone-ringtones", &list)?;
     Ok(())
 }
 
@@ -633,6 +690,14 @@ impl ExtrasData for Extras {
     fn texture_size(&self, surface: Surface) -> Option<[f32; 2]> {
         (surface == Surface(300)).then_some(self.cg)
     }
+}
+
+/// A phone that rings silently.
+struct Silent;
+
+impl sg0_menus::phone::PhoneSound for Silent {
+    fn ring(&mut self, _: u16) {}
+    fn stop_ring(&mut self) {}
 }
 
 /// A music channel that always plays.
