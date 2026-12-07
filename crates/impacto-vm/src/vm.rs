@@ -943,6 +943,19 @@ impl Vm {
     /// Evaluates the expression at `at` in the script of thread `id`.
     pub(crate) fn eval(&mut self, id: usize, at: u32) -> Result<i32, Fault> {
         let buffer = self.threads[id].buffer();
+        Ok(self.eval_in(Some(id), buffer, at)?.0)
+    }
+
+    /// Evaluates the expression at `at` in the script of `buffer`, and returns where it
+    /// ends. Without a thread its locals are out of reach: the game evaluates the phone's
+    /// records with a scratch thread whose locals are undefined (0x42FB00 from 0x477040 and
+    /// 0x476D50), and they use none.
+    pub(crate) fn eval_in(
+        &mut self,
+        thread: Option<usize>,
+        buffer: i32,
+        at: u32,
+    ) -> Result<(i32, u32), Fault> {
         let script = usize::try_from(buffer)
             .ok()
             .and_then(|b| self.buffers.get(b))
@@ -952,12 +965,14 @@ impl Vm {
             globals: &mut self.globals,
             flags: &mut self.flags,
             threads: &mut self.threads,
-            id,
+            id: thread,
             buffers: &self.buffers,
             script,
             rng: &mut self.rng,
         };
-        Ok(expr::eval(script.bytes(), at as usize, &mut env)?.0)
+        let (value, end) = expr::eval(script.bytes(), at as usize, &mut env)?;
+        // Lossless: inside the script, below 4 GiB.
+        Ok((value, end as u32))
     }
 
     pub(crate) fn get_flag(&self, index: i32) -> Result<bool, Fault> {
@@ -1034,8 +1049,8 @@ struct Env<'a> {
     globals: &'a mut [i32],
     flags: &'a mut [u8],
     threads: &'a mut [Thread],
-    /// The running thread.
-    id: usize,
+    /// The running thread, none for the phone's records.
+    id: Option<usize>,
     buffers: &'a [Buffer],
     script: &'a Script,
     rng: &'a mut u32,
@@ -1075,13 +1090,17 @@ impl expr::Env for Env<'_> {
     /// return id that is 0 unless that thread is three calls deep. impacto reads past its
     /// thread object (undefined behavior).
     fn thread_var(&self, index: i32) -> Result<i32, ExprError> {
-        let (t, w) = record_word(self.threads, self.id, index)
+        let (t, w) = self
+            .id
+            .and_then(|id| record_word(self.threads, id, index))
             .ok_or(ExprError::ThreadVarOutOfRange(index))?;
         Ok(self.threads[t].words[w])
     }
 
     fn set_thread_var(&mut self, index: i32, value: i32) -> Result<(), ExprError> {
-        let (t, w) = record_word(self.threads, self.id, index)
+        let (t, w) = self
+            .id
+            .and_then(|id| record_word(self.threads, id, index))
             .ok_or(ExprError::ThreadVarOutOfRange(index))?;
         self.threads[t].words[w] = value;
         Ok(())

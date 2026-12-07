@@ -25,6 +25,22 @@ pub trait NativeHost {
     /// script memory ([`Vm::global`], [`Vm::put_global`], [`Vm::flag`], [`Vm::put_flag`]),
     /// saves, settings and phone. Running frames from here is not allowed.
     fn native(&mut self, vm: &mut Vm, call: &NativeCall<'_>) -> Native;
+
+    /// Measures with the font what a phone instruction just changed, as the game does
+    /// inside it; the scripts read these words on their next instruction:
+    /// - `Phone(46, sender, kind, content)`: the message's height, the scroll range
+    ///   `$W[6653]`, and `$W[6652]` while flag 2610 is set (0x473560);
+    /// - `Phone(48, text)`: the input box's lines into `$W[6651]` (0x475000);
+    /// - `Phone(49, sender, kind)`: the scroll to that message into `$W[6654]` (0x4745E0);
+    /// - `Phone(10)`, no expression: the text replies' lines, the first's into `$W[6650]`
+    ///   and `$W[6651]` (0x477040, 0x4772A0).
+    ///
+    /// The host measures the same way after its own calls that add messages or replies
+    /// ([`Vm::phone_pick_reply`], [`Vm::phone_select_reply`],
+    /// [`Vm::phone_conversation_step`]) and after a load.
+    fn phone_layout(&mut self, vm: &mut Vm, call: &NativeCall<'_>) {
+        let _ = (vm, call);
+    }
 }
 
 /// What the screen's step asks of the script.

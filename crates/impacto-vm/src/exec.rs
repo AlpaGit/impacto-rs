@@ -420,13 +420,20 @@ impl Vm {
                 self.unlock_line_tips(self.threads[id].buffer(), at, ctx)?;
             }
             MesMain => {
-                // TEMP: raise flag 1611 while the line waits and clear it when it ends
-                // (`Game.exe` 0x47C668, 0x47CCB1), which lets L2+R2 open the phone (waits for:
-                // the phone screens in sg0-menus; without them nothing could close it).
                 o.byte()?;
                 let page = usize::from(page_index(self.threads[id].words[word::PAGE])?);
+                // Flag 1611 is up while the line waits (`Game.exe` raises it on each run,
+                // 0x47C668, and clears it once the line ends, 0x47CC08, 0x47CCB1): it lets
+                // L2+R2 open the phone (`_system.scx` label 326). Here only while the host
+                // runs the phone's screens, as nothing else could close it.
+                let phone = ctx
+                    .native
+                    .as_deref()
+                    .is_some_and(|host| host.handles(Op::Phone, 2));
+                self.set_engine_flag(vars::SF_PHONEKEY, false);
                 if self.pages[page].waiting {
                     if !self.take_advance() {
+                        self.set_engine_flag(vars::SF_PHONEKEY, phone);
                         return Ok(Flow::Retry);
                     }
                     self.pages[page].waiting = false;

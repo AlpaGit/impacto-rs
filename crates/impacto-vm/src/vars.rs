@@ -148,6 +148,8 @@ pub const TITLE_MAIN: i32 = 3;
 pub const SF_PHONEOPEN: usize = 2600;
 /// Set by `_system.scx` while the player uses the phone; lines wait (our name).
 pub const SF_PHONEUSE: usize = 2605;
+/// A line waits, so L2+R2 may open the phone (`MesMain`, `Game.exe` 0x47C668); our name.
+pub const SF_PHONEKEY: usize = 1611;
 pub const SW_PHONEANIM: usize = 6601;
 pub const PHONE_OPENED: i32 = 29;
 

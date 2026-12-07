@@ -1,11 +1,13 @@
 //! The phone's data, as `Game.exe`'s phone engine keeps it (instruction `Phone`, 10:37,
-//! handler 0x482DF0): the tables of `_phone.scx`, the RINE conversation and the pending
-//! conversation with its replies. The phone's screens (`Phone(2)`, 0x472B50) are the host's:
-//! they read this model and call back into the VM.
+//! handler 0x482DF0): the tables of `_phone.scx`, the RINE conversation, the input box and
+//! the pending conversation with its replies. The phone's screens (`Phone(2)`, 0x472B50) are
+//! the host's: they read this model and move the conversation on through
+//! [`Vm::phone_select_reply`], [`Vm::phone_pick_reply`] and [`Vm::phone_conversation_step`].
 //!
 //! Layout is the screens' business too: the game measures each message's lines and height
-//! with its font (0x45D840) and scrolls by them (`$W[6652]` to `$W[6654]`); the model keeps
-//! the logical messages only.
+//! with its font (0x45D840) and scrolls by them (`$W[6650]` to `$W[6654]`); the model keeps
+//! the logical messages only, and the host measures in
+//! [`NativeHost::phone_layout`](crate::NativeHost::phone_layout).
 
 /// Most RINE messages the game keeps (records of 0x74 bytes from 0x197C040).
 pub const MAX_MESSAGES: usize = 500;
@@ -97,16 +99,44 @@ pub struct Reply {
     pub label: u16,
 }
 
-/// The conversation `Phone(10)` points at (0x477310): its script, its `Phone(12)` operands
-/// and its replies.
+/// The conversation `Phone(10)` started (0x477310): where its records are and the replies
+/// they offer.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Conversation {
+    /// Script buffer and label of `Phone(10)` (0x198A2F4, 0x198A2F8), all a save keeps: a
+    /// load reads the records again from there (0x470900).
     pub buffer: u8,
     pub label: u16,
+    /// The record read next, an offset in the buffer's script (0x197BFE0).
+    pub at: u32,
+    /// `Phone(12)`'s operands (0x197BF9C, 0x197BFA0): who sends the replies and their
+    /// message kind, 0 a text the player types out, 1 a stamp the player picks.
     pub sender: i32,
     pub mode: i32,
     pub replies: [Reply; MAX_REPLIES],
     pub reply_count: u8,
+    /// The reply the screen points at (0x197BFD4); new replies reset it.
+    pub selected: u8,
+}
+
+impl Conversation {
+    pub fn replies(&self) -> &[Reply] {
+        &self.replies[..usize::from(self.reply_count)]
+    }
+}
+
+/// What RINE's input box shows (0x198A2DC, 0x198A2EC). How many lines the text takes and
+/// how many show are the screens' to measure (0x45D9D0); the scripts read them in
+/// `$W[6651]` and `$W[6650]`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Typing {
+    #[default]
+    Empty,
+    /// String `text_base + text` of `_phone.scx`, typed out: `Phone(48)` (0x475000) or the
+    /// text reply the screen points at (0x4772A0).
+    Text(i32),
+    /// The replies are stamps to pick (0x47722E).
+    Stamps,
 }
 
 /// The phone engine: the tables, read at boot, and the state the saves keep (0x475ED0).
@@ -126,6 +156,7 @@ pub struct PhoneState {
     pub members: [Member; MAX_MEMBERS],
     pub member_count: u8,
     pub messages: Vec<Message>,
+    pub typing: Typing,
     pub conversation: Option<Conversation>,
 }
 
@@ -300,22 +331,30 @@ mod engine {
     pub const NEW_EXCHANGE: usize = 2760;
     /// `Phone(4)` closes RINE while this is set (0x470A1E).
     pub const RINE_CLOSE: usize = 2609;
+    /// Set while a message of the conversation waits for the player (0x476C1F).
     pub const TEXT_SHOWN: usize = 1205;
-    /// The screen shown (0x472B63): 7 is RINE.
+    /// The screen shown (0x472B63): 1 the home screen, 7 RINE.
     pub const SW_MODE: usize = 6602;
+    pub const HOME: i32 = 1;
+    pub const RINE: i32 = 7;
     pub const SW_CURSOR: usize = 6605;
     pub const SW_SELECTED: usize = 6606;
+    /// The input box's lines shown and lines in all.
     pub const SW_LINES: [usize; 2] = [6650, 6651];
     pub const SW_SCROLL: [usize; 2] = [6652, 6653];
     /// `Phone(50)`: the string number the next records count from.
     pub const SW_TEXT_BASE: usize = 6655;
-    /// `Phone(10)`: 1 when its conversation was read, 0x63 when not.
+    /// Where the conversation is: 0 none, 1 or 2 its replies wait (2 past the first),
+    /// [`PLAYING`] its records play, [`BROKEN`] and [`BROKEN_SHOWN`] it broke off.
     pub const SW_CONVERSATION: usize = 6656;
-    pub const RINE: i32 = 7;
+    pub const PLAYING: i32 = 3;
+    pub const BROKEN: i32 = 99;
+    pub const BROKEN_SHOWN: i32 = 100;
 }
 
 use crate::decode::Instruction;
 use crate::event::VmEvent;
+use crate::native::NativeCall;
 use crate::vm::{Ctx, Fault, Flow, Operands, Vm};
 
 impl Vm {
@@ -334,6 +373,8 @@ impl Vm {
         let o = &mut o;
         let kind = o.byte()?;
         let buffer = self.threads[id].buffer();
+        // The expressions the host's layout sees.
+        let (mut args, mut nargs) = ([0i32; 3], 0);
         match kind {
             0 => {
                 let mut at = [0u32; 7];
@@ -386,21 +427,8 @@ impl Vm {
                     });
                 }
             }
-            10 => self.phone_conversation(id, o.word()?)?,
-            11 => {
-                for flag in [engine::CONVERSATION[2], engine::TEXT_SHOWN] {
-                    self.set_engine_flag(flag, false);
-                }
-                self.phone.state.clear_members();
-                if !self.phone.state.messages.is_empty() {
-                    self.set_engine_flag(engine::NEW_EXCHANGE, true);
-                }
-                self.phone.state.conversation = None;
-                for w in engine::SW_LINES {
-                    self.globals[w] = 0;
-                }
-                self.globals[engine::SW_CONVERSATION] = 0;
-            }
+            10 => self.start_conversation(buffer, o.word()?)?,
+            11 => self.end_conversation(),
             // 0x4757A0: a new conversation.
             40 => {
                 self.set_engine_flag(engine::NEW_EXCHANGE, false);
@@ -410,12 +438,7 @@ impl Vm {
                     self.globals[w] = 0;
                 }
             }
-            41 => {
-                self.phone.state.clear_members();
-                if !self.phone.state.messages.is_empty() {
-                    self.set_engine_flag(engine::NEW_EXCHANGE, true);
-                }
-            }
+            41 => self.leave_members(),
             42 => self.phone.state.me = self.eval(id, o.expr()?)?,
             43 | 44 => {
                 let member = self.eval(id, o.expr()?)?;
@@ -426,17 +449,27 @@ impl Vm {
                 self.phone.state.remove_member(member);
             }
             46 => {
-                let sender = self.eval(id, o.expr()?)?;
-                let what = self.eval(id, o.expr()?)?;
-                let content = self.eval(id, o.expr()?)?;
-                if self.globals[engine::SW_MODE] != engine::RINE {
-                    self.set_engine_flag(engine::NEW_MESSAGE, true);
+                for arg in &mut args {
+                    *arg = self.eval(id, o.expr()?)?;
                 }
-                if self.engine_flag(engine::NEW_EXCHANGE) {
-                    self.set_engine_flag(engine::NEW_EXCHANGE, false);
-                    self.phone.state.add_message(0, 2, 9);
-                }
-                self.phone.state.add_message(sender, what, content);
+                nargs = 3;
+                let [sender, what, content] = args;
+                self.phone_message(sender, what, content);
+            }
+            // 0x474FB0.
+            47 => self.phone.state.typing = Typing::Empty,
+            // 0x475000: the lines in all are the host's to count.
+            48 => {
+                args[0] = self.eval(id, o.expr()?)?;
+                nargs = 1;
+                self.phone.state.typing = Typing::Text(args[0]);
+                self.globals[engine::SW_LINES[0]] = 0;
+            }
+            // 0x4745E0: the scroll to a message, all the host's.
+            49 => {
+                args[0] = self.eval(id, o.expr()?)?;
+                args[1] = self.eval(id, o.expr()?)?;
+                nargs = 2;
             }
             // 0x47502D... `Phone(50, label)`: the word at the label of `_phone.scx`, less
             // the table's base (0x470110).
@@ -448,76 +481,312 @@ impl Vm {
                 let value = word(script.bytes(), at as usize).ok_or(Fault::BadLabel(label))?;
                 self.globals[engine::SW_TEXT_BASE] = i32::from(value) - i32::from(t.text_base);
             }
-            // 3 does nothing on PC; 47 to 49 set the screens' typing and scrolling state.
+            // 3 does nothing on PC.
             _ => self.eval_all(id, ins)?,
+        }
+        // The game measures inside these instructions, and the scripts read the words on
+        // their next one (`macrosys2.scx` 0x80DB, 0x8133).
+        if matches!(kind, 10 | 46 | 48 | 49)
+            && let Some(host) = ctx.native.as_deref_mut()
+        {
+            let call = NativeCall {
+                op: crate::Op::Phone,
+                kind,
+                bytes: &[],
+                args: &args[..nargs],
+                string: None,
+                thread: id,
+            };
+            host.phone_layout(self, &call);
         }
         Ok(Flow::Next)
     }
 
-    /// `Phone(10, label)` (0x477310, 0x477040): the conversation at `label` of the
-    /// thread's script waits for the player's reply. Its records: `Phone(12, sender, mode)`,
-    /// up to three `Phone(13, text, label)`, then `Phone(14)`; otherwise `$W[6656]` takes
-    /// 0x63.
-    fn phone_conversation(&mut self, id: usize, label: u16) -> Result<(), Fault> {
+    /// A RINE message (0x473560): it is new while RINE is not shown, and a gap goes before
+    /// the first of an exchange.
+    fn phone_message(&mut self, sender: i32, kind: i32, content: i32) {
+        if self.globals[engine::SW_MODE] != engine::RINE {
+            self.set_engine_flag(engine::NEW_MESSAGE, true);
+        }
+        if self.engine_flag(engine::NEW_EXCHANGE) {
+            self.set_engine_flag(engine::NEW_EXCHANGE, false);
+            self.phone.state.add_message(0, 2, 9);
+        }
+        self.phone.state.add_message(sender, kind, content);
+    }
+
+    /// `Phone(41)` (0x475810): the members leave; the next message starts an exchange.
+    fn leave_members(&mut self) {
+        self.phone.state.clear_members();
+        if !self.phone.state.messages.is_empty() {
+            self.set_engine_flag(engine::NEW_EXCHANGE, true);
+        }
+    }
+
+    /// `Phone(10, label)` (0x477310): the conversation whose records start at `label` of
+    /// `buffer`'s script.
+    fn start_conversation(&mut self, buffer: i32, label: u16) -> Result<(), Fault> {
+        let at = self
+            .script(buffer)?
+            .label(label)
+            .ok_or(Fault::BadLabel(label))?;
+        self.phone.state.conversation = Some(Conversation {
+            // Lossless: `script` found the buffer, below MAX_BUFFERS.
+            buffer: buffer as u8,
+            label,
+            at,
+            ..Conversation::default()
+        });
         let [a, b, c] = engine::CONVERSATION;
         self.set_engine_flag(a, true);
         self.set_engine_flag(b, false);
         self.set_engine_flag(c, true);
-        let at = self
-            .thread_script(id)?
-            .label(label)
-            .ok_or(Fault::BadLabel(label))?;
-        let conversation = self.read_conversation(id, at)?;
-        if conversation.is_none() {
-            tracing::warn!(label, "Phone(10): no conversation records at the label");
+        self.globals[engine::SW_CONVERSATION] = 0;
+        self.read_replies()
+    }
+
+    /// `Phone(11)` (0x476940): the conversation ends.
+    fn end_conversation(&mut self) {
+        self.set_engine_flag(engine::CONVERSATION[2], false);
+        self.set_engine_flag(engine::TEXT_SHOWN, false);
+        self.phone.state.clear_members();
+        if !self.phone.state.messages.is_empty() {
+            self.set_engine_flag(engine::NEW_EXCHANGE, true);
         }
-        self.globals[engine::SW_CONVERSATION] = if conversation.is_some() { 1 } else { 0x63 };
-        self.phone.state.conversation = conversation.map(|mut c| {
-            // Lossless: the thread's buffer is below MAX_BUFFERS.
-            c.buffer = self.threads[id].buffer() as u8;
-            c.label = label;
-            c
-        });
+        self.phone.state.typing = Typing::Empty;
+        for w in engine::SW_LINES {
+            self.globals[w] = 0;
+        }
+        self.phone.state.conversation = None;
+        self.globals[engine::SW_CONVERSATION] = 0;
+    }
+
+    /// After a load (0x470900): the conversation reads its replies again from `Phone(10)`'s
+    /// label, as when it started; the messages its records played stay.
+    pub(crate) fn reload_conversation(&mut self) -> Result<(), Fault> {
+        match self.phone.state.conversation {
+            Some(c) => self.start_conversation(i32::from(c.buffer), c.label),
+            None => Ok(()),
+        }
+    }
+
+    /// Reads the replies at the conversation's record (0x477040): `Phone(12, sender, mode)`,
+    /// up to three `Phone(13, text, label)` and `Phone(14)`. At `Phone(99)` nothing happens;
+    /// anything else breaks the conversation off.
+    fn read_replies(&mut self) -> Result<(), Fault> {
+        let Some(mut c) = self.phone.state.conversation else {
+            return Ok(());
+        };
+        let buffer = i32::from(c.buffer);
+        (c.selected, c.reply_count) = (0, 0);
+        let mut offered = false;
+        let mut broken = true;
+        let first = self.record(buffer, c.at)?;
+        if first == Some(0x0C) {
+            let (sender, end) = self.eval_in(None, buffer, c.at + 3)?;
+            let (mode, end) = self.eval_in(None, buffer, end)?;
+            (c.sender, c.mode, c.at) = (sender, mode, end);
+            loop {
+                match self.record(buffer, c.at)? {
+                    Some(STOP) => {
+                        broken = false;
+                        break;
+                    }
+                    Some(0x0D) if usize::from(c.reply_count) < MAX_REPLIES => {
+                        let (text, end) = self.eval_in(None, buffer, c.at + 3)?;
+                        let label = word(self.script(buffer)?.bytes(), end as usize).ok_or(
+                            Fault::OutOfRange {
+                                what: "phone reply's label at",
+                                index: end as i32,
+                            },
+                        )?;
+                        c.replies[usize::from(c.reply_count)] = Reply { text, label };
+                        c.reply_count += 1;
+                        c.at = end + 2;
+                    }
+                    Some(0x0E) if c.reply_count > 0 => {
+                        c.at += 3;
+                        (offered, broken) = (true, false);
+                        break;
+                    }
+                    _ => break,
+                }
+            }
+        } else if first == Some(STOP) {
+            broken = false;
+        }
+        self.phone.state.conversation = Some(c);
+        if broken {
+            self.globals[engine::SW_CONVERSATION] = engine::BROKEN;
+        } else if offered {
+            let w = &mut self.globals[engine::SW_CONVERSATION];
+            *w = i32::from(*w != 0) + 1;
+            // 0x4772A0 for the reply pointed at, the first; its lines are the host's.
+            self.phone.state.typing = match c.mode {
+                0 => Typing::Text(c.replies[0].text),
+                _ => Typing::Stamps,
+            };
+        }
         Ok(())
     }
 
-    fn read_conversation(&mut self, id: usize, at: u32) -> Result<Option<Conversation>, Fault> {
-        let mut c = Conversation::default();
-        if !self.phone_record(id, at, 0x0C)? {
-            return Ok(None);
-        }
-        let (sender, at) = self.eval_at(id, at + 3)?;
-        let (mode, mut at) = self.eval_at(id, at)?;
-        (c.sender, c.mode) = (sender, mode);
-        while self.phone_record(id, at, 0x0D)? {
-            let Some(reply) = c.replies.get_mut(usize::from(c.reply_count)) else {
-                return Ok(None);
-            };
-            let (text, end) = self.eval_at(id, at + 3)?;
-            let label = word(self.thread_script(id)?.bytes(), end as usize);
-            let Some(label) = label else {
-                return Ok(None);
-            };
-            *reply = Reply { text, label };
-            c.reply_count += 1;
-            at = end + 2;
-        }
-        let done = self.phone_record(id, at, 0x0E)? && c.reply_count > 0;
-        Ok(done.then_some(c))
+    /// The type of the `Phone` record at `at` of `buffer`'s script, if one starts there.
+    fn record(&self, buffer: i32, at: u32) -> Result<Option<u8>, Fault> {
+        Ok(match self.record_head(buffer, at)? {
+            [Some(0x10), Some(0x37), kind] => kind,
+            _ => None,
+        })
     }
 
-    /// Whether `Phone(kind)` starts at `at` of the thread's script.
-    fn phone_record(&self, id: usize, at: u32, kind: u8) -> Result<bool, Fault> {
-        let bytes = self.thread_script(id)?.bytes();
-        Ok(bytes.get(at as usize..at as usize + 3) == Some(&[0x10, 0x37, kind][..]))
+    /// The first three bytes at `at` of `buffer`'s script, those past its end none.
+    fn record_head(&self, buffer: i32, at: u32) -> Result<[Option<u8>; 3], Fault> {
+        let bytes = self.script(buffer)?.bytes();
+        let rest = bytes.get(at as usize..).ok_or(Fault::OutOfRange {
+            what: "phone record at",
+            index: at as i32,
+        })?;
+        Ok([0, 1, 2].map(|i| rest.get(i).copied()))
     }
 
-    /// The expression at `at` of the thread's script, and where it ends.
-    fn eval_at(&mut self, id: usize, at: u32) -> Result<(i32, u32), Fault> {
-        let end = crate::expr::skip(self.thread_script(id)?.bytes(), at as usize)?;
-        // Lossless: inside the script, below 4 GiB.
-        Ok((self.eval(id, at)?, end as u32))
+    /// The conversation's record at its cursor plays (0x476D50).
+    fn next_record(&mut self) -> Result<(), Fault> {
+        let Some(c) = self.phone.state.conversation else {
+            tracing::warn!("a conversation step with no conversation");
+            return Ok(());
+        };
+        let buffer = i32::from(c.buffer);
+        match self.record_head(buffer, c.at)? {
+            [Some(0x10), Some(0x37), Some(kind)] => match kind {
+                // `Phone(11)`: back to the home screen, the conversation over.
+                0x0B => {
+                    self.set_engine_flag(engine::TEXT_SHOWN, false);
+                    self.leave_members();
+                    self.phone.state.conversation = None;
+                    self.globals[engine::SW_MODE] = engine::HOME;
+                    self.globals[engine::SW_CONVERSATION] = 0;
+                }
+                // `Phone(12)`: new replies.
+                0x0C => {
+                    self.set_engine_flag(engine::TEXT_SHOWN, false);
+                    self.read_replies()?;
+                }
+                0x0D | 0x0E => self.globals[engine::SW_CONVERSATION] = engine::BROKEN,
+                // `Phone(15, sender, kind, content)`: a message.
+                0x0F => {
+                    let (sender, end) = self.eval_in(None, buffer, c.at + 3)?;
+                    let (kind, end) = self.eval_in(None, buffer, end)?;
+                    let (content, end) = self.eval_in(None, buffer, end)?;
+                    if let Some(c) = &mut self.phone.state.conversation {
+                        c.at = end;
+                    }
+                    self.phone_message(sender, kind, content);
+                    self.set_engine_flag(engine::NEW_MESSAGE, false);
+                    self.globals[engine::SW_CONVERSATION] = engine::PLAYING;
+                    self.set_engine_flag(engine::TEXT_SHOWN, true);
+                }
+                // 0x476E6B: any other type stays where it is, the conversation stuck.
+                _ => {}
+            },
+            // `SetFlag` and `ResetFlag` (00:12, 00:13); the game's 10000 and 10001 types of
+            // the same are past a byte's range.
+            [Some(0x00), Some(op @ (0x12 | 0x13)), _] => {
+                let (flag, end) = self.eval_in(None, buffer, c.at + 2)?;
+                if let Some(c) = &mut self.phone.state.conversation {
+                    c.at = end;
+                }
+                self.set_flag(flag, op == 0x12)?;
+            }
+            _ => self.globals[engine::SW_CONVERSATION] = engine::BROKEN,
+        }
+        Ok(())
+    }
+
+    /// The reply the screen points at (0x476D16, `$W[6656]` 1 or 2): a text reply shows in
+    /// the input box (0x4772A0), and the host counts its lines into `$W[6650]` and
+    /// `$W[6651]`.
+    ///
+    /// # Errors
+    /// No conversation offers reply `k` now.
+    pub fn phone_select_reply(&mut self, k: usize) -> Result<(), Fault> {
+        let c = self.offered_reply(k)?;
+        // Lossless: below MAX_REPLIES.
+        c.selected = k as u8;
+        let (mode, text) = (c.mode, c.replies[k].text);
+        if mode == 0 {
+            self.phone.state.typing = Typing::Text(text);
+        }
+        Ok(())
+    }
+
+    /// The player sends reply `k` (0x476BC1): it joins the messages, and the records at
+    /// its label play one by one through [`Vm::phone_conversation_step`]. The host measures
+    /// the new message, and the screen unlocks its achievement (0x1A) itself.
+    ///
+    /// # Errors
+    /// No conversation offers reply `k` now, or its label is not in the script.
+    pub fn phone_pick_reply(&mut self, k: usize) -> Result<(), Fault> {
+        let c = self.offered_reply(k)?;
+        // Lossless: below MAX_REPLIES.
+        c.selected = k as u8;
+        let (buffer, sender, mode, reply) = (c.buffer, c.sender, c.mode, c.replies[k]);
+        let at = self
+            .script(i32::from(buffer))?
+            .label(reply.label)
+            .ok_or(Fault::BadLabel(reply.label))?;
+        self.set_engine_flag(engine::CONVERSATION[0], false);
+        self.phone.state.typing = Typing::Empty;
+        for w in engine::SW_LINES {
+            self.globals[w] = 0;
+        }
+        self.phone_message(sender, mode, reply.text);
+        self.set_engine_flag(engine::NEW_MESSAGE, false);
+        self.globals[engine::SW_CONVERSATION] = engine::PLAYING;
+        self.set_engine_flag(engine::TEXT_SHOWN, true);
+        if let Some(c) = &mut self.phone.state.conversation {
+            c.at = at;
+        }
+        Ok(())
+    }
+
+    /// The conversation offering reply `k`, while its replies wait.
+    fn offered_reply(&mut self, k: usize) -> Result<&mut Conversation, Fault> {
+        let waiting = matches!(self.globals[engine::SW_CONVERSATION], 1 | 2);
+        self.phone
+            .state
+            .conversation
+            .as_mut()
+            .filter(|c| waiting && k < usize::from(c.reply_count))
+            .ok_or(Fault::OutOfRange {
+                what: "phone reply",
+                // Only the error's text: a reply number past i32 reads as the largest.
+                index: i32::try_from(k).unwrap_or(i32::MAX),
+            })
+    }
+
+    /// RINE's reply screen once a reply was sent (0x472010), each frame: `$W[6656]` 3 plays
+    /// the next record when the player accepts (A or a click, 0x476D50); 99 adds the
+    /// message that the conversation broke off, then 100 ends it when the player accepts.
+    /// While the replies wait (1 and 2), see [`Vm::phone_pick_reply`]. The host measures
+    /// the messages added.
+    ///
+    /// # Errors
+    /// A record's expression or flag is out of range.
+    pub fn phone_conversation_step(&mut self, accept: bool) -> Result<(), Fault> {
+        match self.globals[engine::SW_CONVERSATION] {
+            engine::PLAYING if accept => self.next_record()?,
+            engine::BROKEN => {
+                self.phone_message(self.phone.state.me, 0, 0);
+                self.set_engine_flag(engine::NEW_MESSAGE, false);
+                self.globals[engine::SW_CONVERSATION] = engine::BROKEN_SHOWN;
+            }
+            engine::BROKEN_SHOWN if accept => self.end_conversation(),
+            _ => {}
+        }
+        Ok(())
     }
 }
+
+/// `Phone(99)`: a record that stops the reading.
+const STOP: u8 = 0x63;
 
 use crate::vars;

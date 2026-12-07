@@ -250,6 +250,8 @@ impl Vm {
                 self.saves.read_slot(kind, slot_index(slot)?);
             }
             self.load_memory();
+            // 0x47974F, once the flags and words are back: they take the phone's.
+            self.reload_conversation()?;
         } else {
             self.load_thread()?;
         }

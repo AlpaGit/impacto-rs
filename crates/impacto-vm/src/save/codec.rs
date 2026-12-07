@@ -9,8 +9,8 @@
 use super::SaveError;
 
 /// Version of every blob this code writes; it reads only this one. 2: entries carry the
-/// phone.
-pub(super) const VERSION: u8 = 2;
+/// phone; 3: its input box, and of the conversation only where it starts.
+pub(super) const VERSION: u8 = 3;
 
 /// Appends to the raw payload.
 pub(super) struct Writer<'a> {

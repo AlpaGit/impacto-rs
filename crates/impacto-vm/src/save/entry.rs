@@ -4,8 +4,7 @@
 use super::codec::{self, Reader, Writer};
 use super::{SaveError, SaveTime, SlotInfo, SlotStatus};
 use crate::phone::{
-    Conversation, MAX_MEMBERS, MAX_MESSAGES, MAX_REPLIES, Member, Message, MessageKind, PhoneState,
-    Reply,
+    Conversation, MAX_MEMBERS, MAX_MESSAGES, Member, Message, MessageKind, PhoneState, Typing,
 };
 
 /// Flags 400 to 799 (entry +0x80) and 2400 to 3199 (+0xB2), as flag bytes.
@@ -95,7 +94,7 @@ const HEADER: usize = 20;
 /// Bound of an unpacked entry: every word at its longest varint, the phone's messages too.
 const MAX_RAW: usize = 150
     + 5 * (3600 + 42 + 3 * 101)
-    + 5 * (2 + 2 * MAX_MEMBERS + MAX_MESSAGES * (5 + 2 * MAX_MEMBERS) + 8 + 2 * MAX_REPLIES);
+    + 5 * (3 + 2 * MAX_MEMBERS + MAX_MESSAGES * (5 + 2 * MAX_MEMBERS) + 5);
 
 /// Offset of the lock byte in a blob: after the magic, the version and 15 header bytes.
 const LOCK_AT: usize = 5 + 15;
@@ -281,19 +280,22 @@ fn write_phone(w: &mut Writer, p: &PhoneState) {
         w.int(m.content);
         write_members(w, &m.members[..usize::from(m.member_count)]);
     }
+    match p.typing {
+        Typing::Empty => w.uint(0),
+        Typing::Text(text) => {
+            w.uint(1);
+            w.int(text);
+        }
+        Typing::Stamps => w.uint(2),
+    }
+    // Where `Phone(10)` was, as the game keeps it (0x475ED0): a load reads the replies
+    // again from there.
     match &p.conversation {
         None => w.uint(0),
         Some(c) => {
             w.uint(1);
             w.uint(u32::from(c.buffer));
             w.uint(u32::from(c.label));
-            w.int(c.sender);
-            w.int(c.mode);
-            w.uint(u32::from(c.reply_count));
-            for reply in &c.replies[..usize::from(c.reply_count)] {
-                w.int(reply.text);
-                w.uint(u32::from(reply.label));
-            }
         }
     }
 }
@@ -329,29 +331,19 @@ fn read_phone(r: &mut Reader, p: &mut PhoneState) -> Result<(), SaveError> {
             member_count,
         });
     }
+    p.typing = match r.uint()? {
+        0 => Typing::Empty,
+        1 => Typing::Text(r.int()?),
+        2 => Typing::Stamps,
+        _ => return Err(SaveError::Corrupt),
+    };
     p.conversation = match r.uint()? {
         0 => None,
-        1 => {
-            let mut c = Conversation {
-                buffer: small(r.uint()?)?,
-                label: word(r.uint()?)?,
-                sender: r.int()?,
-                mode: r.int()?,
-                ..Conversation::default()
-            };
-            c.reply_count = small(r.uint()?)?;
-            let replies = c
-                .replies
-                .get_mut(..usize::from(c.reply_count))
-                .ok_or(SaveError::Corrupt)?;
-            for reply in replies {
-                *reply = Reply {
-                    text: r.int()?,
-                    label: word(r.uint()?)?,
-                };
-            }
-            Some(c)
-        }
+        1 => Some(Conversation {
+            buffer: small(r.uint()?)?,
+            label: word(r.uint()?)?,
+            ..Conversation::default()
+        }),
         _ => return Err(SaveError::Corrupt),
     };
     Ok(())
