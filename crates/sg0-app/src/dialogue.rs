@@ -275,7 +275,7 @@ impl Dialogue {
             let quad = Quad::rect(WINDOW_DST, uv(WINDOW_SRC), [255; 4]);
             let level = (opacity as i32 * WINDOW_LEVEL) >> 8;
             let fade = Fade::new(level, WINDOW_RANGE, false);
-            batch.push_masked(texture, texture, quad, uv(WINDOW_MASK), fade);
+            batch.push_masked(texture, Blend::Masked(texture), quad, uv(WINDOW_MASK), fade);
             let alpha = opacity_u8(opacity);
             if !self.name.is_empty() {
                 let half = (self.name_units + 16) / 2;

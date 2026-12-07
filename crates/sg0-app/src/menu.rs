@@ -28,6 +28,8 @@ enum Slot {
     /// The scripts put `file` of an archive here; read on first use.
     Assigned(Archive, FileId),
     Loading(Archive, FileId),
+    /// A draw list renders into this slot; the app creates the target after the frame.
+    TargetWanted,
     Ready {
         texture: TextureId,
         width: u32,
@@ -74,12 +76,15 @@ impl Surfaces {
         old
     }
 
+    /// A slot whose render target a draw list asked for, to create with
+    /// [`crate::render::Renderer::create_target`] and give with [`Self::set_target`].
+    pub fn wanted_target(&self) -> Option<Surface> {
+        let i = self.slots.iter().position(|s| *s == Slot::TargetWanted)?;
+        // INVARIANT: SLOTS fits in u16.
+        Some(Surface(i as u16))
+    }
+
     /// A render target took this slot (see [`crate::render::Renderer::create_target`]).
-    // TEMP: used once the app draws sg0-menus (waits for: the VM/menus native-step contract)
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "drawn once sg0-menus is wired into the app")
-    )]
     pub fn set_target(&mut self, surface: Surface, texture: TextureId) {
         if let Some(slot) = self.slots.get_mut(usize::from(surface.0)) {
             let (width, height) = TARGET_SIZE;
@@ -112,7 +117,7 @@ impl Surfaces {
                 request(Request::Sheet(archive, file, blocks));
                 None
             }
-            Slot::Empty | Slot::Loading(..) => None,
+            Slot::Empty | Slot::Loading(..) | Slot::TargetWanted => None,
         }
     }
 
@@ -151,6 +156,12 @@ impl Surfaces {
         }
     }
 
+    fn want_target(&mut self, surface: Surface) {
+        if let Some(slot @ Slot::Empty) = self.slots.get_mut(usize::from(surface.0)) {
+            *slot = Slot::TargetWanted;
+        }
+    }
+
     fn slot_mut(&mut self, surface: i32) -> Option<&mut Slot> {
         usize::try_from(surface)
             .ok()
@@ -176,17 +187,26 @@ pub struct Painter<'a, R> {
     pub white_uv: [f32; 4],
 }
 
-// TEMP: used once the app draws sg0-menus (waits for: the VM/menus native-step contract)
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "drawn once sg0-menus is wired into the app")
-)]
 impl<R: FnMut(Request)> Painter<'_, R> {
     /// Adds the commands of `list` to `batch`. A command whose texture is not there yet is
     /// left out this frame.
+    /// A target that does not exist yet is asked for ([`Surfaces::wanted_target`]); what
+    /// is drawn into it is left out until then.
     pub fn draw(&mut self, list: &DrawList, batch: &mut QuadBatch) {
+        let mut skip = false;
         for cmd in list.cmds() {
-            self.command(cmd, batch);
+            match *cmd {
+                DrawCmd::BeginTarget { target, clear } => match self.texture(target) {
+                    Some((texture, ..)) => batch.begin_target(texture, Some(clear)),
+                    None => {
+                        self.surfaces.want_target(target);
+                        skip = true;
+                    }
+                },
+                DrawCmd::EndTarget if skip => skip = false,
+                _ if skip => {}
+                _ => self.command(cmd, batch),
+            }
         }
     }
 
@@ -244,7 +264,7 @@ impl<R: FnMut(Request)> Painter<'_, R> {
                 color,
                 level,
                 range,
-                blend: _,
+                blend,
             } => {
                 let (Some((texture, w, h)), Some((mask, mw, mh))) =
                     (self.texture(surface), self.texture(mask))
@@ -254,9 +274,17 @@ impl<R: FnMut(Request)> Painter<'_, R> {
                 let [x, y] = dst;
                 let quad = Quad::rect([x, y, src.w, src.h], uv(src, w, h), rgba(color, 1.0));
                 let mask_uv = uv(Rect::new(mask_at[0], mask_at[1], src.w, src.h), mw, mh);
-                // TEMP: an additive masked draw (none of the ported menus asks for one yet)
-                // (waits for: a menu that uses it, to check against Game.exe 0x44C0B0).
-                batch.push_masked(texture, mask, quad, mask_uv, Fade::new(level, range, false));
+                let blend = match blend {
+                    MenuBlend::Alpha => Blend::Masked(mask),
+                    MenuBlend::Add => Blend::MaskedAdd(mask),
+                };
+                batch.push_masked(
+                    texture,
+                    blend,
+                    quad,
+                    mask_uv,
+                    Fade::new(level, range, false),
+                );
             }
             DrawCmd::Faded {
                 surface,
@@ -278,7 +306,13 @@ impl<R: FnMut(Request)> Painter<'_, R> {
                     scale: 1.0,
                     offset: 0.0,
                 };
-                batch.push_masked(texture, mask, quad, uv(mask_src, mw, mh), fade);
+                batch.push_masked(
+                    texture,
+                    Blend::Masked(mask),
+                    quad,
+                    uv(mask_src, mw, mh),
+                    fade,
+                );
             }
             // TEMP: draw it as `Game.exe` 0x46F630 does, a 9 x 16 grid of cells between its
             // corners, each cell two triangles (waits for: the phone drawn by the app, to
@@ -288,11 +322,8 @@ impl<R: FnMut(Request)> Painter<'_, R> {
                 let quad = Quad::rect(rect(dst), self.white_uv, rgba(color, opacity(alpha)));
                 batch.push(self.white, Blend::Alpha, quad);
             }
-            DrawCmd::BeginTarget { target, clear } => {
-                if let Some((texture, ..)) = self.texture(target) {
-                    batch.begin_target(texture, Some(clear));
-                }
-            }
+            // Handled by `draw`.
+            DrawCmd::BeginTarget { .. } => {}
             DrawCmd::EndTarget => batch.end_target(),
         }
     }

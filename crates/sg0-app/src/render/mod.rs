@@ -95,7 +95,7 @@ pub struct Renderer {
     device: wgpu::Device,
     queue: wgpu::Queue,
     /// One pipeline per [`Blend`] mode, in [`Self::pipeline`]'s order.
-    pipelines: [wgpu::RenderPipeline; 8],
+    pipelines: [wgpu::RenderPipeline; 9],
     bind_layout: wgpu::BindGroupLayout,
     /// [`TexInfo`] for premultiplied textures, then for straight ones; shared by every bind
     /// group.
@@ -302,6 +302,7 @@ impl Renderer {
             pipeline(premultiplied, "fs_invert", false),
             pipeline(premultiplied, "fs_masked", true),
             pipeline(additive, "fs_main", false),
+            pipeline(additive, "fs_masked", true),
         ];
         let sampler = |filter| {
             device.create_sampler(&wgpu::SamplerDescriptor {
@@ -346,6 +347,7 @@ impl Renderer {
             Blend::Invert => 5,
             Blend::Masked(_) => 6,
             Blend::Add => 7,
+            Blend::MaskedAdd(_) => 8,
         }
     }
 
@@ -522,8 +524,6 @@ impl Renderer {
     }
 
     /// A texture to draw into (see [`QuadBatch::begin_target`]), then to draw with.
-    // TEMP: used once the app draws sg0-menus (waits for: the VM/menus native-step contract)
-    #[expect(dead_code, reason = "drawn once sg0-menus is wired into the app")]
     pub fn create_target(&mut self, width: u32, height: u32) -> TextureId {
         let texture = self.device.create_texture(&wgpu::TextureDescriptor {
             label: Some("target"),
@@ -700,12 +700,12 @@ impl Renderer {
                     bound = Some(pipeline);
                 }
                 render.set_bind_group(0, self.bind_group(draw.texture), &[]);
-                let instances = match draw.blend {
-                    Blend::Masked(mask) => {
+                let instances = match draw.blend.mask() {
+                    Some(mask) => {
                         render.set_bind_group(1, self.bind_group(mask), &[]);
                         &self.masked
                     }
-                    _ => &self.instances,
+                    None => &self.instances,
                 };
                 render.set_vertex_buffer(0, instances.slice(draw.first, draw.count));
                 render.draw(0..4, 0..draw.count);

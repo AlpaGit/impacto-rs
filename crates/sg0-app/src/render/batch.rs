@@ -122,9 +122,22 @@ pub enum Blend {
     Invert,
     /// Through a mask texture: the quads of [`QuadBatch::masked`].
     Masked(TextureId),
+    /// Through a mask texture and added to what is under it (`Game.exe`'s blend mode 2 with
+    /// 0x44C0B0: the menus' emblems).
+    MaskedAdd(TextureId),
     /// Added to what is under it, scaled by its alpha (`Game.exe`'s blend mode 2: the
     /// menus' emblems and glowing buttons).
     Add,
+}
+
+impl Blend {
+    /// The mask of the masked modes, whose quads are in [`QuadBatch::masked`].
+    pub fn mask(self) -> Option<TextureId> {
+        match self {
+            Self::Masked(mask) | Self::MaskedAdd(mask) => Some(mask),
+            _ => None,
+        }
+    }
 }
 
 /// Consecutive quads sharing one texture and blend mode: one draw call. `first` indexes
@@ -232,10 +245,10 @@ impl QuadBatch {
     /// texture and blend mode.
     ///
     /// # Panics
-    /// With [`Blend::Masked`], which [`Self::push_masked`] takes.
+    /// With a masked mode, which [`Self::push_masked`] takes.
     pub fn push(&mut self, texture: TextureId, blend: Blend, quad: Quad) {
         assert!(
-            !matches!(blend, Blend::Masked(_)),
+            blend.mask().is_none(),
             "masked quads go through push_masked"
         );
         // INVARIANT: a frame never holds 4 billion quads, the GPU could not draw them anyway.
@@ -245,14 +258,18 @@ impl QuadBatch {
     }
 
     /// Adds a quad drawn through `mask`, sampled at `mask_uv`, with `fade`.
+    ///
+    /// # Panics
+    /// With a mode that is not masked ([`Blend::mask`]).
     pub fn push_masked(
         &mut self,
         texture: TextureId,
-        mask: TextureId,
+        blend: Blend,
         quad: Quad,
         mask_uv: [f32; 4],
         fade: Fade,
     ) {
+        assert!(blend.mask().is_some(), "push_masked takes a masked mode");
         // INVARIANT: as in `push`.
         let index = self.masked.len() as u32;
         self.masked.push(MaskedQuad {
@@ -260,7 +277,7 @@ impl QuadBatch {
             mask_uv,
             fade: [fade.scale, fade.offset],
         });
-        self.join(texture, Blend::Masked(mask), index);
+        self.join(texture, blend, index);
     }
 
     fn join(&mut self, texture: TextureId, blend: Blend, index: u32) {
@@ -288,11 +305,8 @@ impl QuadBatch {
         &self.masked
     }
 
-    // TEMP: used once the app draws sg0-menus (waits for: the VM/menus native-step contract)
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "drawn once sg0-menus is wired into the app")
-    )]
+    /// Every draw of the frame; the renderer reads them pass by pass.
+    #[cfg(test)]
     pub fn draws(&self) -> &[Draw] {
         &self.draws
     }
@@ -339,8 +353,8 @@ mod tests {
         let fade = Fade::new(100, 16, false);
         let mut batch = QuadBatch::with_capacity(4);
         batch.push(a, Blend::Alpha, quad(0.0));
-        batch.push_masked(a, m, quad(1.0), [0.0; 4], fade);
-        batch.push_masked(a, m, quad(2.0), [0.0; 4], fade);
+        batch.push_masked(a, Blend::Masked(m), quad(1.0), [0.0; 4], fade);
+        batch.push_masked(a, Blend::Masked(m), quad(2.0), [0.0; 4], fade);
         batch.push(a, Blend::Alpha, quad(3.0));
         let draws: Vec<(Blend, u32, u32)> = batch
             .draws()

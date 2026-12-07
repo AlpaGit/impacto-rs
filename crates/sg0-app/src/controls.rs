@@ -174,12 +174,6 @@ pub struct Controls {
 pub struct Frame {
     pub held: u32,
     pub pressed: u32,
-    // TEMP: read by the menus' native steps (waits for: `Native::Default` in the VM, so
-    // that the screens not ported yet keep the VM's stand-ins)
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the menus are not wired in yet")
-    )]
     pub menu: MenuInput,
 }
 

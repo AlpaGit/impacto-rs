@@ -30,7 +30,9 @@ commenté dans le code (« impacto fait X ; le jeu fait Y, vérifié sur … »)
   Les effets reprennent les shaders du jeu (`shader.mpk`) : fondu par masque, monochrome,
   inversion. Les personnages suivent `Game.exe` (8 emplacements, couches 0 à 100, ordre des
   états du `.lay`, rotations et échelle de 0x43D920) et non impacto ; les masques de
-  `mask.mpk` se chargent au premier fondu qui les utilise.
+  `mask.mpk` se chargent au premier fondu qui les utilise. L'image suit la liste de dessin
+  des threads comme `Game.exe` (0x48BE50) ; les cibles de rendu des menus (8 Mo chacune) sont
+  créées la première fois qu'un menu dessine dedans, et non toutes au démarrage.
 - **Paquet web** : les entrées qui se compressent bien (scripts, DDS) ont une copie gzip que
   le serveur envoie telle quelle ; les fichiers de démarrage passent de 29 à 6 Mo, et le
   démarrage à 40 ms et 50 Mbit/s de 6,5 à 3,3 s.
@@ -139,7 +141,9 @@ sg0 verify  <USRDIR>                           # décompresse tout et vérifie l
    Menus (`sg0-menus`) : écran titre, menu système, boîtes de message, sauvegarde,
    chargement, options, historique, TIPS, liste des fins et bonus (galerie CG, musiques,
    vidéos) faits ;
-   téléphone en cours (combinés, accueil, contacts, messages RINE, options : fonds d'écran et sonneries). `cargo run --release -p sg0-menus
+   téléphone en cours (combinés, accueil, contacts, messages RINE, options : fonds d'écran et sonneries). Branchés dans `sg0-app` (le jeu démarre sur le
+   vrai écran titre, au clavier, à la souris ou au doigt) : écran titre ; les autres suivent un
+   par un. `cargo run --release -p sg0-menus
    --example shots -- <USRDIR> <dossier>` les dessine en PNG sans fenêtre.
 7. **Android** : APK arm64 (`cargo-ndk`), commandes tactiles, données dans le stockage de l'appli.
 8. **Vidéos** : conversion des `.bk2` en MP4 (H.264, AAC) faite, avec le décodeur du jeu ;

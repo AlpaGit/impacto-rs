@@ -12,8 +12,10 @@ use crate::chara::Sprite;
 use crate::controls::{Action, Button, Controls};
 use crate::font::{self, Font, Sheet};
 use crate::layout;
+use crate::menu;
 use crate::render::{Filter, QuadBatch, Renderer};
 use crate::scene::Scene;
+use crate::screens::Screens;
 use crate::sound::Sound;
 use crate::text;
 
@@ -71,6 +73,7 @@ struct Startup {
 struct Running<L> {
     scene: Scene<L>,
     vm: Vm,
+    screens: Screens,
 }
 
 enum State<L> {
@@ -204,14 +207,20 @@ impl<L: Loader> App<L> {
     /// Returns whether the screen changed.
     pub fn tick(&mut self, frames: u32) -> bool {
         if let Some(State::Running(game)) = &mut self.state {
-            let Running { scene, vm } = &mut **game;
+            let Running { scene, vm, screens } = &mut **game;
             for _ in 0..frames.min(MAX_CATCH_UP) {
                 let mut input = std::mem::take(&mut scene.next);
                 let pad = self.controls.frame();
                 input.held |= pad.held;
                 input.pressed |= pad.pressed;
                 input.skip |= self.controls.held(Action::SKIP);
-                let result = vm.frame(&input, &mut self.scripts, &mut |event| scene.handle(event));
+                screens.set_input(pad.menu);
+                let result = vm.frame_with(
+                    &input,
+                    &mut self.scripts,
+                    &mut |event| scene.handle(event),
+                    screens,
+                );
                 for texture in scene.freed.drain(..) {
                     self.renderer.remove(texture);
                 }
@@ -224,6 +233,11 @@ impl<L: Loader> App<L> {
                     return true;
                 }
                 self.dirty |= scene.follow(vm);
+                // The menus animate every frame they are drawn.
+                if scene.draws_menus() {
+                    screens.draw(vm);
+                    self.dirty = true;
+                }
             }
         }
         self.redraw_needed()
@@ -498,7 +512,11 @@ impl<L: Loader> App<L> {
                             scene.loader.request(Request::Bytes(Archive::SYSTEM, id));
                             scene.pending += 1;
                         }
-                        State::Running(Box::new(Running { scene, vm }))
+                        State::Running(Box::new(Running {
+                            scene,
+                            vm,
+                            screens: Screens::default(),
+                        }))
                     }
                     Err(error) => State::Message(format!("Erreur de script : {error}")),
                 }
@@ -564,7 +582,16 @@ impl<L: Loader> App<L> {
         self.batch.clear();
         let blocks = self.renderer.supports_bc();
         if let Some(State::Running(game)) = &mut self.state {
-            game.scene.compose(&mut self.batch, blocks);
+            let scene = &mut game.scene;
+            scene.compose(&mut self.batch, blocks, game.screens.list());
+            // Render targets the menus drew into for the first time, there from the next
+            // frame on.
+            while let Some(surface) = scene.surfaces.wanted_target() {
+                let (width, height) = menu::TARGET_SIZE;
+                let target = self.renderer.create_target(width, height);
+                scene.surfaces.set_target(surface, target);
+                self.dirty = true;
+            }
             return;
         }
         match &self.state {

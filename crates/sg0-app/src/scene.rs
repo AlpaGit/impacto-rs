@@ -3,14 +3,15 @@
 //! Layout comes from the game itself: the ADV text mode is the table `SetMesModeFormat(0,
 //! label 96)` of `_system.scx` gives, in 1280x720 units (scaled here to 1920x1080).
 
-use impacto_vm::{Input, MoviePosition, Text, Vm, VmEvent, pad, vars};
+use impacto_vm::{DrawItem, Input, MAX_THREADS, MoviePosition, Text, Vm, VmEvent, pad, vars};
+use sg0_menus::DrawList;
 
 use crate::assets::{Archive, FileId, Loader, Request};
 use crate::chara::{self, Character, Loading, Params, Sprite};
 use crate::dialogue::{self, Dialogue, TEXT};
 use crate::font::{Font, Placed};
 use crate::layout::{DESIGN_HEIGHT, DESIGN_WIDTH};
-use crate::menu::Surfaces;
+use crate::menu::{Painter, Surfaces};
 use crate::render::{Blend, Fade, Quad, QuadBatch, TextureId};
 use crate::sound::Sound;
 use crate::text;
@@ -97,6 +98,14 @@ pub struct Scene<L> {
     /// The texture slots the scripts load pictures into (`LoadPic`), for the menus.
     pub surfaces: Surfaces,
     dialogue: Dialogue,
+    /// The threads the frame draws, in order, and how many ([`Vm::draw_list`]).
+    draws: [DrawItem; MAX_THREADS],
+    draw_count: usize,
+    /// Flag 1264 hides the scene's layers (`Game.exe` 0x48BE50).
+    layers_hidden: bool,
+    /// `$W[3318]`: opacity of the fills of draw type 3, 0 to 256; at 256 the layers under
+    /// them are not drawn.
+    fill_alpha: i32,
     choices: Vec<Choice>,
     selected: usize,
     /// The VM waits for a click without a line (a system message).
@@ -122,6 +131,10 @@ impl<L: Loader> Scene<L> {
             sound,
             surfaces: Surfaces::default(),
             dialogue: Dialogue::default(),
+            draws: [DrawItem::default(); MAX_THREADS],
+            draw_count: 0,
+            layers_hidden: false,
+            fill_alpha: 0,
             choices: Vec::new(),
             selected: 0,
             message_waits: false,
@@ -162,14 +175,6 @@ impl<L: Loader> Scene<L> {
                     self.message_waits = true;
                 } else {
                     self.offer(choices);
-                }
-            }
-            // The title screen is not drawn yet: start a new game at once.
-            VmEvent::TitleMenu { mode } => {
-                if mode == vars::TITLE_PRESS_TO_START {
-                    self.next.pressed |= pad::A;
-                } else if mode == vars::TITLE_MAIN {
-                    self.next.answer = Some(0);
                 }
             }
             // Movies do not play yet: report each one as over.
@@ -394,7 +399,24 @@ impl<L: Loader> Scene<L> {
             character.params = params;
         }
         changed |= self.dialogue.frame(vm);
+
+        let mut draws = [DrawItem::default(); MAX_THREADS];
+        let list = vm.draw_list(&mut draws);
+        let layers_hidden = vm.flag(SF_LAYERS_HIDDEN).unwrap_or(false);
+        let fill_alpha = vm.global(SW_FILL_ALPHA).unwrap_or(0);
+        changed |= list != &self.draws[..self.draw_count]
+            || (layers_hidden, fill_alpha) != (self.layers_hidden, self.fill_alpha);
+        self.draw_count = list.len();
+        self.draws[..list.len()].copy_from_slice(list);
+        (self.layers_hidden, self.fill_alpha) = (layers_hidden, fill_alpha);
         changed
+    }
+
+    /// A thread of the frame draws the menus (draw type 10).
+    pub fn draws_menus(&self) -> bool {
+        self.draws[..self.draw_count]
+            .iter()
+            .any(|item| item.kind == DRAW_MENUS)
     }
 
     /// Starts loading mask `id` unless it is there or on its way.
@@ -467,7 +489,46 @@ impl<L: Loader> Scene<L> {
     }
 
     /// Draws the scene; `blocks`: sheets may load as BC blocks.
-    pub fn compose(&mut self, batch: &mut QuadBatch, blocks: bool) {
+    /// What each drawn thread shows, in the draw list's order (`Game.exe` 0x48BE50); the
+    /// menus drew `menus` this frame.
+    pub fn compose(&mut self, batch: &mut QuadBatch, blocks: bool, menus: &DrawList) {
+        for i in 0..self.draw_count {
+            let item = self.draws[i];
+            match item.kind {
+                DRAW_WINDOW => self.compose_window(batch, blocks),
+                DRAW_SCENE if !self.layers_hidden && self.fill_alpha != 256 => {
+                    self.compose_layers(batch);
+                }
+                DRAW_SCENE => {}
+                DRAW_FILL => {
+                    let [_, r, g, b] = item.colour.to_be_bytes();
+                    let alpha = self.fill_alpha.clamp(0, 255) as u8;
+                    let full = [0.0, 0.0, DESIGN_WIDTH as f32, DESIGN_HEIGHT as f32];
+                    self.debug.rect(batch, full, [r, g, b, alpha]);
+                }
+                DRAW_MENUS => {
+                    let (loader, pending) = (&mut self.loader, &mut self.pending);
+                    let mut painter = Painter {
+                        surfaces: &mut self.surfaces,
+                        blocks,
+                        request: |request| {
+                            *pending += 1;
+                            loader.request(request);
+                        },
+                        white: self.debug.texture,
+                        white_uv: self.debug.white_uv(),
+                    };
+                    painter.draw(menus, batch);
+                }
+                // TEMP: message pages (4), 0x48ADB0 (6), system messages (11), 0x4514F0 (21),
+                // 0x448E00 (30), 0x430690 (31) (waits for: each of those screens ported)
+                _ => {}
+            }
+        }
+    }
+
+    /// Backgrounds and characters of draw type 1 (`Game.exe` 0x43F790).
+    fn compose_layers(&mut self, batch: &mut QuadBatch) {
         // Backgrounds then characters, each slot at `PRI` then `PRI2`, layer by layer; at
         // most 26 entries, sorted without allocating.
         let mut items = [(i32::MAX, Item::Background(0), 0u8); 2 * (LAYERS + chara::SLOTS)];
@@ -498,6 +559,10 @@ impl<L: Loader> Scene<L> {
                 Item::Character(slot) => self.characters[slot].compose(batch),
             }
         }
+    }
+
+    /// The message window of draw type 0, and the choices offered.
+    fn compose_window(&mut self, batch: &mut QuadBatch, blocks: bool) {
         if self.dialogue.visible() {
             let (loader, pending) = (&mut self.loader, &mut self.pending);
             let sheet = dialogue::sheet(&mut self.surfaces, blocks, &mut |request| {
@@ -552,11 +617,11 @@ impl<L: Loader> Scene<L> {
                 // The mask covers the screen (`Game.exe` 0x44C580 maps the picture's part
                 // shown, here all of it, onto the whole mask).
                 let quad = Quad::rect(full, uv, [255, 255, 255, alpha]);
-                batch.push_masked(texture, mask, quad, uv, fade);
+                batch.push_masked(texture, Blend::Masked(mask), quad, uv, fade);
             }
             (Picture::Color([r, g, b]), Some((mask, fade))) => {
                 let quad = Quad::rect(full, self.debug.white_uv(), [r, g, b, alpha]);
-                batch.push_masked(self.debug.texture, mask, quad, uv, fade);
+                batch.push_masked(self.debug.texture, Blend::Masked(mask), quad, uv, fade);
             }
             (
                 Picture::Texture {
@@ -615,6 +680,17 @@ const SW_BG1ALPHA_OFS: usize = 2408;
 const SW_BG_OFS_STRUCT: usize = 10;
 /// Flag of layer 0's visibility, `SF_BG1DISP`.
 const SF_BG1DISP: usize = 2400;
+/// Draw types of the threads (`Game.exe` 0x48BE50): the message window, the scene's
+/// layers, a fill of the thread's colour, the title and system menus.
+const DRAW_WINDOW: i32 = 0;
+const DRAW_SCENE: i32 = 1;
+const DRAW_FILL: i32 = 3;
+const DRAW_MENUS: i32 = 10;
+/// Hides the scene's layers (`Game.exe` 0x48BE50); our name.
+const SF_LAYERS_HIDDEN: usize = 1264;
+/// Opacity of the fills of draw type 3 (`Game.exe` 0x48BE50); our name.
+const SW_FILL_ALPHA: usize = 3318;
+
 /// Hides layer 0 while set (`Game.exe` 0x43F790 skips the layer); our name.
 const SF_BG1HIDE: usize = 1270;
 /// Fade types that draw through a mask of `mask.mpk`, `sh002ttlv_ps.cg` and its inverse.

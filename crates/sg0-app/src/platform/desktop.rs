@@ -18,7 +18,8 @@ use crate::assets::thread::ThreadLoader;
 use crate::render;
 
 const USAGE: &str = "usage:
-  sg0-app <USRDIR> [--capture <out.png> [--size <W>x<H>] [--next <N>] [--frames <F>] [--wav <out.wav>]]
+  sg0-app <USRDIR> [--capture <out.png> [--size <W>x<H>] [--next <N>] [--frames <F>]
+                   [--keys <FRAME>:<CODE>,...] [--wav <out.wav>]]
   sg0-app pack <USRDIR> <OUT-DIR> [ARCHIVE...]   (web pack, see WEBPACK.md)";
 
 /// Ten minutes of game time.
@@ -35,7 +36,13 @@ struct Capture {
     frames: Option<u32>,
     /// Also mix the sound of every frame played into this WAV file.
     wav: Option<PathBuf>,
+    /// Keys pressed at given frames (W3C codes, held for [`KEY_FRAMES`]): the title and the
+    /// menus are played this way.
+    keys: Vec<(u32, String)>,
 }
+
+/// Frames a key of `--keys` stays down.
+const KEY_FRAMES: u32 = 2;
 
 /// Entry point of the PC binary.
 ///
@@ -66,6 +73,7 @@ pub fn main() -> Result<()> {
                     next: 0,
                     frames: None,
                     wav: None,
+                    keys: Vec::new(),
                 });
             }
             Some("--size") => {
@@ -85,6 +93,14 @@ pub fn main() -> Result<()> {
             }
             Some("--wav") => {
                 capture.as_mut().context(USAGE)?.wav = Some(PathBuf::from(value()?));
+            }
+            Some("--keys") => {
+                let list = value()?.into_string().map_err(|_| anyhow::anyhow!(USAGE))?;
+                let keys = &mut capture.as_mut().context(USAGE)?.keys;
+                for key in list.split(',') {
+                    let (frame, code) = key.split_once(':').context(USAGE)?;
+                    keys.push((frame.parse().context(USAGE)?, code.to_owned()));
+                }
             }
             Some("--frames") => {
                 let n = value()?;
@@ -171,6 +187,13 @@ fn capture(usrdir: PathBuf, hint: String, capture: &Capture) -> Result<()> {
                 lines -= 1;
                 app.advance();
                 since_click = 0;
+            }
+        }
+        for (at, code) in &capture.keys {
+            if frames == *at {
+                app.key(code, true);
+            } else if frames == at + KEY_FRAMES {
+                app.key(code, false);
             }
         }
         app.tick(1);
