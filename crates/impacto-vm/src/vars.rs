@@ -107,7 +107,12 @@ pub const SF_CHA1DISP: usize = 2410;
 pub const SW_CHA1POSX: usize = 5100;
 pub const SW_CHA1SURF: usize = 3450;
 
+/// Per page: the line's mouths move (set when `Mes` shows a line, 0x47C5E7, cleared when
+/// it ends, 0x47CB28); the renderer animates character layer `s` from the page's voice
+/// while bit `s` of `SW_ANIME0CHANO + page` is set (0x43B540).
 pub const SF_CHAANIME: usize = 1213;
+/// Per page: the character operand of the line shown (0x47C2B5).
+pub const SW_ANIME0CHANO: usize = 2100;
 /// Also set while `ScriptLoad` or `LoadJump` reads a script (`Game.exe` 0x47FBDE).
 pub const SF_SYSTEMMENUDISABLE2: usize = 1222;
 pub const SF_TITLEEND: usize = 1241;

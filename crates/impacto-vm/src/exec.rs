@@ -374,26 +374,31 @@ impl Vm {
                 } else {
                     None
                 };
-                let mut character = self.eval(id, o.expr()?)?;
+                let operand = self.eval(id, o.expr()?)?;
                 let animation = if kind & 2 != 0 {
                     Some(self.eval(id, o.expr()?)?)
                 } else {
                     None
                 };
                 let line = o.string()?;
-                // impacto: "if (characterId == 32) characterId = 0".
-                if character == 32 {
-                    character = 0;
-                }
+                // impacto: "if (characterId == 32) characterId = 0", for the event; the game
+                // keeps the operand for its voice and mouths.
+                let character = if operand == 32 { 0 } else { operand };
                 let page = page_index(self.threads[id].words[word::PAGE])?;
                 let script_id = self.script_id_of(id)?;
                 let p = usize::from(page);
                 self.mes_save_point(p);
+                // `Game.exe` 0x47C2B5.
+                self.globals[vars::SW_ANIME0CHANO + p] = operand;
                 self.globals[vars::SW_LINEID + 2 * p] = i32::from(line);
                 self.globals[vars::SW_SCRIPTID + 2 * p] = script_id.0 as i32;
                 self.pages[p].waiting = true;
                 let read = self.line_read(script_id, line);
-                let voice = self.line_voice(page, character, voice, ctx);
+                let voice = self.line_voice(page, operand, voice, ctx);
+                // Kind bit 3 queues the line for `MesSync` without moving mouths (0x47C58B).
+                if kind & 8 == 0 {
+                    self.set_engine_flag(vars::SF_CHAANIME + p, true);
+                }
                 let script = self.thread_script(id)?;
                 let at = script.string(line).ok_or(Fault::BadString(line))?;
                 let text = Text::new(&script.bytes()[at as usize..]);
@@ -421,6 +426,14 @@ impl Vm {
                     }
                     self.pages[page].waiting = false;
                     self.set_engine_flag(vars::SF_SHOWWAITICON + page, false);
+                    // 0x47CAFE: with option 0x2EE76B0 the line's voice ends with it.
+                    if self.config().cuts_voices() {
+                        (ctx.events)(VmEvent::VoiceStop {
+                            channel: page as u8,
+                            fade: 0,
+                        });
+                    }
+                    self.set_engine_flag(vars::SF_CHAANIME + page, false);
                     self.line_done(page);
                 }
             }

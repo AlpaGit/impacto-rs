@@ -208,8 +208,10 @@ pub enum VmEvent<'a> {
         mode: u8,
         fade: i32,
     },
-    /// Stop the music: at once, or fading over `fade` frames (`BGMstop`, 0x480D30; also a
-    /// track past 9999).
+    /// Stop the music (`BGMstop`, 0x480D30; also `BGMplay` with a track past 9999): fading
+    /// over `fade` frames (0 for the player's default), or, despite its name, with
+    /// `immediate` letting the track stop looping and play to the end of its file
+    /// (0x4868D0).
     BgmStop {
         immediate: bool,
         fade: i32,
@@ -229,8 +231,8 @@ pub enum VmEvent<'a> {
         channel: u8,
     },
     /// Stop effects (`SEstop`, 0x481080), `channel` as the script gives it: 0 to 2 fade that
-    /// channel out over `fade` frames, 10 to 12 stop channel `channel - 10` at once, 255
-    /// stops all three.
+    /// channel out over `fade` frames, 10 to 12 let channel `channel - 10` stop looping and
+    /// play out (0x486A30), 255 stops all three.
     SeStop {
         channel: u8,
         fade: i32,

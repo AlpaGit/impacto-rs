@@ -35,9 +35,10 @@ impl Vm {
                     mode = self.eval(id, o.expr()?)? as u8;
                 }
                 if track > 9999 {
+                    // The request ends; the player fades out by its default (0x480A9C).
                     self.globals[vars::SW_BGMREQNO] = 0xFFFF;
                     (ctx.events)(VmEvent::BgmStop {
-                        immediate: true,
+                        immediate: false,
                         fade: 0,
                     });
                 } else if track != self.globals[vars::SW_BGMREQNO] {
@@ -51,7 +52,7 @@ impl Vm {
                 }
             }
             // 0x480D30: a fade out from `$W[2190]` that ends the thread's frame, or with a
-            // non-zero byte an immediate stop that leaves the track word.
+            // non-zero byte the track stops looping and plays out, its word kept.
             Op::BGMstop => {
                 if o.byte()? != 0 {
                     self.set_engine_flag(vars::SF_BGMMODE, false);
@@ -103,24 +104,32 @@ impl Vm {
                 });
                 return Ok(Flow::Block);
             }
-            // 0x481080: 0 to 2 fade a channel out from `$W[2191]`, 10 to 12 stop channel
-            // n - 10 at once, 255 stops all three; the others do nothing in SG0's scripts.
+            // 0x481080: 0 to 2 fade a channel out from `$W[2191]`, 10 to 12 let channel
+            // n - 10 play out (its request stays, 0x4812C3), 255 stops all three; the others
+            // do nothing in SG0's scripts.
             Op::SEstop => {
                 let channel = o.byte()?;
-                let (cleared, fade, block) = match channel {
+                let (stopped, fade, block, request_ends) = match channel {
                     0..=2 => {
                         let fade = std::mem::take(&mut self.globals[vars::SW_SEFADE]);
-                        (usize::from(channel)..usize::from(channel) + 1, fade, true)
+                        (
+                            usize::from(channel)..usize::from(channel) + 1,
+                            fade,
+                            true,
+                            true,
+                        )
                     }
                     10..=12 => {
                         let ch = usize::from(channel - 10);
-                        (ch..ch + 1, 0, false)
+                        (ch..ch + 1, 0, false, false)
                     }
-                    255 => (0..SE_CHANNELS, 0, true),
+                    255 => (0..SE_CHANNELS, 0, true, true),
                     _ => return Ok(Flow::Next),
                 };
-                for ch in cleared {
-                    self.se_requests[ch] = NO_SOUND;
+                for ch in stopped {
+                    if request_ends {
+                        self.se_requests[ch] = NO_SOUND;
+                    }
                     self.globals[vars::SW_SEREQNO + ch] = 0xFFFF;
                 }
                 (ctx.events)(VmEvent::SeStop { channel, fade });

@@ -525,7 +525,7 @@ fn music_follows_the_game_and_takes_its_fade() {
         run.frame(Input::default()),
         [
             "Bgm { track: 12, mode: 4, fade: 32 }",
-            "BgmStop { immediate: true, fade: 0 }",
+            "BgmStop { immediate: false, fade: 0 }",
             "BgmStop { immediate: false, fade: 0 }"
         ]
     );
@@ -593,4 +593,24 @@ fn a_muted_speaker_says_the_line_without_a_voice() {
         },
     );
     assert_eq!(voices, [Some(77), None]);
+}
+
+#[test]
+fn a_line_moves_its_speakers_mouth_until_it_ends() {
+    let mut a = Asm::default();
+    a.label();
+    // Mes(character 32) on page 0, then MesMain.
+    a.ins(0x01, 0x0C, &[&[0], &e(32), &w(0)])
+        .ins(0x01, 0x0D, &[&[0]])
+        .ins(0x00, 0x06, &[]);
+    let line = [MAYURI, &[0xFF]].concat();
+    let mut run = Run::new(vec![(6, a.script(&[&line]))]);
+    run.frame(Input::default());
+    assert_eq!(run.global(vars::SW_ANIME0CHANO), 32);
+    assert_eq!(run.vm.flag(vars::SF_CHAANIME), Some(true));
+    run.frame(Input {
+        advance: true,
+        ..Input::default()
+    });
+    assert_eq!(run.vm.flag(vars::SF_CHAANIME), Some(false));
 }
