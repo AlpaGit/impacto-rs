@@ -497,11 +497,23 @@ enum Piece {
 /// than a line steps back to its own start each time, as in the game, which leaves empty
 /// lines up to `end_line`.
 pub fn draw_wrapped(out: &mut DrawList, strings: &impl Strings, s: StrRef, run: Wrap) {
-    let Some(text) = text_of(strings, s) else {
-        return;
-    };
-    let shadow = run.color == 0;
     let mut pieces = [Piece::Break; MAX_WRAPPED];
+    let n = decode(strings, s, run.color == 0, &mut pieces);
+    let pieces = &pieces[..n];
+    wrap_pieces(out, pieces, run);
+}
+
+/// Decodes `s` into `pieces`, colour codes resolved (their shadow colour when `shadow`);
+/// returns how many.
+fn decode(
+    strings: &impl Strings,
+    s: StrRef,
+    shadow: bool,
+    pieces: &mut [Piece; MAX_WRAPPED],
+) -> usize {
+    let Some(text) = text_of(strings, s) else {
+        return 0;
+    };
     let mut n = 0;
     for token in text.tokens() {
         let piece = match token {
@@ -523,7 +535,11 @@ pub fn draw_wrapped(out: &mut DrawList, strings: &impl Strings, s: StrRef, run: 
         pieces[n] = piece;
         n += 1;
     }
-    let pieces = &pieces[..n];
+    n
+}
+
+/// `Game.exe` 0x461220's layout over decoded `pieces`.
+fn wrap_pieces(out: &mut DrawList, pieces: &[Piece], run: Wrap) {
     let max_width = if run.max_width == 0 {
         DEFAULT_MAX_WIDTH
     } else {
@@ -619,6 +635,77 @@ pub fn draw_wrapped(out: &mut DrawList, strings: &impl Strings, s: StrRef, run: 
                 i += 1;
             }
         }
+    }
+}
+
+/// `Game.exe` 0x45D840: how many lines `s` takes in the phone's font at `size`, wrapped at
+/// `max_width` as [`draw_wrapped`] does (RINE measures its messages so). Glyphs from 0x1EC0
+/// advance by the main font's second width unscaled, as in the game. A word wider than a
+/// line makes the game step back to its start for ever; here it is cut where it overflows.
+pub fn wrapped_lines(strings: &impl Strings, s: StrRef, max_width: u32, size: u32) -> u32 {
+    let mut pieces = [Piece::Break; MAX_WRAPPED];
+    let n = decode(strings, s, false, &mut pieces);
+    let max_width = if max_width == 0 {
+        DEFAULT_MAX_WIDTH
+    } else {
+        max_width
+    };
+    let (mut lines, mut x, mut overflowed) = (1, 0, false);
+    let mut word: Option<(usize, u32)> = None;
+    let mut last_rewind = None;
+    let mut i = 0;
+    while i < n {
+        match pieces[i] {
+            Piece::Glyph(g) => {
+                if x == 0 && g == SPACE {
+                    i += 1;
+                    continue;
+                }
+                let letter = matches!(g, 1..=0x3E | 0x4A) || WORD_GLYPHS.contains(&g);
+                if !letter {
+                    word = None;
+                } else if word.is_none() {
+                    word = Some((i, x));
+                }
+                x += match g {
+                    0..0x15F => (u32::from(PHONE_WIDTHS[usize::from(g)]) * size) >> 5,
+                    0x15F..0x1EC0 => size,
+                    _ => u32::from(GLYPH_WIDTHS[1]),
+                };
+                if x > max_width {
+                    match word {
+                        Some((start, wx)) if wx != 0 && last_rewind != Some(start) => {
+                            last_rewind = Some(start);
+                            i = start;
+                        }
+                        // The word fills a line on its own: it breaks here.
+                        Some((start, _)) => word = Some((start, 0)),
+                        None => {}
+                    }
+                    lines += 1;
+                    x = 0;
+                    overflowed = true;
+                    continue;
+                }
+                i += 1;
+            }
+            Piece::Break => {
+                lines += 1;
+                x = 0;
+                overflowed = false;
+                word = None;
+                i += 1;
+            }
+            Piece::Color(_) => {
+                word = None;
+                i += 1;
+            }
+        }
+    }
+    if x == 0 && overflowed {
+        lines - 1
+    } else {
+        lines
     }
 }
 

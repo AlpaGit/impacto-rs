@@ -8,10 +8,12 @@
 //! right. The script counts `$W[6601]` from 0 to 29 to bring it in and picks the screen in
 //! `$W[6602]`; flags 2603 and 2604 ask it to put the phone away.
 //!
-//! Screens so far: home (mode 1), contacts (9) and the call question (10).
+//! Screens so far: home (mode 1), contacts (9), the call question (10) and RINE's messages
+//! (7).
 
 pub mod contacts;
 pub mod home;
+pub mod rine;
 
 use crate::draw::{Alpha, DrawCmd, DrawList, HitRect, Rect, Surface};
 use crate::input::MenuInput;
@@ -102,6 +104,8 @@ pub struct PhoneScreen {
     alpha: Alpha,
     /// The contacts listed, as indices in the table (`Game.exe` 0x198A300, 0x198A2FC).
     contacts: Vec<u8>,
+    /// The RINE messages measured so far, as the VM holds them.
+    laid: Vec<rine::Laid>,
 }
 
 impl Default for PhoneScreen {
@@ -110,6 +114,8 @@ impl Default for PhoneScreen {
             offset: [0.0; 2],
             alpha: 256,
             contacts: Vec::new(),
+            // Built once, as long as the VM's message array.
+            laid: Vec::with_capacity(impacto_vm::phone::MAX_MESSAGES),
         }
     }
 }
@@ -146,6 +152,7 @@ impl PhoneScreen {
             1 if !special_home(vars) => home::update(self, vars, &phone.tables, input, hits),
             9 => contacts::update(self, vars, &phone.tables, input, hits),
             10 => contacts::update_call(self, vars, input, hits),
+            7 => rine::update_view(vars, input, true),
             _ => {}
         }
         // The handset swallows the clicks on it.
@@ -165,6 +172,9 @@ impl PhoneScreen {
         strings: &impl Strings,
         out: &mut DrawList,
     ) {
+        // The game measures a message as the script adds it (`Phone(46)`); here, on the
+        // frame it shows up.
+        self.sync_messages(vars, phone, strings);
         let slide = vars.work(sw::SLIDE);
         let below = |w| (vars.work(w) as u32) < 101;
         let capture = slide != 0
@@ -228,6 +238,7 @@ impl PhoneScreen {
             1 if !special_home(vars) => home::draw(vars, tables, [x, y], a, out),
             9 => contacts::draw(self, vars, tables, strings, [x, y], a, out),
             10 => contacts::draw_call(self, vars, tables, strings, [x, y], a, out),
+            7 => rine::draw(self, vars, phone, strings, [x, y], a, out),
             _ => {}
         }
         if matches!(mode, 1..=6 | 9 | 10 | 21 | 22) && !(mode == 1 && special_home(vars)) {

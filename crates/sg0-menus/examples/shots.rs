@@ -559,6 +559,60 @@ fn main() -> Result<()> {
     scene_under(&mut list);
     screen.draw(&mut vars, &phone, &strings, &mut list);
     shots.save("phone-call", &list)?;
+
+    // RINE: names and pictures (label 6: a byte and a word each, up to 0xFF), stamps
+    // (label 7: five words each, up to 0xFFFF), the messages' base (label 8), and a few
+    // messages made up from the script's texts.
+    let mut at = word_at(6)?;
+    while bytes[at] != 0xFF {
+        phone.tables.table6.push((bytes[at], le(at + 1)));
+        at += 3;
+    }
+    let mut at = word_at(7)?;
+    while le(at) != 0xFFFF {
+        phone.tables.stamps.push(impacto_vm::phone::Rect {
+            x: le(at),
+            y: le(at + 2),
+            w: le(at + 4),
+            h: le(at + 6),
+        });
+        at += 10;
+    }
+    phone.tables.text_base = le(word_at(8)?);
+    use impacto_vm::phone::{Member, Message, MessageKind};
+    let members = |ids: &[i32]| {
+        let mut m = [Member::default(); 10];
+        for (slot, &id) in m.iter_mut().zip(ids) {
+            *slot = Member { id, active: true };
+        }
+        m
+    };
+    phone.state.me = 0;
+    let mut say = |sender: i32, mine: bool, kind, content| {
+        phone.state.messages.push(Message {
+            sender,
+            mine,
+            kind,
+            content,
+            members: members(&[0xFFFF, 2]),
+            member_count: 2,
+        });
+    };
+    say(1, false, MessageKind::Text, 0);
+    say(1, false, MessageKind::Text, 1);
+    say(0, true, MessageKind::Text, 2);
+    say(0, false, MessageKind::Gap, 9);
+    say(2, false, MessageKind::Stamp, 4);
+    say(2, false, MessageKind::Text, 3);
+    let mut vars = Vars::new();
+    for (k, v) in [(6611, 0), (6601, 29), (6602, 7), (6603, 0xFF), (6610, 0xFF)] {
+        vars.set_work(k, v);
+    }
+    vars.set_flag(2610, true);
+    list.clear();
+    scene_under(&mut list);
+    screen.draw(&mut vars, &phone, &strings, &mut list);
+    shots.save("phone-rine", &list)?;
     Ok(())
 }
 
