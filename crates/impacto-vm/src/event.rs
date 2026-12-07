@@ -40,7 +40,9 @@ pub mod pad {
     pub const RIGHT_DIRECT: u32 = 0x8;
     const ALL_DIRECTIONS: u32 = UP | DOWN | LEFT | RIGHT;
 
-    /// Logical buttons the scripts test by number (impacto's `PADcustomA`).
+    /// Logical buttons the scripts test by number: the game's defaults (`Game.exe` 0x46B320,
+    /// table 0x197A1C0), which are impacto's `PADcustomA` except entry 22, `L2 | R2` here
+    /// and 0 in impacto.
     pub const CUSTOM: [u32; 43] = [
         UP,
         DOWN,
@@ -64,7 +66,7 @@ pub mod pad {
         0,
         0,
         SELECT,
-        0,
+        L2 | R2,
         A,
         0,
         0,

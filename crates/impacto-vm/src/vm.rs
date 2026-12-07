@@ -45,6 +45,9 @@ pub(crate) mod word {
     pub const ID: usize = 28;
     pub const SCR_BUF: usize = 29;
     pub const VARS: usize = 47;
+    /// Dialogue page of the thread's messages (`MesSetID`, `Game.exe` 0x47BA85); impacto
+    /// keeps it outside the words.
+    pub const PAGE: usize = 79;
     /// The game's pointer to the next instruction; its offset in the script here.
     pub const SCR_ADDR: usize = 83;
     pub const COUNT: usize = 84;
@@ -190,8 +193,6 @@ pub enum Fault {
 pub(crate) struct Thread {
     pub(crate) words: [i32; word::COUNT],
     pub(crate) group: u8,
-    /// Dialogue page the thread's messages go to.
-    pub(crate) page: u8,
     pub(crate) alive: bool,
 }
 
@@ -200,7 +201,6 @@ impl Thread {
         Self {
             words: [0; word::COUNT],
             group: 0,
-            page: 0,
             alive: false,
         }
     }
@@ -356,6 +356,8 @@ pub struct Vm {
     pub(crate) system_box: SystemBox,
     /// Title menu mode last announced, to send [`VmEvent::TitleMenu`] once per mode.
     pub(crate) title_mode: i32,
+    /// Title menu item chosen and frames since, until the choice takes effect.
+    pub(crate) title_choice: Option<(i32, i32)>,
     /// Player channel of the movie the host plays, between `PlayMovie` and its end.
     pub(crate) movie_channel: Option<usize>,
 }
@@ -398,6 +400,7 @@ impl Vm {
             selection: Selection::default(),
             system_box: SystemBox::default(),
             title_mode: -1,
+            title_choice: None,
             movie_channel: None,
         };
         for (slot, id) in vm.free.iter_mut().rev().zip(0u8..) {
@@ -441,7 +444,7 @@ impl Vm {
     fn message_input(&self) -> MessageInput {
         let mut m = MessageInput::default();
         let open = self.globals[vars::SW_GAMESTATE] & 5 == 1
-            && self.globals[vars::SW_SYSMESALPHA] == 0xFF
+            && self.globals[vars::SW_GLOBALSYSMES] == 0xFF
             && !self.engine_flag(vars::SF_UIHIDDEN);
         if !open {
             return m;

@@ -356,8 +356,10 @@ impl Vm {
                     }
                     _ => self.eval(id, o.expr()?)?,
                 };
-                self.threads[id].page = page_index(page)?;
+                self.threads[id].words[word::PAGE] = page;
             }
+            // A line waits while the phone is open (flag 2605, `Game.exe` 0x47BFD6).
+            Mes if self.engine_flag(vars::SF_PHONEUSE) => return Ok(Flow::Retry),
             Mes => {
                 let kind = o.byte()?;
                 if kind & 0x80 != 0 {
@@ -380,7 +382,7 @@ impl Vm {
                 if character == 32 {
                     character = 0;
                 }
-                let page = self.threads[id].page;
+                let page = page_index(self.threads[id].words[word::PAGE])?;
                 let script_id = self.script_id_of(id)?;
                 let p = usize::from(page);
                 self.globals[vars::SW_LINEID + 2 * p] = i32::from(line);
@@ -401,7 +403,7 @@ impl Vm {
             }
             MesMain => {
                 o.byte()?;
-                let page = usize::from(self.threads[id].page);
+                let page = usize::from(page_index(self.threads[id].words[word::PAGE])?);
                 if self.pages[page].waiting {
                     if !self.take_advance() {
                         return Ok(Flow::Retry);
@@ -414,9 +416,9 @@ impl Vm {
                 let kind = o.byte()?;
                 if (5..=7).contains(&kind) {
                     let page = self.eval(id, o.expr()?)?;
-                    self.threads[id].page = page_index(page)?;
+                    self.threads[id].words[word::PAGE] = page;
                 }
-                let page = self.threads[id].page;
+                let page = page_index(self.threads[id].words[word::PAGE])?;
                 let open_flag = vars::SF_MESWINDOW0OPENFL + usize::from(page);
                 let open = match kind {
                     1 | 6 => true,
@@ -497,8 +499,10 @@ impl Vm {
                         sb.choices.len = 0;
                         sb.shown = false;
                     }
+                    // Also clears the answer (`Game.exe` 0x458685).
                     2 => {
                         self.eval(id, o.expr()?)?;
+                        self.globals[vars::SW_SYSSEL] = 0xFF;
                     }
                     3 | 4 => {
                         let string = o.string()?;
@@ -510,6 +514,7 @@ impl Vm {
                         };
                         list.push(item)?;
                     }
+                    5 if self.engine_flag(vars::SF_SYSMESNOWAIT) => {}
                     5 => {
                         if !self.system_box.shown {
                             self.system_box.shown = true;
@@ -535,15 +540,36 @@ impl Vm {
                             return Ok(Flow::Retry);
                         }
                     }
-                    // Fades, which the host does not report.
-                    6..=8 => {}
+                    // The box fades in and out by 0x10 a frame, the instruction waiting for
+                    // the end (`Game.exe` 0x48261B, 0x48265F); impacto skips both.
+                    6 => {
+                        let alpha = &mut self.globals[vars::SW_SYSMESALPHA];
+                        if *alpha < 0x100 {
+                            *alpha = (*alpha + 0x10).min(0x100);
+                            return Ok(Flow::Retry);
+                        }
+                    }
+                    7 => {
+                        let alpha = &mut self.globals[vars::SW_SYSMESALPHA];
+                        if *alpha != 0 {
+                            *alpha -= 0x10;
+                            return Ok(Flow::Retry);
+                        }
+                    }
+                    8 => {}
                     _ => return Err(Fault::Unsupported(mode)),
                 }
             }
+            // `Game.exe` 0x482DA0: 0 resets the title state, 1 runs it, others do nothing.
             TitleMenuNew => match o.byte()? {
+                0 => {
+                    self.globals[vars::SW_TITLEMODE] = 0;
+                    self.globals[vars::SW_TITLEDISPCT] = 0;
+                    self.title_choice = None;
+                    self.title_mode = -1;
+                }
                 1 => self.title_menu(ctx),
-                0 | 2 | 3 => {}
-                kind => return Err(Fault::Unsupported(kind)),
+                _ => {}
             },
 
             // Graphics.
@@ -738,15 +764,41 @@ impl Vm {
             }
 
             // Saves and system screens.
-            Save => {
-                let kind = o.byte()?;
-                // TEMP: answer from real save data once there is one (waits for: the save
-                // system of sg0-app); until then storage always reports success.
-                if matches!(kind, 1 | 4 | 41 | 47) {
-                    self.globals[vars::SW_SAVEERRORCODE] = 0;
+            // `Game.exe` 0x4814A0, a table of 82 kinds (0x481860).
+            Save => match o.byte()? {
+                // Nothing on PC (0x4817E4), among them Save(5) and Save(255), the commonest.
+                5
+                | 13..=15
+                | 17
+                | 18
+                | 20..=29
+                | 32..=39
+                | 42..=44
+                | 48
+                | 49
+                | 54..=59
+                | 62..=69
+                | 72..=79
+                | 82.. => {}
+                // Clear the error code (0x4814F2).
+                41 | 47 => self.globals[vars::SW_SAVEERRORCODE] = 0,
+                // Raise flags 1371 and 1372 (0x4815A4, 0x4815B7).
+                45 => self.set_engine_flag(vars::SF_SAVE45, true),
+                46 => self.set_engine_flag(vars::SF_SAVE46, true),
+                kind => {
+                    // The rest drive the game's save system, asynchronous there (state at
+                    // 0x198A394): 0 and 40 write the system data, 40 then raises flag 1370.
+                    if kind == 40 {
+                        self.set_engine_flag(vars::SF_SAVE40, true);
+                    }
+                    // TEMP: answer from real save data once there is one (waits for: the save
+                    // system); until then storage always reports success.
+                    if matches!(kind, 1 | 3 | 4) {
+                        self.globals[vars::SW_SAVEERRORCODE] = 0;
+                    }
+                    (ctx.events)(VmEvent::Save { kind });
                 }
-                (ctx.events)(VmEvent::Save { kind });
-            }
+            },
             GetSystemStatus => {
                 let kind = self.eval(id, o.expr()?)?;
                 // `Game.exe` 0x482830. Kinds 1 to 4 and 15 tell whether a sound channel is
@@ -797,19 +849,23 @@ impl Vm {
     }
 
     /// impacto's `TitleMenuNew(1)` for Chaos;Child: the "press start" prompt, then the menu.
+    /// `TitleMenuNew(1)`, run each frame by the start script (`Game.exe` 0x45C2F0). The
+    /// menu itself is drawn and driven by the presentation layer, which answers with the
+    /// item id the game would write.
     fn title_menu<S, F>(&mut self, ctx: &mut Ctx<S, F>)
     where
         F: FnMut(VmEvent<'_>),
     {
         let mode = self.globals[vars::SW_TITLEMODE];
-        let prompt = mode == vars::TITLE_PRESS_TO_START
-            && self.globals[vars::SW_TITLEDISPCT] == vars::TITLE_PROMPT_SHOWN;
-        if (prompt || mode == vars::TITLE_MAIN) && self.title_mode != mode {
+        if matches!(mode, vars::TITLE_PRESS_TO_START | vars::TITLE_MAIN) && self.title_mode != mode
+        {
             self.title_mode = mode;
             (ctx.events)(VmEvent::TitleMenu { mode });
         }
-        if prompt {
-            if self.input.pressed & pad::A != 0 {
+        if mode == vars::TITLE_PRESS_TO_START {
+            // Logical button 4 (A or Start) or a click; impacto also waits for the prompt's
+            // fade-in counter to reach 60, the game does not.
+            if self.input.pressed & pad::CUSTOM[4] != 0 || self.input.advance {
                 self.globals[vars::SW_TITLEMODE] = vars::TITLE_START_TRANSITION;
                 self.globals[vars::SW_TITLEDISPCT] = 0;
                 self.globals[vars::SW_TITLEMOVIECT] = 0;
@@ -818,11 +874,19 @@ impl Vm {
                 self.globals[vars::SW_TITLEMOVIECT] += 1;
             }
         } else if mode == vars::TITLE_MAIN {
-            // What impacto's title menu does when an item is picked.
-            if let Some(item) = self.take_answer() {
-                self.globals[vars::SW_TITLECUR] = item;
-                self.set_engine_flag(vars::SF_TITLEEND, true);
-                self.title_mode = -1;
+            // The game ends the menu 63 frames after the choice, once its animation has
+            // played (counter 0x16D8D34 from 1 to 0x40); impacto ends it at once.
+            if let Some((item, frames)) = self.title_choice {
+                if frames + 1 < TITLE_CHOICE_FRAMES {
+                    self.title_choice = Some((item, frames + 1));
+                } else {
+                    self.title_choice = None;
+                    self.globals[vars::SW_TITLECUR] = item;
+                    self.set_engine_flag(vars::SF_TITLEEND, true);
+                    self.title_mode = -1;
+                }
+            } else if let Some(item) = self.take_answer() {
+                self.title_choice = Some((item, 1));
             }
         }
     }
@@ -1037,6 +1101,9 @@ fn truncate(x: f32) -> i32 {
         i32::MIN
     }
 }
+
+/// Frames from the title menu choice to its effect (`Game.exe` 0x45C3A3).
+const TITLE_CHOICE_FRAMES: i32 = 0x40;
 
 fn page_index(page: i32) -> Result<u8, Fault> {
     u8::try_from(page)

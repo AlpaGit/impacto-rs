@@ -17,10 +17,21 @@ pub const SW_SYSSEL: usize = 2128;
 pub const SW_LINEID: usize = 2345;
 pub const SW_SCRIPTID: usize = 2346;
 pub const SW_SAVEERRORCODE: usize = 3333;
+/// Flags `Save(40)`, `Save(45)` and `Save(46)` raise (`Game.exe` 0x48150C, 0x4815A6,
+/// 0x4815B9); our names.
+pub const SF_SAVE40: usize = 1370;
+pub const SF_SAVE45: usize = 1371;
+pub const SF_SAVE46: usize = 1372;
 /// Bit 0: the game's messages may advance; bit 2: a menu is up (scripts set it).
 pub const SW_GAMESTATE: usize = 2113;
-/// The global system message shown, 0xFF for none (impacto's name; `Game.exe` 0x47F3EB).
-pub const SW_SYSMESALPHA: usize = 3370;
+/// The global system message shown, 0xFF for none (`Game.exe` 0x47F3EB); impacto calls it
+/// `SW_SYSMESALPHA`, which in SG0 is word 3340. Our name.
+pub const SW_GLOBALSYSMES: usize = 3370;
+/// Opacity of the system message box, 0 to 0x100, faded by `SystemMes` 6 and 7
+/// (`Game.exe` 0x48261B).
+pub const SW_SYSMESALPHA: usize = 3340;
+/// While set, `SystemMes(5)` does not wait (`Game.exe` 0x482600).
+pub const SF_SYSMESNOWAIT: usize = 1805;
 /// The interface is hidden: messages do not advance (impacto's name).
 pub const SF_UIHIDDEN: usize = 1244;
 /// Percentage of the game installed (consoles install while playing; on PC, always 100).
@@ -58,13 +69,13 @@ pub const SW_MOVIETOTALFRAME: usize = 6345;
 pub const TITLE_PRESS_TO_START: i32 = 1;
 pub const TITLE_START_TRANSITION: i32 = 2;
 pub const TITLE_MAIN: i32 = 3;
-/// `SW_TITLEDISPCT` once the "press start" prompt is fully shown.
-pub const TITLE_PROMPT_SHOWN: i32 = 60;
 
 /// SG0's phone, not in impacto: while a script sets `SF_PHONEOPEN`, the engine steps
 /// `SW_PHONEANIM` up to `PHONE_OPENED`, then down to 0 once the flag is cleared; the scripts
 /// wait for both ends (`macrosys2.scx`, labels 345 and 355) and never write the steps.
 pub const SF_PHONEOPEN: usize = 2600;
+/// Set by `_system.scx` while the player uses the phone; lines wait (our name).
+pub const SF_PHONEUSE: usize = 2605;
 pub const SW_PHONEANIM: usize = 6601;
 pub const PHONE_OPENED: i32 = 29;
 

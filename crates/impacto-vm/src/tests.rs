@@ -261,7 +261,6 @@ fn the_title_prompt_waits_for_a() {
     let mut a = Asm::default();
     a.label();
     a.set_global(vars::SW_TITLEMODE as i32, vars::TITLE_PRESS_TO_START);
-    a.set_global(vars::SW_TITLEDISPCT as i32, vars::TITLE_PROMPT_SHOWN);
     let wait = a.label();
     // Wait(1), TitleMenuNew(1), FlagOnJump(0, SF_TITLEEND, wait), End.
     a.ins(0x00, 0x05, &[&e(1)])
@@ -436,7 +435,7 @@ fn a_key_wait_ends_on_advance_or_after_its_auto_time() {
     a.label();
     // Messages may advance: $W[SW_GAMESTATE] = 1, no system message.
     a.set_global(vars::SW_GAMESTATE as i32, 1)
-        .set_global(vars::SW_SYSMESALPHA as i32, 0xFF);
+        .set_global(vars::SW_GLOBALSYSMES as i32, 0xFF);
     // KeyWait(0, 0), KeyWait(1), $W[1] = 1, End.
     a.ins(0x00, 0x4C, &[&[0], &e(0)]).ins(0x00, 0x4C, &[&[1]]);
     a.set_global(1, 1).ins(0x00, 0x00, &[]);
