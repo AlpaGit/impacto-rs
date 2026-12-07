@@ -21,6 +21,10 @@ use symphonia_format_ogg::OggReader;
 /// the target.
 const PREROLL_FRAMES: u64 = 8192;
 
+/// Most frames one [`VorbisStream::next_chunk`] returns: a Vorbis packet yields half of its
+/// block, and blocks are at most 8192 samples long.
+pub const MAX_CHUNK_FRAMES: usize = 4096;
+
 #[derive(Debug, thiserror::Error)]
 pub enum AudioError {
     #[error("Ogg Vorbis: {0}")]
@@ -137,7 +141,9 @@ impl<'s> VorbisStream<'s> {
                 loop_start,
                 loop_length,
             },
-            samples: Vec::new(),
+            // Sized once for the largest packet, so that decoding on an audio thread never
+            // grows it.
+            samples: Vec::with_capacity(MAX_CHUNK_FRAMES * usize::from(channels)),
             position: 0,
         })
     }

@@ -13,7 +13,7 @@ pub mod dds;
 pub mod image;
 pub mod lay;
 
-pub use audio::{AudioError, AudioInfo, VorbisStream};
+pub use audio::{AudioError, AudioInfo, MAX_CHUNK_FRAMES, VorbisStream};
 pub use dds::{BcFormat, Dds, MipLevel};
 pub use image::{ImageError, RgbaImage, decode_png, decode_png_into};
 pub use lay::{CharaLayout, Composed, Expression, LayError, StateId, TILE_SIZE, Tile, TileBounds};

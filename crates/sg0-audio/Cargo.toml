@@ -1,0 +1,24 @@
+[package]
+name = "sg0-audio"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "STEINS;GATE 0's sound: the ten channels of Game.exe, its volumes, fades and lip-sync table"
+
+[dependencies]
+impacto-assets = { path = "../impacto-assets" }
+# Wait-free single-producer single-consumer queues between the game and the audio thread:
+# 1 small crate, no dependency, works on wasm too.
+rtrb = "0.3.2"
+thiserror.workspace = true
+tracing = "0.1.44"
+
+# Native output: WASAPI on Windows, AAudio on Android. The web renders from the worker and
+# hands blocks to an AudioWorklet, so no backend there. cpal 0.17 rather than 0.18: 0.18 moves
+# to jni 0.22, which sg0-app keeps away from (it aborts under the emulator's ARM translation).
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+cpal = { version = "0.17.3", default-features = false }
+
+[dev-dependencies]
+impacto-io = { path = "../impacto-io" }

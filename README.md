@@ -29,6 +29,16 @@ commenté dans le code (« impacto fait X ; le jeu fait Y, vérifié sur … »)
   signé), la disposition des enregistrements de thread, le résultat des affectations, la table
   de sinus, le `rand()` et les chargements de scripts du jeu. Là où le jeu boucle ou lit
   n'importe quoi, le moteur renvoie une erreur claire avec le script et l'adresse.
+- **Son** (`sg0-audio`), relu dans `Game.exe` (mise à jour par image en 0x487a50) : dix
+  canaux comme le jeu (3 effets, 3 voix, la voix du journal, 3 musiques) ; impacto en ajoute
+  quatre pour des « effets système » que la version PC n'a pas (`SSEplay` y est vide).
+  Volumes entiers du jeu (réglages 0 à 128, scripts 0 à 100, gain linéaire `volume / 128`,
+  musique pondérée à moitié et baissée à 85 % sous une voix), fondus comptés en images (16
+  par défaut, `$W[2190]` et `$W[2191]` sinon) et non en secondes comme impacto, fondu
+  enchaîné entre deux canaux de musique, nouvelle réplique qui coupe la voix précédente en
+  une image. `wavtable.dat` n'est pas une table d'effets mais la synchronisation labiale des
+  14 847 voix (4 ouvertures de bouche par sixième de seconde), lue sans déborder là où le jeu
+  lit la voix suivante.
 - **Menus** (`sg0-menus`) : impacto n'a aucun menu de SG0 ; ceux-ci sont portés fonction par
   fonction depuis `Game.exe` (écran titre, menu système, boîtes de message), avec ses
   rectangles, ses compteurs d'images, ses modes de mélange (l'emblème et les boutons
@@ -75,14 +85,18 @@ sg0 verify  <USRDIR>                           # décompresse tout et vérifie l
    fenêtre jusqu'au bout. Reste à vérifier contre `Game.exe` : téléphone, sauvegardes, menus.
 3. **Ressources** : fait (`impacto-assets`, `sg0-assets`) : PNG, `.lay`, DDS (BC brut au GPU
    qui le gère, décodé en RGBA sur Mali), Ogg Vorbis.
-4. **Rendu 2D** avec wgpu (Vulkan sur Android, Direct3D 12 ou Vulkan sur PC), fenêtre et
+4. **Son** : fait (`sg0-audio`) : mixeur sans allocation ni verrou dans le rappel audio,
+   décodage en flux sur un fil à part (seul l'Ogg compressé reste en mémoire), boucles
+   `LOOPSTART` à l'échantillon près, rééchantillonnage cubique ; sortie WASAPI (PC), AAudio
+   (Android), `AudioWorklet` sur le web. Reste à le brancher dans `sg0-app`.
+5. **Rendu 2D** avec wgpu (Vulkan sur Android, Direct3D 12 ou Vulkan sur PC), fenêtre et
    entrées avec winit.
-5. **Interface de SG0** : boîte de dialogue, historique, sauvegardes, menus, téléphone.
+6. **Interface de SG0** : boîte de dialogue, historique, sauvegardes, menus, téléphone.
    Menus (`sg0-menus`) : écran titre, menu système, boîtes de message, sauvegarde,
    chargement et options faits ; restent historique, TIPS et bonus. `cargo run --release -p sg0-menus
    --example shots -- <USRDIR> <dossier>` les dessine en PNG sans fenêtre.
-6. **Android** : APK arm64 (`cargo-ndk`), commandes tactiles, données dans le stockage de l'appli.
-7. **Vidéos** : conversion des `.bk2` en un format libre, puis lecture.
+7. **Android** : APK arm64 (`cargo-ndk`), commandes tactiles, données dans le stockage de l'appli.
+8. **Vidéos** : conversion des `.bk2` en un format libre, puis lecture.
 
 ## Licence
 
