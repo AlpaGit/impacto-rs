@@ -2,9 +2,27 @@
 
 Portage en Rust d'[impacto](https://github.com/CommitteeOfZero/impacto) (Committee of Zero), la
 réimplémentation libre du moteur de MAGES., avec un objectif précis : jouer à **STEINS;GATE 0**
-(version Steam) sur Android, à partir des fichiers du jeu que l'on possède.
+(version Steam) sur Android et dans un navigateur, à partir des fichiers du jeu que l'on possède.
 
 Aucun fichier du jeu n'est inclus ni distribué : le moteur lit les archives de `USRDIR/`.
+
+## Principe : faire mieux qu'impacto, pas le recopier
+
+La référence est **le comportement du jeu original** (`Game.exe` et ses données), pas impacto.
+impacto sert de carte pour comprendre le moteur ; là où il est faux, approximatif, incomplet ou
+bricolé, on vérifie sur le vrai jeu, on fait juste et on mesure. Chaque écart volontaire est
+commenté dans le code (« impacto fait X ; le jeu fait Y, vérifié sur … »).
+
+Écarts déjà faits :
+- **Archives MPK** : sur un type de compression inconnu, impacto saute à une adresse absolue
+  fausse et lit la suite de travers. Ici, l'entrée reste listée, et son ouverture est refusée
+  proprement ; une archive incohérente (doublons, données hors du fichier, taille qui ne
+  correspond pas) est refusée au lieu d'être lue au hasard.
+- **Sprites** : l'octet de fin de tuile des `.lay`, ignoré par impacto, indique les tuiles sans
+  transparence ; elles peuvent être dessinées sans mélange, ce qui coûte moins au GPU.
+- **Textures DDS** : impacto les décompresse toujours sur le processeur. Ici, elles partent
+  telles quelles au GPU quand il gère le BC : 4 fois moins de mémoire vidéo en BC3, 8 fois
+  moins en BC1, et pas de décodage au chargement.
 
 ## Compiler
 
