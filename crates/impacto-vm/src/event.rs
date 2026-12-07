@@ -241,6 +241,11 @@ pub enum VmEvent<'a> {
     SoundPause(bool),
     /// Every channel back to rest (`ResetSoundAll`, 0x488F90).
     SoundReset,
+    /// A movie starts (`PlayMovie`, 0x47DDCB): the voice players stop dead (0x4C7AF0), and
+    /// the effect players too when `effects` (flag 2488 keeps them otherwise). No fade.
+    SoundCut {
+        effects: bool,
+    },
     /// A system sound effect (cursor, confirm).
     SystemSe {
         id: i32,

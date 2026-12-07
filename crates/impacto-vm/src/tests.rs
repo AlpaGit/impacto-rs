@@ -312,14 +312,11 @@ fn movies_follow_the_player() {
     a.ins(0x00, 0x00, &[]);
     let mut run = Run::new(vec![(6, a.script(&[]))]);
     let events = run.frame(Input::default());
-    // Effects and voices stop first (`Game.exe` 0x47DDB5).
+    // Effects and voices stop dead first (`Game.exe` 0x47DDB5).
     assert_eq!(
         events,
         [
-            "SeStop { channel: 255, fade: 0 }",
-            "VoiceStop { channel: 0, fade: 0 }",
-            "VoiceStop { channel: 1, fade: 0 }",
-            "VoiceStop { channel: 2, fade: 0 }",
+            "SoundCut { effects: true }",
             "Movie { id: 4, mode: 1, view: 0, cancelable: false }"
         ]
     );

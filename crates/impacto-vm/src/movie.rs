@@ -48,21 +48,16 @@ impl Vm {
         self.globals[vars::SW_MOVIE_PLAYMODE + w] = mode;
         self.globals[vars::SW_MOVIE_PLAYVIEW + w] = view;
         self.globals[vars::SW_MOVIE_LOADNO + w] = 0xFFFF;
-        // 0x47DDB5: the effect channels stop at once unless flag 2488 keeps them (the
-        // overlay movies), the voices always.
-        if !self.engine_flag(vars::SF_MOVIEKEEPSE) {
+        // 0x47DDB5: the effect channels stop dead unless flag 2488 keeps them (the overlay
+        // movies), their requests and words cleared (0x47DDE6); the voices always.
+        let effects = !self.engine_flag(vars::SF_MOVIEKEEPSE);
+        if effects {
             self.se_requests = [NO_SOUND; SE_CHANNELS];
             for ch in 0..SE_CHANNELS {
                 self.globals[vars::SW_SEREQNO + ch] = 0xFFFF;
             }
-            (ctx.events)(VmEvent::SeStop {
-                channel: 255,
-                fade: 0,
-            });
         }
-        for channel in 0..3 {
-            (ctx.events)(VmEvent::VoiceStop { channel, fade: 0 });
-        }
+        (ctx.events)(VmEvent::SoundCut { effects });
         self.set_engine_flag(vars::SF_MOVIE_DRAWWAIT + channel, true);
         self.set_engine_flag(vars::SF_MOVIECANCEL + channel, false);
         self.movie_channel = Some(channel);
