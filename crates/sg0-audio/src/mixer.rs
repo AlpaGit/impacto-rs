@@ -214,6 +214,11 @@ impl Mixer {
                     pending.sound.end_loop();
                 }
             }
+            Command::Cut { channel } => {
+                if let Some(playing) = &mut self.slots[channel.index()].current {
+                    playing.ended = true;
+                }
+            }
             Command::Resume { channel } => {
                 // SEplay type 2 (0x480e30) also drops a pending fade-in.
                 let slot = &mut self.slots[channel.index()];
@@ -692,6 +697,19 @@ mod tests {
             "played past the end"
         );
         assert!(c.is_ended(Channel::Se1));
+    }
+
+    #[test]
+    fn a_cut_silences_at_once_and_keeps_the_request() {
+        let (mut c, mut m, mut d) = engine(RATE);
+        unity(&mut c);
+        c.play_se(0, 3, true, false, 0, || Some(dc(3, 1.0, 10)));
+        run(&mut m, &mut d, 1);
+        c.cut(Channel::Se0);
+        assert!(run(&mut m, &mut d, 1).iter().all(|v| *v == 0.0));
+        assert!(c.is_ended(Channel::Se0));
+        // The same loop asked for again is skipped, as in the game.
+        c.play_se(0, 3, true, false, 0, || panic!("not loaded again"));
     }
 
     #[test]
