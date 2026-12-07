@@ -33,9 +33,11 @@ pub struct Config {
     pub music_volume: i32,
     pub effect_volume: i32,
     pub movie_volume: i32,
-    /// The voice volume in effect (0x2EE766C), copied from `voice_volume` on leaving.
+    /// The voice volume copied from `voice_volume` on leaving (0x2EE766C). The sound
+    /// update reads `voice_volume` itself, live (0x487D6C).
     pub voice_volume_applied: i32,
-    /// Volume of system sounds (0x2EE767C); no row shows it.
+    /// Volume of system sounds (0x2EE767C); no row shows it. The sound update overwrites
+    /// it with `effect_volume` every frame (0x487A62) and only the silent `SSEplay` reads it.
     pub system_volume: i32,
     /// 256 to 4096: higher is faster.
     pub text_speed: i32,
@@ -63,6 +65,9 @@ pub struct Config {
     /// What the display uses now (0x2EE53C4, 0x2EE53C8).
     pub full_screen_applied: i32,
     pub resolution_applied: i32,
+    /// 1: the music is lowered while a voice plays (0x2EE76A0). No row shows it; the game
+    /// sets it at start and keeps it in the system data.
+    pub duck_music: i32,
     /// Per character: voice on (1) or off (0), and volume 0 to 128.
     pub voice_on: [i32; VOICES],
     pub voice_volumes: [i32; VOICES],
@@ -92,6 +97,8 @@ impl Default for Config {
             resolution: 0,
             full_screen_applied: 0,
             resolution_applied: 0,
+            // Set by the system data's reset (`Game.exe` 0x491A00); `Option(4)` leaves it.
+            duck_music: 1,
             voice_on: [0; VOICES],
             voice_volumes: [0; VOICES],
         };

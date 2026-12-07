@@ -6,7 +6,7 @@
 //! in reading order, the unlocked ones, the unread ones, and the ones unlocked since last
 //! looked at, newest first (the screen opens on that tab when it has any). Twenty rows show
 //! at a time; a new TIP wears a mark until the screen is opened again after its row was
-//! drawn. Picking a TIP shows it on the right, marks it read and saves the system data; its
+//! drawn. Picking a TIP shows it on the right, marks it read; its
 //! body scrolls.
 //!
 //! TIP states are three bits each in the system data (`Game.exe` 0x2EE7188): unlocked
@@ -95,9 +95,10 @@ pub trait TipsState {
     fn set_bit(&mut self, n: usize);
     /// TIPS in the order they were unlocked, oldest first (`Game.exe` 0x16DABB8).
     fn unlock_order(&self) -> &[u16];
-    /// Writes the system data (`Game.exe` 0x477B50(4, 0, 0)).
-    fn save(&mut self);
 }
+
+/// The Steam achievement for reading every TIP (`Game.exe` 0x477B50(4)).
+const ALL_READ: u8 = 0x19;
 
 /// The message engine's layout of a TIP's body (message format 7), as the dialogue system
 /// lays it out (`Game.exe` 0x45DCB0 measures, 0x45DFC0 draws).
@@ -173,7 +174,7 @@ impl TipsMenu {
     }
 
     /// `Tips(1)` (`Game.exe` 0x459A90): sorts the TIPS, builds the lists, and shows the TIP
-    /// in `$W[2316]` at once if it is unlocked.
+    /// in `$W[2316]` at once if it is unlocked. Returns the achievement that unlocks.
     pub fn open(
         &mut self,
         vars: &impl ScriptVars,
@@ -181,7 +182,7 @@ impl TipsMenu {
         strings: &impl Strings,
         tips: &mut impl TipsState,
         body: &mut impl TipBody,
-    ) {
+    ) -> Option<u8> {
         let n = table.len();
         // The reading's glyphs, ranked by their place in text table 2 entry 10
         // (`Game.exe` 0x458BB0). Built once per opening, as the game does.
@@ -239,8 +240,9 @@ impl TipsMenu {
         self.text_keys = 0;
         let wanted = usize::try_from(vars.work(SW_TIPSHOWN)).unwrap_or(NONE);
         if wanted < n && self.state[wanted] & UNLOCKED != 0 {
-            self.show(wanted, table, tips, body);
+            return self.show(wanted, table, tips, body);
         }
+        None
     }
 
     /// `Tips(4)` (`Game.exe` 0x45A9B0): states from the system data again.
@@ -253,14 +255,15 @@ impl TipsMenu {
         }));
     }
 
-    /// Shows `tip`, marks it read and saves.
+    /// Shows `tip` and marks it read. Then the game checks its TIPS achievement
+    /// (`Game.exe` 0x477B50(4)): every TIP read unlocks it.
     fn show(
         &mut self,
         tip: usize,
         table: &TipsTable,
         tips: &mut impl TipsState,
         body: &mut impl TipBody,
-    ) {
+    ) -> Option<u8> {
         self.shown = tip;
         self.text_scroll = 0;
         let e = table.entries[tip];
@@ -270,7 +273,8 @@ impl TipsMenu {
         }
         self.state[tip] |= READ;
         tips.set_bit(tip * 3 + 2);
-        tips.save();
+        let read = read_progress(table, tips);
+        (read.done == read.total).then_some(ALL_READ)
     }
 
     fn list(&self) -> &[u16] {
@@ -278,6 +282,7 @@ impl TipsMenu {
     }
 
     /// `Tips(2)` (`Game.exe` 0x459EB0). `hits` are the rectangles of the last draw.
+    /// Returns the achievement that unlocks.
     pub fn update(
         &mut self,
         vars: &mut impl ScriptVars,
@@ -286,7 +291,7 @@ impl TipsMenu {
         body: &mut impl TipBody,
         input: &mut MenuInput,
         hits: &[HitRect],
-    ) {
+    ) -> Option<u8> {
         let pointer_y = input.pointer.map_or(0.0, |p| p[1]);
         if self.drag_list.is_none() && self.drag_text.is_none() {
             if input.right_click {
@@ -354,15 +359,15 @@ impl TipsMenu {
         }
         self.clamp_text();
         if input.pressed & CANCEL != 0 {
-            return;
+            return None;
         }
         if input.pressed & ACCEPT != 0 && n != 0 {
             let tip = usize::from(self.list()[(self.scroll + self.row).min(n - 1)]);
             if self.state[tip] & UNLOCKED != 0 && self.shown != tip {
                 vars.set_work(SW_TIPSHOWN, tip as i32);
-                self.show(tip, table, tips, body);
+                return self.show(tip, table, tips, body);
             }
-            return;
+            return None;
         }
         self.text_keys(input);
         if n != 0 {
@@ -388,8 +393,8 @@ impl TipsMenu {
             self.scroll = 0;
             self.row = 0;
         }
+        None
     }
-
     fn clamp_text(&mut self) {
         self.text_scroll = self.text_scroll.max(0);
         if self.text_height <= 400 {
@@ -794,7 +799,6 @@ mod tests {
     struct State {
         bits: Vec<bool>,
         order: Vec<u16>,
-        saves: u32,
     }
 
     impl TipsState for State {
@@ -809,9 +813,6 @@ mod tests {
         }
         fn unlock_order(&self) -> &[u16] {
             &self.order
-        }
-        fn save(&mut self) {
-            self.saves += 1;
         }
     }
 
@@ -861,7 +862,7 @@ mod tests {
     }
 
     #[test]
-    fn picking_a_tip_shows_it_marks_it_read_and_saves() {
+    fn picking_a_tip_shows_it_and_marks_it_read() {
         let f = Fixture::new();
         let mut state = State::default();
         state.set_bit(0);
@@ -872,12 +873,39 @@ mod tests {
             pressed: ACCEPT,
             ..MenuInput::default()
         };
-        menu.update(&mut vars, &f.table, &mut state, &mut Body, &mut input, &[]);
+        let achievement = menu.update(&mut vars, &f.table, &mut state, &mut Body, &mut input, &[]);
         assert_eq!(menu.shown, 0);
         assert_eq!(vars.work(SW_TIPSHOWN), 0);
         assert!(state.bit(2));
-        assert_eq!(state.saves, 1);
         assert_eq!(menu.text_height, 910);
+        assert_eq!(achievement, None, "two TIPS left unread");
+    }
+
+    #[test]
+    fn reading_the_last_tip_unlocks_the_achievement() {
+        let f = Fixture::new();
+        let mut state = State::default();
+        for k in 0..3 {
+            state.set_bit(3 * k);
+        }
+        state.set_bit(3 + 2);
+        state.set_bit(6 + 2);
+        let mut menu = open(&f, &mut state);
+        menu.tab = 1;
+        menu.row = 2;
+        let mut input = MenuInput {
+            pressed: ACCEPT,
+            ..MenuInput::default()
+        };
+        let achievement = menu.update(
+            &mut Vars::new(),
+            &f.table,
+            &mut state,
+            &mut Body,
+            &mut input,
+            &[],
+        );
+        assert_eq!(achievement, Some(ALL_READ));
     }
 
     #[test]

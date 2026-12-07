@@ -511,17 +511,22 @@ impl Lines {
             };
             let text = Text::new(&script.bytes()[at as usize..]);
             let mut line = Vec::new();
-            heights.push(lay_out(&text, 28, 900, &mut line));
+            // The backlog's message format (`_system.scx` label 102, `SetMesModeFormat(9)`):
+            // 924 units wide at size 28.
+            heights.push(lay_out(&text, 28, 924, &mut line));
             glyphs.push(line);
         }
         Self { glyphs, heights }
     }
 }
 
-/// Lays `text` out at `size`, wrapped at `wrap` units, into `out`; returns its height.
+/// Lays `text` out at `size`, wrapped at `wrap` units on spaces, into `out`; returns its
+/// height. A stand-in for the message engine's layout, enough to look at the screens.
 fn lay_out(text: &Text, size: u32, wrap: i32, out: &mut Vec<BacklogGlyph>) -> i32 {
     let (mut x, mut y) = (0i32, 0i32);
     let step = size as i32 + 4;
+    // Where the current line's last space is in `out`, to move the word after it down.
+    let mut space: Option<usize> = None;
     for token in text.tokens() {
         match token {
             Ok(impacto_vm::text::Token::NameStart) => out.push(BacklogGlyph::Marker(1)),
@@ -529,13 +534,34 @@ fn lay_out(text: &Text, size: u32, wrap: i32, out: &mut Vec<BacklogGlyph>) -> i3
                 out.push(BacklogGlyph::Marker(2));
                 x = 0;
                 y += step;
+                space = None;
             }
             Ok(impacto_vm::text::Token::Glyph(code)) => {
                 let w = sg0_menus::text::glyph_width(code);
                 let advance = ((w * size) >> 5) as i32;
-                if x + advance > wrap {
-                    x = 0;
+                let is_space = matches!(
+                    impacto_vm::charset::glyph(code),
+                    Some(impacto_vm::charset::Glyph::Char(' ' | '\u{3000}'))
+                );
+                if x + advance > wrap && !is_space {
                     y += step;
+                    x = 0;
+                    if let Some(at) = space.take() {
+                        // The word after the last space goes down whole.
+                        for g in &mut out[at + 1..] {
+                            if let BacklogGlyph::Glyph {
+                                x: gx, y: gy, size, ..
+                            } = g
+                            {
+                                *gx = x as i16;
+                                *gy = y as i16;
+                                x += i32::from(size[0]);
+                            }
+                        }
+                    }
+                }
+                if is_space {
+                    space = Some(out.len());
                 }
                 out.push(BacklogGlyph::Glyph {
                     code,
@@ -594,7 +620,9 @@ impl TipBody for TipLines<'_> {
             return 0;
         };
         let text = Text::new(&self.script.bytes()[at as usize..]);
-        lay_out(&text, 24, 640, &mut self.glyphs)
+        // The TIPS body's message format (`_system.scx` label 100, `SetMesModeFormat(7)`):
+        // 640 units wide at size 28.
+        lay_out(&text, 28, 640, &mut self.glyphs)
     }
     fn glyph_count(&self) -> usize {
         self.glyphs.len()
@@ -624,7 +652,6 @@ impl TipsState for Bits {
     fn unlock_order(&self) -> &[u16] {
         &self.order
     }
-    fn save(&mut self) {}
 }
 
 /// Save slots in memory.

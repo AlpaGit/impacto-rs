@@ -17,12 +17,13 @@ use crate::text::{self, Strings, TextRun};
 /// The music channel as the player uses it (`Game.exe` 0x2ED16E0 + channel * 0x98, channel
 /// `[0xDDE0EC]`).
 pub trait MusicChannel {
-    /// Plays track `id` of `bgm.mpk`, `looped` or once (fields 0x00, 0x04, 0x08, 0x0C, 0x3C).
-    /// `after_fade`: what plays fades out first (fields 0x30 and 0x34, the volume shifted
-    /// left by 10).
+    /// Plays track `id` of `bgm.mpk`, `looped` or once (fields 0x00, 0x04, 0x08, 0x0C, 0x3C),
+    /// replacing what plays after the channel's default 16-frame fade. With `after_fade`,
+    /// what plays fades out over 64 frames first (fields 0x50 and 0x54, the volume shifted
+    /// left by 10): with sg0-audio, `stop(channel, Fade::Frames(64))` then `play`.
     fn play(&mut self, id: u8, looped: bool, after_fade: bool);
-    /// Stops the music, fading it out when `fade` (fields 0x30 and 0x34, the volume shifted
-    /// left by 11), else at once.
+    /// Stops the music: with `fade`, over 32 frames (fields 0x50 and 0x54, the volume
+    /// shifted left by 11), else over the default 16 frames (field 0x00 set to -1 alone).
     fn stop(&mut self, fade: bool);
     fn status(&self) -> MusicStatus;
 }
