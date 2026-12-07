@@ -1,46 +1,43 @@
-//! The winit event loop shared by PC and Android: one window, a wgpu surface, redraws only
-//! when something changed.
+//! The winit event loop shared by PC and Android: one window, a wgpu surface, and a loading
+//! thread whose results arrive as winit user events.
+//!
+//! Deviation from impacto, which redraws every frame: this redraws only when something
+//! changed (input, a loaded file, a resize). Nothing animates yet, and an idle phone then
+//! spends no GPU time or battery.
 
-use std::fs::File;
-use std::io::BufReader;
-use std::path::Path;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
-use impacto_io::MpkArchive;
 use winit::application::ApplicationHandler;
 use winit::event::{ElementState, MouseButton, TouchPhase, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{Key, NamedKey};
 use winit::window::{Window, WindowId};
 
-use crate::app::{App, Content};
+use crate::app::App;
+use crate::assets::Loaded;
+use crate::assets::file::FileSource;
+use crate::assets::thread::ThreadLoader;
 use crate::render;
 
-pub type GameFile = BufReader<File>;
-
-/// Opens `bg.mpk` in `usrdir`.
-///
-/// # Errors
-/// The file is missing, unreadable or not an MPK archive.
-pub fn open_backgrounds(usrdir: &Path) -> Result<MpkArchive<GameFile>> {
-    let path = usrdir.join("bg.mpk");
-    let file = File::open(&path).with_context(|| format!("cannot open {}", path.display()))?;
-    MpkArchive::open(BufReader::new(file))
-        .with_context(|| format!("invalid archive {}", path.display()))
-}
-
-/// Runs the app until its window closes.
+/// Runs the app on the game files of `usrdir` until its window closes. `hint` is shown if
+/// they are missing.
 ///
 /// # Errors
 /// The event loop fails, or the GPU cannot be set up.
-pub fn run(event_loop: EventLoop<()>, content: Content<GameFile>) -> Result<()> {
+pub fn run(event_loop: EventLoop<Loaded>, usrdir: PathBuf, hint: String) -> Result<()> {
     event_loop.set_control_flow(ControlFlow::Wait);
+    let proxy = event_loop.create_proxy();
+    let loader = ThreadLoader::spawn(FileSource::new(usrdir), move |loaded| {
+        // Fails only once the event loop is gone, when results no longer matter.
+        let _ = proxy.send_event(loaded);
+    })?;
     let mut shell = Shell {
         instance: wgpu::Instance::new(
             wgpu::InstanceDescriptor::new_without_display_handle_from_env(),
         ),
-        content: Some(content),
+        pending: Some((loader, hint)),
         window: None,
         format: None,
         surface: None,
@@ -54,14 +51,14 @@ pub fn run(event_loop: EventLoop<()>, content: Content<GameFile>) -> Result<()> 
 struct Shell {
     instance: wgpu::Instance,
     /// Handed to the app when the first window gives us a GPU.
-    content: Option<Content<GameFile>>,
+    pending: Option<(ThreadLoader, String)>,
     /// Shared with the surface, which must keep the window alive as long as it exists.
     window: Option<Arc<Window>>,
     /// The format the app's pipeline renders to, chosen with the first surface.
     format: Option<wgpu::TextureFormat>,
     /// Gone while the app is in the background on Android.
     surface: Option<(wgpu::Surface<'static>, wgpu::SurfaceConfiguration)>,
-    app: Option<App<GameFile>>,
+    app: Option<App<ThreadLoader>>,
     error: Option<anyhow::Error>,
 }
 
@@ -89,8 +86,8 @@ impl Shell {
                 let format =
                     render::pick_surface_format(&surface.get_capabilities(&adapter).formats)
                         .context("the GPU cannot draw to this window")?;
-                let content = self.content.take().context("the app was started twice")?;
-                let app = App::new(device, queue, format, content);
+                let (loader, hint) = self.pending.take().context("the app was started twice")?;
+                let app = App::new(device, queue, format, loader, hint);
                 (&*self.app.insert(app), *self.format.insert(format))
             }
         };
@@ -168,14 +165,21 @@ impl Shell {
     }
 
     fn next(&mut self) {
-        if let (Some(app), Some(window)) = (&mut self.app, &self.window) {
+        if let Some(app) = &mut self.app {
             app.next();
-            window.request_redraw();
         }
     }
 }
 
-impl ApplicationHandler for Shell {
+impl ApplicationHandler<Loaded> for Shell {
+    fn user_event(&mut self, _event_loop: &ActiveEventLoop, loaded: Loaded) {
+        if let (Some(app), Some(window)) = (&mut self.app, &self.window)
+            && app.on_loaded(loaded)
+        {
+            window.request_redraw();
+        }
+    }
+
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if let Err(error) = self.start(event_loop) {
             self.error = Some(error);

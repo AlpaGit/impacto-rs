@@ -1,0 +1,57 @@
+"""Serves a web build with its game pack, on this computer only.
+
+    python web/serve.py --pack <pack-dir> [--site target/web] [--port 8080]
+
+The site is served at /, the pack (made by `sg0-app pack`) at /pack/, the default pack
+address of the page. Same headers as tools/live-server.py: cross-origin isolation, no caching
+of the app, and long caching of the pack files, whose names change with their content
+(except manifest.txt, revalidated every time).
+"""
+
+import argparse
+import functools
+from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+
+class Handler(SimpleHTTPRequestHandler):
+    pack = None
+
+    def translate_path(self, path):
+        if self.pack is not None and path.startswith("/pack/"):
+            # The base class resolves the path safely inside self.directory.
+            site, self.directory = self.directory, str(self.pack)
+            try:
+                return super().translate_path(path[len("/pack"):])
+            finally:
+                self.directory = site
+        return super().translate_path(path)
+
+    def end_headers(self):
+        path = self.path.split("?", 1)[0]
+        if path.startswith("/pack/") and not path.endswith("/manifest.txt"):
+            self.send_header("Cache-Control", "public, max-age=31536000, immutable")
+        else:
+            self.send_header("Cache-Control", "no-cache")
+        self.send_header("Cross-Origin-Opener-Policy", "same-origin")
+        self.send_header("Cross-Origin-Embedder-Policy", "require-corp")
+        super().end_headers()
+
+
+def main():
+    root = Path(__file__).resolve().parent.parent
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--site", type=Path, default=root / "target" / "web")
+    parser.add_argument("--pack", type=Path, help="web pack, served at /pack/")
+    parser.add_argument("--port", type=int, default=8080)
+    args = parser.parse_args()
+    Handler.pack = args.pack.resolve() if args.pack else None
+    Handler.extensions_map = {**Handler.extensions_map, ".wasm": "application/wasm", ".js": "text/javascript"}
+    handler = functools.partial(Handler, directory=str(args.site.resolve()))
+    server = ThreadingHTTPServer(("127.0.0.1", args.port), handler)
+    print(f"http://127.0.0.1:{args.port}/", flush=True)
+    server.serve_forever()
+
+
+if __name__ == "__main__":
+    main()

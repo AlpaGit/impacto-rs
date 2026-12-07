@@ -21,8 +21,8 @@ path = "src/main.rs"
 anyhow.workspace = true
 bytemuck = { version = "1.25", features = ["derive"] }
 font8x8 = { version = "0.3", default-features = false }
+impacto-assets = { path = "../impacto-assets" }
 impacto-io = { path = "../impacto-io" }
-png = "0.18"
 tracing = "0.1"
 wgpu = { version = "31", default-features = false, features = ["std", "wgsl"] }
 
@@ -30,9 +30,13 @@ wgpu = { version = "31", default-features = false, features = ["std", "wgsl"] }
 pollster = "1"
 
 [target.'cfg(not(any(target_os = "android", target_arch = "wasm32")))'.dependencies]
+# PNG output of --capture.
+png = "0.18"
 tracing-subscriber = { version = "0.3", default-features = false, features = ["ansi", "fmt", "std", "tracing-log"] }
 wgpu = { version = "31", default-features = false, features = ["dx12", "metal", "vulkan"] }
 winit = { version = "0.30", default-features = false, features = ["rwh_06", "x11", "wayland", "wayland-dlopen"] }
+# Content hashes of the web pack: fast (the pack tool reads 7 GB), 128 bits against collisions.
+xxhash-rust = { version = "0.8", features = ["xxh3"] }
 
 [target.'cfg(target_os = "android")'.dependencies]
 # 0.6.1 moved to jni 0.22, which aborts in its own startup code under the emulator's ARM
@@ -52,5 +56,8 @@ log = "0.4"
 tracing = { version = "0.1", features = ["log"] }
 wasm-bindgen = "=0.2.130"
 wasm-bindgen-futures = "0.4"
-web-sys = { version = "0.3", features = ["Blob", "DedicatedWorkerGlobalScope", "FileReaderSync", "OffscreenCanvas", "console"] }
+web-sys = { version = "0.3", features = ["Blob", "File", "OffscreenCanvas", "RequestCache", "RequestInit", "Response", "WorkerGlobalScope", "console"] }
 wgpu = { version = "31", default-features = false, features = ["webgpu", "webgl"] }
+
+[dev-dependencies]
+flate2.workspace = true

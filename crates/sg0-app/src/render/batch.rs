@@ -16,10 +16,20 @@ pub struct Quad {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TextureId(pub(crate) u32);
 
-/// Consecutive quads sharing one texture: one draw call.
+/// How a quad combines with what is under it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Blend {
+    /// Replaces it: for fully opaque pictures, cheaper on mobile GPUs.
+    Opaque,
+    /// Premultiplied alpha blending.
+    Alpha,
+}
+
+/// Consecutive quads sharing one texture and blend mode: one draw call.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Draw {
     pub texture: TextureId,
+    pub blend: Blend,
     pub first: u32,
     pub count: u32,
 }
@@ -46,15 +56,16 @@ impl QuadBatch {
     }
 
     /// Adds a quad on top of the previous ones; it joins the last draw if it uses the same
-    /// texture.
-    pub fn push(&mut self, texture: TextureId, quad: Quad) {
+    /// texture and blend mode.
+    pub fn push(&mut self, texture: TextureId, blend: Blend, quad: Quad) {
         // INVARIANT: a frame never holds 4 billion quads, the GPU could not draw them anyway.
         let index = self.quads.len() as u32;
         self.quads.push(quad);
         match self.draws.last_mut() {
-            Some(draw) if draw.texture == texture => draw.count += 1,
+            Some(draw) if draw.texture == texture && draw.blend == blend => draw.count += 1,
             _ => self.draws.push(Draw {
                 texture,
+                blend,
                 first: index,
                 count: 1,
             }),
@@ -83,42 +94,38 @@ mod tests {
     }
 
     #[test]
-    fn same_texture_quads_share_a_draw_and_order_is_kept() {
+    fn quads_sharing_texture_and_blend_share_a_draw_and_order_is_kept() {
         let (a, b) = (TextureId(0), TextureId(1));
-        let mut batch = QuadBatch::with_capacity(4);
-        for (texture, x) in [(a, 0.0), (a, 1.0), (b, 2.0), (a, 3.0)] {
-            batch.push(texture, quad(x));
+        let (o, t) = (Blend::Opaque, Blend::Alpha);
+        let mut batch = QuadBatch::with_capacity(5);
+        for (texture, blend, x) in [
+            (a, t, 0.0),
+            (a, t, 1.0),
+            (b, t, 2.0),
+            (a, t, 3.0),
+            (a, o, 4.0),
+        ] {
+            batch.push(texture, blend, quad(x));
         }
+        let draws: Vec<(TextureId, Blend, u32, u32)> = batch
+            .draws()
+            .iter()
+            .map(|d| (d.texture, d.blend, d.first, d.count))
+            .collect();
         assert_eq!(
-            batch.draws(),
-            [
-                Draw {
-                    texture: a,
-                    first: 0,
-                    count: 2
-                },
-                Draw {
-                    texture: b,
-                    first: 2,
-                    count: 1
-                },
-                Draw {
-                    texture: a,
-                    first: 3,
-                    count: 1
-                },
-            ]
+            draws,
+            [(a, t, 0, 2), (b, t, 2, 1), (a, t, 3, 1), (a, o, 4, 1)]
         );
         let xs: Vec<f32> = batch.quads().iter().map(|q| q.dst[0]).collect();
-        assert_eq!(xs, [0.0, 1.0, 2.0, 3.0]);
+        assert_eq!(xs, [0.0, 1.0, 2.0, 3.0, 4.0]);
     }
 
     #[test]
     fn clear_starts_a_new_frame() {
         let mut batch = QuadBatch::with_capacity(1);
-        batch.push(TextureId(0), quad(0.0));
+        batch.push(TextureId(0), Blend::Alpha, quad(0.0));
         batch.clear();
-        batch.push(TextureId(0), quad(5.0));
+        batch.push(TextureId(0), Blend::Alpha, quad(5.0));
         assert_eq!(batch.quads(), [quad(5.0)]);
         assert_eq!(batch.draws().len(), 1);
     }

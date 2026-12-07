@@ -1,8 +1,9 @@
-//! PC: command line, window, and offscreen capture to PNG.
+//! PC: command line, window, offscreen capture to PNG, and the web pack tool.
 
 use std::fs::File;
 use std::io::BufWriter;
 use std::path::PathBuf;
+use std::sync::mpsc;
 
 use anyhow::{Context, Result, bail};
 use tracing::Level;
@@ -10,11 +11,15 @@ use tracing_subscriber::filter::Targets;
 use tracing_subscriber::prelude::*;
 use winit::event_loop::EventLoop;
 
-use super::native::{self, GameFile};
-use crate::app::{App, Content};
+use super::{native, pack};
+use crate::app::App;
+use crate::assets::file::FileSource;
+use crate::assets::thread::ThreadLoader;
 use crate::render;
 
-const USAGE: &str = "usage: sg0-app <USRDIR> [--capture <out.png> [--size <W>x<H>] [--next <N>]]";
+const USAGE: &str = "usage:
+  sg0-app <USRDIR> [--capture <out.png> [--size <W>x<H>] [--next <N>]]
+  sg0-app pack <USRDIR> <OUT-DIR> [ARCHIVE...]   (web pack, see WEBPACK.md)";
 
 struct Capture {
     out: PathBuf,
@@ -27,10 +32,19 @@ struct Capture {
 /// Entry point of the PC binary.
 ///
 /// # Errors
-/// Bad arguments, or the window or the capture failed.
+/// Bad arguments, or the window, the capture or the pack failed.
 pub fn main() -> Result<()> {
     init_logging();
-    let mut args = std::env::args_os().skip(1);
+    let mut args = std::env::args_os().skip(1).peekable();
+    if args.peek().is_some_and(|a| a == "pack") {
+        args.next();
+        let usrdir = PathBuf::from(args.next().context(USAGE)?);
+        let out = PathBuf::from(args.next().context(USAGE)?);
+        let archives = args
+            .map(|a| a.into_string().map_err(|_| anyhow::anyhow!(USAGE)))
+            .collect::<Result<Vec<_>>>()?;
+        return pack::write(&usrdir, &out, &archives);
+    }
     let usrdir = PathBuf::from(args.next().context(USAGE)?);
     let mut capture: Option<Capture> = None;
     while let Some(flag) = args.next() {
@@ -62,16 +76,10 @@ pub fn main() -> Result<()> {
             _ => bail!(USAGE),
         }
     }
-    let content = match native::open_backgrounds(&usrdir) {
-        Ok(archive) => Content::Backgrounds(archive),
-        Err(error) => {
-            tracing::error!("{error:#}");
-            Content::Message(format!("{error:#}\n\n{USAGE}"))
-        }
-    };
+    let hint = format!("Dossier lu : {}\n\n{USAGE}", usrdir.display());
     match capture {
-        Some(capture) => self::capture(content, &capture),
-        None => native::run(EventLoop::new()?, content),
+        Some(capture) => self::capture(usrdir, hint, &capture),
+        None => native::run(EventLoop::with_user_event().build()?, usrdir, hint),
     }
 }
 
@@ -92,15 +100,26 @@ fn init_logging() {
         .init();
 }
 
-/// Renders one frame into a texture and saves it as PNG, without opening a window.
-fn capture(content: Content<GameFile>, capture: &Capture) -> Result<()> {
+/// Renders one frame into a texture and saves it as PNG, without opening a window. Loads go
+/// through the same loading thread as the window; here the main thread simply waits.
+fn capture(usrdir: PathBuf, hint: String, capture: &Capture) -> Result<()> {
     let instance =
         wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
     let (_adapter, device, queue) = pollster::block_on(render::request_device(&instance, None))?;
     let format = wgpu::TextureFormat::Rgba8Unorm;
-    let mut app = App::new(device, queue, format, content);
-    for _ in 0..capture.next {
-        app.next();
+    let (results, loaded) = mpsc::channel();
+    let loader = ThreadLoader::spawn(FileSource::new(usrdir), move |result| {
+        // The receiver lives until the capture is done.
+        let _ = results.send(result);
+    })?;
+    let mut app = App::new(device, queue, format, loader, hint);
+    let mut clicks = capture.next;
+    while app.is_waiting() {
+        app.on_loaded(loaded.recv()?);
+        if !app.is_waiting() && clicks > 0 {
+            clicks -= 1;
+            app.next();
+        }
     }
 
     let (width, height) = (capture.width, capture.height);
@@ -147,7 +166,7 @@ fn capture(content: Content<GameFile>, capture: &Capture) -> Result<()> {
         size,
     );
     app.queue().submit([encoder.finish()]);
-    let (sender, receiver) = std::sync::mpsc::channel();
+    let (sender, receiver) = mpsc::channel();
     buffer
         .slice(..)
         .map_async(wgpu::MapMode::Read, move |result| {

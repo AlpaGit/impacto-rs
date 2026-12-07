@@ -1,25 +1,26 @@
 //! Web: the engine runs in a dedicated Web Worker and draws to an `OffscreenCanvas`
 //! transferred from the page (`web/`).
 //!
-//! The game files are the `File`s of the folder the user picked; they never leave the
-//! browser. They are far too large to load (bg.mpk alone is 1.9 GB, wasm32 memory stops at
-//! 4 GB), so they are read slice by slice on demand with `FileReaderSync`, which only exists
-//! in workers. That keeps the synchronous `Read + Seek` interface of `impacto-io`.
+//! Game files come from a web pack streamed over HTTP (the default, `assets::http`), or from a
+//! folder picked by the user, whose `.mpk` files are read by slices (`Blob.slice`), never
+//! whole: bg.mpk alone is 1.9 GB and wasm32 memory stops at 4 GB. Either way, every read is
+//! a future run by the worker's event loop; results queue up until the page script calls
+//! [`WebApp::pump`], which the loader asks for through the `wake` callback.
 
-use std::io::{self, BufReader, Read, Seek, SeekFrom};
+use std::cell::RefCell;
+use std::collections::{HashMap, VecDeque};
+use std::rc::Rc;
 
-use impacto_io::MpkArchive;
+use anyhow::{Result, anyhow};
 use wasm_bindgen::prelude::*;
-use web_sys::{Blob, FileReaderSync, OffscreenCanvas};
+use wasm_bindgen_futures::JsFuture;
+use web_sys::{Blob, File, OffscreenCanvas};
 
-use crate::app::{App, Content};
+use crate::app::App;
+use crate::assets::http::PackSource;
+use crate::assets::range::{RangeRead, RangeSource};
+use crate::assets::{Archive, EntryInfo, FileId, Loaded, Loader, Request, RgbaImage, Source};
 use crate::render;
-
-/// Each read crosses into JavaScript and allocates an `ArrayBuffer`: small reads (zlib, table
-/// of contents) are grouped into slices of this size; large ones go straight through.
-const READ_CHUNK: usize = 256 * 1024;
-
-type GameFile = BufReader<BlobReader>;
 
 #[wasm_bindgen(start)]
 fn init() {
@@ -30,86 +31,90 @@ fn init() {
     let _ = console_log::init_with_level(log::Level::Info);
 }
 
-/// A `Blob` (a `File` of the picked folder) read slice by slice.
-pub struct BlobReader {
-    blob: Blob,
-    reader: FileReaderSync,
-    len: u64,
-    pos: u64,
-}
-
-impl BlobReader {
-    fn new(blob: Blob) -> Result<Self, JsValue> {
-        // A Blob's size is an integer below 2^53, exact in an f64.
-        let len = blob.size() as u64;
-        Ok(Self {
-            reader: FileReaderSync::new()?,
-            blob,
-            len,
-            pos: 0,
-        })
+impl RangeRead for Blob {
+    fn size(&self) -> u64 {
+        // Blob's own (inherent) size, an f64: an integer below 2^53, exact.
+        Blob::size(self) as u64
     }
-}
 
-fn js_error(error: JsValue) -> io::Error {
-    io::Error::other(format!("{error:?}"))
-}
-
-impl Read for BlobReader {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        let end = self.len.min(self.pos.saturating_add(buf.len() as u64));
-        if end <= self.pos {
-            return Ok(0);
-        }
+    async fn read_range(&self, start: u64, len: u64, mut buf: Vec<u8>) -> Result<Vec<u8>> {
         // Offsets below 2^53 are exact in an f64.
         let slice = self
-            .blob
-            .slice_with_f64_and_f64(self.pos as f64, end as f64)
-            .map_err(js_error)?;
-        let buffer = self.reader.read_as_array_buffer(&slice).map_err(js_error)?;
-        let data = js_sys::Uint8Array::new_with_byte_offset(&buffer, 0);
-        // At most `buf.len()`, so it fits in a usize.
-        let len = (end - self.pos) as usize;
-        if data.length() as usize != len {
-            return Err(io::Error::new(
-                io::ErrorKind::UnexpectedEof,
-                "the file changed while it was being read",
-            ));
+            .slice_with_f64_and_f64(start as f64, (start + len) as f64)
+            .map_err(|e| anyhow!("{e:?}"))?;
+        let data = JsFuture::from(slice.array_buffer())
+            .await
+            .map_err(|e| anyhow!("cannot read the file: {e:?}"))?;
+        let array = js_sys::Uint8Array::new(&data);
+        buf.clear();
+        buf.resize(array.length() as usize, 0);
+        array.copy_to(&mut buf);
+        Ok(buf)
+    }
+}
+
+/// The sources the web build can use.
+enum WebSource {
+    Pack(PackSource),
+    Folder(RangeSource<Blob>),
+}
+
+impl Source for WebSource {
+    async fn index(&self, archive: Archive) -> Result<Vec<EntryInfo>> {
+        match self {
+            Self::Pack(source) => source.index(archive).await,
+            Self::Folder(source) => source.index(archive).await,
         }
-        data.copy_to(&mut buf[..len]);
-        self.pos = end;
-        Ok(len)
+    }
+
+    async fn read(&self, archive: Archive, id: FileId, buf: Vec<u8>) -> Result<Vec<u8>> {
+        match self {
+            Self::Pack(source) => source.read(archive, id, buf).await,
+            Self::Folder(source) => source.read(archive, id, buf).await,
+        }
     }
 }
 
-impl Seek for BlobReader {
-    fn seek(&mut self, from: SeekFrom) -> io::Result<u64> {
-        let pos = match from {
-            SeekFrom::Start(offset) => Some(offset),
-            SeekFrom::End(offset) => self.len.checked_add_signed(offset),
-            SeekFrom::Current(offset) => self.pos.checked_add_signed(offset),
-        };
-        self.pos = pos.ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "seek before the start of the file",
-            )
-        })?;
-        Ok(self.pos)
-    }
+/// Runs each request as a future on the worker's event loop.
+struct WebLoader {
+    // Rc: shared by the loader and every request in flight, on the worker's single thread.
+    source: Rc<WebSource>,
+    results: Rc<RefCell<VecDeque<Loaded>>>,
+    /// Byte and pixel buffers given back, reused by the next requests.
+    buffers: Rc<RefCell<Vec<Vec<u8>>>>,
+    images: Rc<RefCell<Vec<RgbaImage>>>,
+    /// Asks the worker script to call [`WebApp::pump`] soon.
+    wake: js_sys::Function,
 }
 
-fn open_backgrounds(blob: Blob) -> anyhow::Result<MpkArchive<GameFile>> {
-    let reader = BlobReader::new(blob).map_err(|e| anyhow::anyhow!("{e:?}"))?;
-    Ok(MpkArchive::open(BufReader::with_capacity(
-        READ_CHUNK, reader,
-    ))?)
+impl Loader for WebLoader {
+    fn request(&mut self, request: Request) {
+        let source = Rc::clone(&self.source);
+        let results = Rc::clone(&self.results);
+        let buffers = Rc::clone(&self.buffers);
+        let image = self.images.borrow_mut().pop().unwrap_or_default();
+        let wake = self.wake.clone();
+        wasm_bindgen_futures::spawn_local(async move {
+            let mut buf = buffers.borrow_mut().pop().unwrap_or_default();
+            let loaded = crate::assets::load(&*source, request, &mut buf, image).await;
+            buffers.borrow_mut().push(buf);
+            results.borrow_mut().push_back(loaded);
+            if let Err(error) = wake.call0(&JsValue::NULL) {
+                tracing::error!("wake failed: {error:?}");
+            }
+        });
+    }
+
+    fn recycle(&mut self, image: RgbaImage) {
+        self.images.borrow_mut().push(image);
+    }
 }
 
 /// The engine, as the worker script sees it.
 #[wasm_bindgen]
 pub struct WebApp {
-    app: App<GameFile>,
+    app: App<WebLoader>,
+    results: Rc<RefCell<VecDeque<Loaded>>>,
     surface: wgpu::Surface<'static>,
     config: wgpu::SurfaceConfiguration,
     /// The surface draws to this canvas too; kept to resize it.
@@ -119,19 +124,25 @@ pub struct WebApp {
 
 #[wasm_bindgen]
 impl WebApp {
-    /// Starts the engine on `canvas`, of `width` x `height` device pixels, with the user's
-    /// `bg.mpk` (`undefined` if the folder has none). `webgl` skips WebGPU.
+    /// Starts the engine on `canvas`, of `width` x `height` device pixels. Game files come
+    /// from the web pack at `pack` (a base URL) or, if it is undefined, from `files` (the
+    /// files of a picked folder). `webgl` skips WebGPU. `wake` is called, from a future, when
+    /// loading results wait for [`Self::pump`].
     ///
     /// # Errors
-    /// No WebGPU or WebGL 2 in this browser, or the GPU setup failed.
+    /// No WebGPU or WebGL 2 in this browser, or the GPU setup failed. Missing game files are
+    /// not an error: the engine shows a message.
+    #[allow(clippy::too_many_arguments)]
     pub async fn start(
         canvas: OffscreenCanvas,
-        bg: Option<Blob>,
+        pack: Option<String>,
+        files: Option<js_sys::Array>,
         webgl: bool,
         width: u32,
         height: u32,
+        wake: js_sys::Function,
     ) -> Result<WebApp, JsError> {
-        start(canvas, bg, webgl, width, height)
+        start(canvas, pack, files, webgl, width, height, wake)
             .await
             .map_err(|e| JsError::new(&format!("{e:#}")))
     }
@@ -145,10 +156,24 @@ impl WebApp {
         }
     }
 
-    /// A click or a tap.
+    /// A click or a tap. The screen changes when the next background has loaded.
     pub fn next(&mut self) {
         self.app.next();
-        self.render();
+    }
+
+    /// Applies the loading results that arrived, and redraws if the screen changed.
+    pub fn pump(&mut self) {
+        let mut changed = false;
+        loop {
+            // Popped in its own statement: on_loaded may queue requests, never results.
+            let Some(loaded) = self.results.borrow_mut().pop_front() else {
+                break;
+            };
+            changed |= self.app.on_loaded(loaded);
+        }
+        if changed {
+            self.render();
+        }
     }
 
     /// The canvas now shows `width` x `height` device pixels.
@@ -183,13 +208,27 @@ impl WebApp {
     }
 }
 
+/// The `.mpk` files among `files`, by archive.
+fn folder_source(files: &js_sys::Array) -> RangeSource<Blob> {
+    let mut archives = HashMap::new();
+    for file in files.iter().filter_map(|f| f.dyn_into::<File>().ok()) {
+        let name = file.name().to_ascii_lowercase();
+        if let Some(archive) = name.strip_suffix(".mpk").and_then(Archive::from_name) {
+            archives.insert(archive, Blob::from(file));
+        }
+    }
+    RangeSource::new(archives)
+}
+
 async fn start(
     canvas: OffscreenCanvas,
-    bg: Option<Blob>,
+    pack: Option<String>,
+    files: Option<js_sys::Array>,
     webgl: bool,
     width: u32,
     height: u32,
-) -> anyhow::Result<WebApp> {
+    wake: js_sys::Function,
+) -> Result<WebApp> {
     let (width, height) = (width.max(1), height.max(1));
     canvas.set_width(width);
     canvas.set_height(height);
@@ -205,19 +244,33 @@ async fn start(
     let surface = instance.create_surface(wgpu::SurfaceTarget::OffscreenCanvas(canvas.clone()))?;
     let (adapter, device, queue) = render::request_device(&instance, Some(&surface)).await?;
     let format = render::pick_surface_format(&surface.get_capabilities(&adapter).formats)
-        .ok_or_else(|| anyhow::anyhow!("the GPU cannot draw to this canvas"))?;
-    let content = match bg {
-        Some(blob) => match open_backgrounds(blob) {
-            Ok(archive) => Content::Backgrounds(archive),
-            Err(error) => Content::Message(format!("bg.mpk illisible : {error:#}")),
-        },
-        None => Content::Message(
-            "Le dossier choisi ne contient pas bg.mpk.\n\nChoisissez le dossier USRDIR de \
-             STEINS;GATE 0 (Steam)."
-                .into(),
-        ),
+        .ok_or_else(|| anyhow!("the GPU cannot draw to this canvas"))?;
+
+    let (source, hint) = match (pack, files) {
+        (Some(base), _) => {
+            let source = PackSource::new(base);
+            let hint = format!(
+                "Le paquet du jeu est attendu à l'adresse :\n{}\n\nPréparez-le sur PC avec \
+                 « sg0-app pack » (voir WEBPACK.md).",
+                source.base()
+            );
+            (WebSource::Pack(source), hint)
+        }
+        (None, files) => {
+            let files = files.unwrap_or_default();
+            let hint = "Choisissez le dossier USRDIR de STEINS;GATE 0 (Steam).".to_owned();
+            (WebSource::Folder(folder_source(&files)), hint)
+        }
     };
-    let app = App::new(device, queue, format, content);
+    let results = Rc::new(RefCell::new(VecDeque::new()));
+    let loader = WebLoader {
+        source: Rc::new(source),
+        results: Rc::clone(&results),
+        buffers: Rc::new(RefCell::new(Vec::new())),
+        images: Rc::new(RefCell::new(Vec::new())),
+        wake,
+    };
+    let app = App::new(device, queue, format, loader, hint);
     let config = wgpu::SurfaceConfiguration {
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
         format,
@@ -232,6 +285,7 @@ async fn start(
     surface.configure(app.device(), &config);
     let mut web = WebApp {
         app,
+        results,
         surface,
         config,
         canvas,

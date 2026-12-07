@@ -28,7 +28,8 @@ fn vs_main(
         1.0,
     );
     out.uv = uv.xy + c * uv.zw;
-    out.color = color;
+    // Quad colours are straight alpha, textures premultiplied: premultiply the tint too.
+    out.color = vec4f(color.rgb * color.a, color.a);
     return out;
 }
 

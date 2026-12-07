@@ -5,7 +5,7 @@ mod batch;
 use std::mem::size_of;
 
 use anyhow::{Context, Result};
-pub use batch::{Quad, QuadBatch, TextureId};
+pub use batch::{Blend, Quad, QuadBatch, TextureId};
 use wgpu::util::DeviceExt;
 
 use crate::layout::{self, DESIGN_HEIGHT, DESIGN_WIDTH};
@@ -76,7 +76,9 @@ struct Texture {
 pub struct Renderer {
     device: wgpu::Device,
     queue: wgpu::Queue,
-    pipeline: wgpu::RenderPipeline,
+    /// One pipeline per [`Blend`] mode.
+    opaque: wgpu::RenderPipeline,
+    alpha: wgpu::RenderPipeline,
     bind_layout: wgpu::BindGroupLayout,
     linear: wgpu::Sampler,
     nearest: wgpu::Sampler,
@@ -126,42 +128,49 @@ impl Renderer {
             constants: &constants,
             ..Default::default()
         };
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("quads"),
-            layout: Some(&layout),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vs_main"),
-                compilation_options: compilation_options.clone(),
-                buffers: &[Some(wgpu::VertexBufferLayout {
-                    array_stride: size_of::<Quad>() as wgpu::BufferAddress,
-                    step_mode: wgpu::VertexStepMode::Instance,
-                    attributes: &wgpu::vertex_attr_array![
-                        0 => Float32x4,
-                        1 => Float32x4,
-                        2 => Unorm8x4,
-                    ],
-                })],
-            },
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleStrip,
-                ..Default::default()
-            },
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fs_main"),
-                compilation_options,
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: target,
-                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            multiview_mask: None,
-            cache: None,
-        });
+        let pipeline = |blend| {
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("quads"),
+                layout: Some(&layout),
+                vertex: wgpu::VertexState {
+                    module: &shader,
+                    entry_point: Some("vs_main"),
+                    compilation_options: compilation_options.clone(),
+                    buffers: &[Some(wgpu::VertexBufferLayout {
+                        array_stride: size_of::<Quad>() as wgpu::BufferAddress,
+                        step_mode: wgpu::VertexStepMode::Instance,
+                        attributes: &wgpu::vertex_attr_array![
+                            0 => Float32x4,
+                            1 => Float32x4,
+                            2 => Unorm8x4,
+                        ],
+                    })],
+                },
+                primitive: wgpu::PrimitiveState {
+                    topology: wgpu::PrimitiveTopology::TriangleStrip,
+                    ..Default::default()
+                },
+                depth_stencil: None,
+                multisample: wgpu::MultisampleState::default(),
+                fragment: Some(wgpu::FragmentState {
+                    module: &shader,
+                    entry_point: Some("fs_main"),
+                    compilation_options: compilation_options.clone(),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: target,
+                        blend,
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                }),
+                multiview_mask: None,
+                cache: None,
+            })
+        };
+        let opaque = pipeline(None);
+        // Deviation from impacto, which blends straight alpha (GL_SRC_ALPHA): textures are
+        // premultiplied at load, so bilinear filtering never bleeds the colour of
+        // transparent pixels into edges.
+        let alpha = pipeline(Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING));
         let sampler = |filter| {
             device.create_sampler(&wgpu::SamplerDescriptor {
                 mag_filter: filter,
@@ -180,7 +189,8 @@ impl Renderer {
         Self {
             device,
             queue,
-            pipeline,
+            opaque,
+            alpha,
             bind_layout,
             linear,
             nearest,
@@ -199,7 +209,7 @@ impl Renderer {
         &self.queue
     }
 
-    /// Uploads an RGBA8 image (`width * height * 4` bytes, straight alpha). With `reuse`, the
+    /// Uploads an RGBA8 image (`width * height * 4` bytes, premultiplied alpha). With `reuse`, the
     /// texture is rewritten in place when it has the same size and filter, which spares a GPU
     /// allocation when the picture changes; otherwise `reuse` is freed.
     pub fn upload(
@@ -338,9 +348,16 @@ impl Renderer {
                     0.0,
                     1.0,
                 );
-                pass.set_pipeline(&self.pipeline);
                 let stride = size_of::<Quad>() as wgpu::BufferAddress;
+                let mut bound = None;
                 for draw in batch.draws() {
+                    if bound != Some(draw.blend) {
+                        pass.set_pipeline(match draw.blend {
+                            Blend::Opaque => &self.opaque,
+                            Blend::Alpha => &self.alpha,
+                        });
+                        bound = Some(draw.blend);
+                    }
                     let Some(texture) = &self.textures[draw.texture.0 as usize] else {
                         panic!("quad drawn with removed texture {:?}", draw.texture);
                     };

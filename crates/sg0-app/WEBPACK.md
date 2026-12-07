@@ -1,0 +1,95 @@
+# Paquet web de STEINS;GATE 0
+
+La version web lit le jeu depuis un **paquet** : chaque fichier de chaque archive `.mpk`
+devient un fichier à part, servi par n'importe quel serveur statique et chargé à la demande.
+Le paquet contient les fichiers du jeu de l'utilisateur : il reste sur son serveur personnel,
+il n'est jamais publié ni commité.
+
+## Préparer un paquet
+
+```sh
+sg0-app pack <USRDIR> <dossier-du-paquet> [archive...]
+```
+
+Sans nom d'archive, toutes les archives `.mpk` de `USRDIR` sont empaquetées ; avec des noms
+(`bg system`), seulement celles-là, et les autres archives déjà présentes dans le paquet sont
+gardées. La commande est incrémentale : un fichier déjà présent (même contenu, donc même nom)
+n'est pas réécrit. Chaque fichier est écrit sous un nom temporaire puis renommé, si bien
+qu'un paquet en cours de mise à jour reste cohérent.
+
+## Format (version 1)
+
+```text
+<paquet>/
+  manifest.txt                              seul fichier modifiable
+  <archive>/index-<hash>.txt                index de l'archive, immuable
+  <archive>/<hash>.<ext>                    une entrée, immuable
+```
+
+- `<archive>` est le nom du `.mpk` sans extension, en minuscules (`bg`, `system`, `voice`...).
+- `<hash>` est le XXH3 128 bits du contenu du fichier, en 32 chiffres hexadécimaux
+  minuscules. Un nom désigne donc toujours le même contenu : ces fichiers peuvent être mis en
+  cache pour toujours (`Cache-Control: immutable`), et deux entrées identiques n'en font
+  qu'un.
+- `<ext>` est l'extension de l'entrée en minuscules (`png`, `ogg`, `scx`...), ou `bin` si
+  elle n'est pas courte et alphanumérique ; elle ne sert qu'aux types MIME et à la lecture
+  humaine.
+- Tous les noms de fichiers sont « simples » : minuscules, chiffres, `-`, `_` et `.`, sans
+  point initial. Le lecteur refuse tout autre chemin, rien ne peut pointer hors du paquet.
+
+### `manifest.txt`
+
+Texte UTF-8, une ligne par archive, triées par nom :
+
+```text
+sg0-pack 1
+bg bg/index-00e6b1705bf58fef17bdc634a2246a77.txt
+system system/index-ef1fee0f96e95b166e10af6e804ca243.txt
+```
+
+C'est le seul fichier qui change d'une préparation à l'autre : le client le recharge à chaque
+démarrage (`cache: "no-cache"`), et le service worker le garde pour le hors-ligne.
+
+### Index d'une archive
+
+Texte UTF-8, une ligne par entrée, **triées par id strictement croissant** (le client y
+cherche par dichotomie), champs séparés par des tabulations :
+
+```text
+sg0-pack-index 1
+<id>	<taille>	<format>	<fichier>	<nom>
+0	2875127	orig	8cdce2dfa23117d423f11735bc88a8d6.png	BG01A.png
+```
+
+| Champ | Sens |
+|---|---|
+| `id` | identifiant de l'entrée dans l'archive, celui des scripts du jeu (`u32`) |
+| `taille` | octets du fichier du paquet |
+| `format` | encodage du fichier (voir ci-dessous) |
+| `fichier` | nom du fichier dans le dossier de l'archive |
+| `nom` | nom de l'entrée dans le `.mpk` ; dernier champ, il peut contenir des espaces |
+
+### Formats
+
+| Format | Contenu |
+|---|---|
+| `orig` | les octets de l'entrée tels que le jeu les a, après décompression MPK |
+
+Le champ `format` permet un encodage différent par entrée : un réencodage plus léger
+(WebP, textures GPU ASTC ou ETC2...) ajoutera ses propres valeurs, avec des mesures. Un
+lecteur qui ne connaît pas un format garde l'entrée dans l'index et refuse seulement de la
+lire, avec un message qui le dit.
+
+## Servir le paquet
+
+N'importe quel serveur statique convient. La page cherche le paquet à `./pack/` sur le
+même serveur, ou à l'adresse donnée par `?pack=<url>`. Un paquet sur une autre origine doit
+envoyer les en-têtes CORS (et `Cross-Origin-Resource-Policy` si la page est isolée).
+
+```sh
+web/build.sh                                  # construit target/web
+python web/serve.py --pack <dossier-du-paquet>  # http://127.0.0.1:8080/
+```
+
+`tools/live-server.py --pack <dossier-du-paquet>` sert de la même façon la dernière version
+construite de la branche suivie.

@@ -1,12 +1,13 @@
 //! A built-in 8x8 bitmap font (public domain IBM PC glyphs from `font8x8`), for messages
 //! shown before the game's own fonts are loaded, such as "game data not found".
 //!
-//! The atlas also holds one white cell, so plain rectangles share the font's texture and draw
+//! The atlas is white on transparent black, which premultiplied alpha leaves unchanged. It
+//! also holds one white cell, so plain rectangles share the font's texture and draw
 //! in the same batch as the text.
 
 use font8x8::legacy::{BASIC_LEGACY, LATIN_LEGACY};
 
-use crate::render::{Quad, QuadBatch, TextureId};
+use crate::render::{Blend, Quad, QuadBatch, TextureId};
 
 const CELL: u32 = 8;
 const COLUMNS: u32 = 16;
@@ -72,6 +73,7 @@ impl Font {
     pub fn rect(&self, batch: &mut QuadBatch, dst: [f32; 4], color: [u8; 4]) {
         batch.push(
             self.texture,
+            Blend::Alpha,
             Quad {
                 dst,
                 uv: cell_uv(WHITE_CELL),
@@ -100,6 +102,7 @@ impl Font {
                     let dst = [x + f32::from(column) * size, top, size, size];
                     batch.push(
                         self.texture,
+                        Blend::Alpha,
                         Quad {
                             dst,
                             uv: cell_uv(cell_of(c)),

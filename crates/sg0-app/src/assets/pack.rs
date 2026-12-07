@@ -1,0 +1,226 @@
+//! The web pack: each archive entry as a file of its own, named after its content, with a
+//! small text index per archive. Described in `WEBPACK.md`; written by `sg0-app pack`, read
+//! by the web build.
+
+use std::fmt::Write as _;
+
+use anyhow::{Context, Result, bail, ensure};
+
+use super::FileId;
+
+/// The only mutable file of a pack: it names the index of each archive.
+pub const MANIFEST: &str = "manifest.txt";
+const MANIFEST_HEADER: &str = "sg0-pack 1";
+const INDEX_HEADER: &str = "sg0-pack-index 1";
+
+/// How an entry's file is encoded.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Format {
+    /// The entry's bytes as the game has them (after MPK decompression).
+    Orig,
+    /// Written by a newer packer (WebP, GPU textures...): kept, refused when read.
+    Unknown(String),
+}
+
+impl Format {
+    fn parse(s: &str) -> Self {
+        match s {
+            "orig" => Self::Orig,
+            other => Self::Unknown(other.to_owned()),
+        }
+    }
+
+    pub fn as_str(&self) -> &str {
+        match self {
+            Self::Orig => "orig",
+            Self::Unknown(s) => s,
+        }
+    }
+}
+
+/// One line of an archive index.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PackEntry {
+    pub id: FileId,
+    /// Bytes of the file.
+    pub size: u64,
+    pub format: Format,
+    /// File name, relative to the archive's folder.
+    pub file: String,
+    /// The entry's name in the archive.
+    pub name: String,
+}
+
+/// A manifest line: an archive and the path of its index, relative to the pack.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ArchiveIndex {
+    pub archive: String,
+    pub index: String,
+}
+
+/// Pack file names are plain: lowercase letters, digits, `-`, `_` and `.`, with no leading
+/// dot. Nothing in a pack can point outside it.
+pub fn is_plain_name(name: &str) -> bool {
+    !name.is_empty()
+        && !name.starts_with('.')
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"-_.".contains(&b))
+}
+
+/// `archive/name` with both parts plain.
+fn is_plain_path(path: &str) -> bool {
+    path.split_once('/')
+        .is_some_and(|(dir, file)| is_plain_name(dir) && is_plain_name(file))
+}
+
+/// # Errors
+/// Not a manifest of this version, or a malformed line.
+pub fn parse_manifest(text: &str) -> Result<Vec<ArchiveIndex>> {
+    let mut lines = text.lines();
+    ensure!(
+        lines.next() == Some(MANIFEST_HEADER),
+        "not a pack manifest (expected \"{MANIFEST_HEADER}\" on the first line)"
+    );
+    lines
+        .filter(|line| !line.is_empty())
+        .map(|line| {
+            let (archive, index) = line
+                .split_once(' ')
+                .with_context(|| format!("malformed manifest line {line:?}"))?;
+            ensure!(
+                is_plain_name(archive) && is_plain_path(index),
+                "malformed manifest line {line:?}"
+            );
+            Ok(ArchiveIndex {
+                archive: archive.to_owned(),
+                index: index.to_owned(),
+            })
+        })
+        .collect()
+}
+
+pub fn format_manifest(archives: &[ArchiveIndex]) -> String {
+    let mut text = format!("{MANIFEST_HEADER}\n");
+    for a in archives {
+        // Writing to a String cannot fail.
+        let _ = writeln!(text, "{} {}", a.archive, a.index);
+    }
+    text
+}
+
+/// # Errors
+/// Not an index of this version, a malformed line, or ids not strictly increasing.
+pub fn parse_index(text: &str) -> Result<Vec<PackEntry>> {
+    let mut lines = text.lines();
+    ensure!(
+        lines.next() == Some(INDEX_HEADER),
+        "not a pack index (expected \"{INDEX_HEADER}\" on the first line)"
+    );
+    let mut entries: Vec<PackEntry> = Vec::new();
+    for line in lines.filter(|line| !line.is_empty()) {
+        let bad = || format!("malformed index line {line:?}");
+        let mut fields = line.splitn(5, '\t');
+        let mut field = || fields.next().with_context(bad);
+        let id = FileId(field()?.parse().with_context(bad)?);
+        let size = field()?.parse().with_context(bad)?;
+        let format = Format::parse(field()?);
+        let file = field()?;
+        let name = field()?;
+        ensure!(is_plain_name(file), "{}", bad());
+        if let Some(previous) = entries.last()
+            && previous.id >= id
+        {
+            bail!("index ids are not strictly increasing at {line:?}");
+        }
+        entries.push(PackEntry {
+            id,
+            size,
+            format,
+            file: file.to_owned(),
+            name: name.to_owned(),
+        });
+    }
+    Ok(entries)
+}
+
+/// # Errors
+/// An entry name holds a tab or a line break, which the format cannot carry.
+pub fn format_index(entries: &[PackEntry]) -> Result<String> {
+    let mut text = format!("{INDEX_HEADER}\n");
+    for e in entries {
+        ensure!(
+            !e.name.contains(['\t', '\n', '\r']),
+            "entry name {:?} cannot be written to an index",
+            e.name
+        );
+        let _ = writeln!(
+            text,
+            "{}\t{}\t{}\t{}\t{}",
+            e.id.0,
+            e.size,
+            e.format.as_str(),
+            e.file,
+            e.name
+        );
+    }
+    Ok(text)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn entry(id: u32, name: &str) -> PackEntry {
+        PackEntry {
+            id: FileId(id),
+            size: 12,
+            format: Format::Orig,
+            file: format!("{id:032x}.png"),
+            name: name.to_owned(),
+        }
+    }
+
+    #[test]
+    fn index_round_trips_with_spaces_in_names() {
+        let entries = [entry(0, "BG01A.png"), entry(7, "a name with spaces.png")];
+        let text = format_index(&entries).unwrap();
+        assert_eq!(parse_index(&text).unwrap(), entries);
+    }
+
+    #[test]
+    fn unknown_formats_are_kept() {
+        let text = "sg0-pack-index 1\n3\t9\twebp-q90\tab.webp\tBG.png\n";
+        assert_eq!(
+            parse_index(text).unwrap()[0].format,
+            Format::Unknown("webp-q90".into())
+        );
+    }
+
+    #[test]
+    fn index_rejects_unsorted_ids_paths_and_bad_headers() {
+        let unsorted = format_index(&[entry(5, "a"), entry(5, "b")]).unwrap();
+        assert!(parse_index(&unsorted).is_err());
+        assert!(parse_index("sg0-pack-index 1\n1\t2\torig\t../x\tn\n").is_err());
+        assert!(parse_index("sg0-pack-index 1\n1\t2\torig\n").is_err());
+        assert!(parse_index("sg0-pack-index 2\n").is_err());
+        let mut tab = entry(1, "a\tb");
+        tab.name = "a\tb".into();
+        assert!(format_index(&[tab]).is_err());
+    }
+
+    #[test]
+    fn manifest_round_trips_and_rejects_paths_out_of_the_pack() {
+        let archives = [ArchiveIndex {
+            archive: "bg".into(),
+            index: "bg/index-0123abcd.txt".into(),
+        }];
+        assert_eq!(
+            parse_manifest(&format_manifest(&archives)).unwrap(),
+            archives
+        );
+        assert!(parse_manifest("sg0-pack 1\nbg ../index.txt\n").is_err());
+        assert!(parse_manifest("sg0-pack 1\nbg /etc/passwd\n").is_err());
+        assert!(parse_manifest("hello\n").is_err());
+    }
+}

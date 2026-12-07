@@ -1,5 +1,5 @@
 //! Platform shells around the shared core: each one owns the window or canvas, the input and
-//! the access to the game files.
+//! the choice of a game file source.
 
 #[cfg(target_os = "android")]
 pub mod android;
@@ -7,5 +7,7 @@ pub mod android;
 pub mod desktop;
 #[cfg(not(target_arch = "wasm32"))]
 mod native;
+#[cfg(not(any(target_os = "android", target_arch = "wasm32")))]
+mod pack;
 #[cfg(target_arch = "wasm32")]
 pub mod web;
