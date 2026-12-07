@@ -19,3 +19,28 @@ debug = "line-tables-only"
 debug = false
 # zlib in an unoptimized build makes reading the 7 GB of game data painfully slow.
 opt-level = 2
+
+# Shipped builds (APK, wasm, PC release). Optimised for size, except the crates that decode
+# game data: measured in the browser, the wasm shrinks from 3.4 to 2.5 MB and a background
+# still loads in 31 ms (86 ms with everything at "s").
+[profile.release]
+opt-level = "s"
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true
+
+[profile.release.package.impacto-io]
+opt-level = 3
+[profile.release.package.png]
+opt-level = 3
+[profile.release.package.fdeflate]
+opt-level = 3
+[profile.release.package.miniz_oxide]
+opt-level = 3
+[profile.release.package.flate2]
+opt-level = 3
+[profile.release.package.crc32fast]
+opt-level = 3
+[profile.release.package.adler2]
+opt-level = 3
