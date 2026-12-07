@@ -429,3 +429,38 @@ fn calc_uses_the_games_sine_and_rounding() {
     // Division by zero: infinity, which x86 truncates to i32::MIN.
     assert_eq!(run.global(4), i32::MIN);
 }
+
+#[test]
+fn a_key_wait_ends_on_advance_or_after_its_auto_time() {
+    let mut a = Asm::default();
+    a.label();
+    // Messages may advance: $W[SW_GAMESTATE] = 1, no system message.
+    a.set_global(vars::SW_GAMESTATE as i32, 1)
+        .set_global(vars::SW_SYSMESALPHA as i32, 0xFF);
+    // KeyWait(0, 0), KeyWait(1), $W[1] = 1, End.
+    a.ins(0x00, 0x4C, &[&[0], &e(0)]).ins(0x00, 0x4C, &[&[1]]);
+    a.set_global(1, 1).ins(0x00, 0x00, &[]);
+    let script = a.script(&[]);
+    let mut run = Run::new(vec![(6, script.clone())]);
+    for _ in 0..300 {
+        run.frame(Input::default());
+    }
+    assert_eq!(run.global(1), 0);
+    run.frame(Input {
+        advance: true,
+        ..Input::default()
+    });
+    assert_eq!(run.global(1), 1);
+    // In auto mode 180 frames of counter last 60 frames at the default speed.
+    let mut run = Run::new(vec![(6, script)]);
+    let auto = Input {
+        auto_mode: true,
+        ..Input::default()
+    };
+    for _ in 0..60 {
+        run.frame(auto);
+    }
+    assert_eq!(run.global(1), 0);
+    run.frame(auto);
+    assert_eq!(run.global(1), 1);
+}

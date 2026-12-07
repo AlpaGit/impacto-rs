@@ -65,6 +65,32 @@ fn record_word(threads: &[Thread], thread: usize, index: i32) -> Option<(usize, 
     (t < threads.len()).then_some((t, w))
 }
 
+/// The frame's message input (`Game.exe` 0x2EE5724, 0x2EE565C, 0x2EE572C).
+#[derive(Clone, Copy)]
+pub(crate) struct MessageInput {
+    /// The player asked to go on this frame.
+    pub(crate) advance: bool,
+    /// Fast forward.
+    pub(crate) skip: bool,
+    /// What a `KeyWait` counter loses this frame; `NO_RATE` keeps it.
+    pub(crate) rate: u32,
+}
+
+impl Default for MessageInput {
+    fn default() -> Self {
+        Self {
+            advance: false,
+            skip: false,
+            rate: NO_RATE,
+        }
+    }
+}
+
+/// The game's rate words: none (the counter holds), fast forward, default auto speed.
+pub(crate) const NO_RATE: u32 = 0xFFFF_1000;
+const FAST_RATE: u32 = 0x3FFF_0000;
+const DEFAULT_AUTO_SPEED: u32 = 0x300;
+
 /// Thread and group state flags (impacto's `ThreadStateFlag`).
 pub(crate) const TF_DESTROY: u32 = 0x0800_0000;
 pub(crate) const TF_DISPLAY: u32 = 0x2000_0000;
@@ -313,8 +339,12 @@ pub struct Vm {
     run_len: usize,
     /// The script `ScriptLoad` or `LoadJump` is reading, completed the next time it runs.
     pub(crate) loading: Option<Loading>,
-    /// Counter of `SkipWait` (`Game.exe` 0x2ED14D4).
-    pub(crate) skip_wait: i32,
+    /// Counter of `KeyWait` (`Game.exe` 0x2ED14D4).
+    pub(crate) key_wait: i32,
+    /// The frame's message input as the game derives it from the pad.
+    pub(crate) message: MessageInput,
+    /// What auto mode takes off a `KeyWait` counter each frame (the game's option, 0x2EE7688).
+    auto_speed: u32,
     pub(crate) switch_value: i32,
     /// State of the C runtime's `rand()`, which the game's `$Rand` calls.
     pub(crate) rng: u32,
@@ -357,7 +387,9 @@ impl Vm {
             run: [0; MAX_THREADS],
             run_len: 0,
             loading: None,
-            skip_wait: 0,
+            key_wait: 0,
+            message: MessageInput::default(),
+            auto_speed: DEFAULT_AUTO_SPEED,
             switch_value: 0,
             rng: seed,
             frame: 0,
@@ -391,11 +423,44 @@ impl Vm {
             source: Box::new(f),
         })?;
         vm.threads[id].set_ip(label0);
-        // impacto's Vm::Init: "global animation multiplier maybe?"
-        vm.globals[2200] = 1;
-        // The PC version is installed: scripts wait for 100 before some chapters.
-        vm.globals[vars::SW_SINSTALL_ALL] = 100;
+        // impacto sets `$W[2200] = 1` here. The game starts from cleared memory, and its start
+        // script's first instructions include `MSinit(0)`, which sets the defaults (among
+        // them `$W[3373] = 100`, the installed percentage) and leaves `$W[2200]` at 0.
         Ok(vm)
+    }
+
+    /// Sets the auto mode speed of the options, in the game's units: 0x300 by default
+    /// (`Game.exe` 0x4527F8), a `KeyWait` of 180 frames then lasting 60.
+    pub fn set_auto_speed(&mut self, speed: u16) {
+        self.auto_speed = u32::from(speed);
+    }
+
+    /// The game's per-frame message input (`Game.exe` 0x489E10), for the waits that read it:
+    /// cleared each frame, filled only while messages may advance (`SW_GAMESTATE` bit 0 set
+    /// and bit 2 clear, no global system message, interface shown).
+    fn message_input(&self) -> MessageInput {
+        let mut m = MessageInput::default();
+        let open = self.globals[vars::SW_GAMESTATE] & 5 == 1
+            && self.globals[vars::SW_SYSMESALPHA] == 0xFF
+            && !self.engine_flag(vars::SF_UIHIDDEN);
+        if !open {
+            return m;
+        }
+        if self.input.auto_mode {
+            m.rate = self.auto_speed;
+        }
+        // Fast forward (0x48A3FC) and the advance button or a click (0x48A507) both end
+        // waits at once.
+        if self.input.skip {
+            m.skip = true;
+            m.advance = true;
+            m.rate = FAST_RATE;
+        }
+        if self.input.advance {
+            m.advance = true;
+            m.rate = FAST_RATE;
+        }
+        m
     }
 
     /// Frames run since the start; the scripts count time in frames of 1/60 s.
@@ -449,6 +514,7 @@ impl Vm {
         F: FnMut(VmEvent<'_>),
     {
         self.input = *input;
+        self.message = self.message_input();
         self.follow_movie();
         let mut ctx = Ctx { scripts, events };
         let mut len = 0;

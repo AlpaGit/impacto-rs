@@ -17,6 +17,12 @@ pub const SW_SYSSEL: usize = 2128;
 pub const SW_LINEID: usize = 2345;
 pub const SW_SCRIPTID: usize = 2346;
 pub const SW_SAVEERRORCODE: usize = 3333;
+/// Bit 0: the game's messages may advance; bit 2: a menu is up (scripts set it).
+pub const SW_GAMESTATE: usize = 2113;
+/// The global system message shown, 0xFF for none (impacto's name; `Game.exe` 0x47F3EB).
+pub const SW_SYSMESALPHA: usize = 3370;
+/// The interface is hidden: messages do not advance (impacto's name).
+pub const SF_UIHIDDEN: usize = 1244;
 /// Percentage of the game installed (consoles install while playing; on PC, always 100).
 pub const SW_SINSTALL_ALL: usize = 3373;
 pub const SW_SCRIPTNO0: usize = 4340;

@@ -135,9 +135,9 @@ ops! {
     0x00:0x44 => SystemMenu,
     0x00:0x46 => GetSystemStatus,
     0x00:0x4B => SysSeload,
-    // SG0, a dummy in Chaos;Child: `(0, frames)` arms a counter, `(1)` waits until fast
-    // forward clears it (`Game.exe` 0x482BE0). Our name.
-    0x00:0x4C => SkipWait,
+    // SG0, a dummy in Chaos;Child: a wait for a key, `(0, frames)` arming its auto-mode
+    // counter, `(1)` waiting (`Game.exe` 0x482BE0). Our name.
+    0x00:0x4C => KeyWait,
     0x00:0x50 => PressStartNew,
     0x00:0x51 => GlobalSystemMessage,
     0x00:0x53 => ClickOnJump,
@@ -495,7 +495,7 @@ fn operands(r: &mut Reader, op: Op) -> Result<()> {
             }
             Ok(())
         }
-        SkipWait => {
+        KeyWait => {
             if r.byte()? == 0 {
                 r.expr()?;
             }

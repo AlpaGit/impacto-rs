@@ -24,6 +24,7 @@ pub mod decode;
 mod event;
 mod exec;
 pub mod expr;
+mod msinit;
 pub mod script;
 pub mod text;
 pub mod vars;

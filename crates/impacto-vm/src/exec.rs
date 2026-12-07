@@ -13,7 +13,7 @@ use crate::script::{Script, ScriptId};
 use crate::text::Text;
 use crate::vars;
 use crate::vm::{
-    CALL_STACK, Ctx, Fault, Flow, Loading, MAX_BUFFERS, MAX_CHOICES, MAX_PAGES, Operands,
+    CALL_STACK, Ctx, Fault, Flow, Loading, MAX_BUFFERS, MAX_CHOICES, MAX_PAGES, NO_RATE, Operands,
     ScriptSource, StringRef, TF_DESTROY, TF_PAUSE, Vm, thread_pointer, word,
 };
 
@@ -100,7 +100,7 @@ impl Vm {
                 } else {
                     frames & 0x3FF
                 };
-                if ins.op == Mwait && self.input.skip {
+                if ins.op == Mwait && self.message.skip {
                     *counter = 0;
                 }
                 if *counter > 0 {
@@ -316,20 +316,26 @@ impl Vm {
                 1 | 5 => {}
                 kind => return Err(Fault::Unsupported(kind)),
             },
-            // SG0: `(0, frames)` arms a counter of `(frames or 180) << 8`, `(1)` waits while
-            // it is not 0 (0x482BE0). Fast forward clears it; otherwise the game takes its
-            // rate from a word that only fast forward sets, so the counter does not move.
-            SkipWait => match o.byte()? {
+            // SG0's wait for a key with the key-wait icon (0x482BE0): `(0, frames)` arms a
+            // counter of `(frames or 180) << 8`; `(1)` waits until the player advances or
+            // fast-forwards, the counter running down only in auto mode (one frame of the
+            // default auto speed takes off 0x300).
+            KeyWait => match o.byte()? {
                 0 => {
                     let frames = self.eval(id, o.expr()?)?;
                     let frames = if frames == 0 { 180 } else { frames };
-                    self.skip_wait = frames.wrapping_shl(8);
+                    self.key_wait = frames.wrapping_shl(8);
                 }
                 1 => {
-                    if self.input.skip {
-                        self.skip_wait = 0;
+                    let m = self.message;
+                    if m.skip || m.advance {
+                        self.key_wait = 0;
+                    } else if m.rate < NO_RATE {
+                        // Unsigned, times the game's frame multiplier, which stays 1.
+                        let left = self.key_wait as u32;
+                        self.key_wait = left.saturating_sub(m.rate) as i32;
                     }
-                    if self.skip_wait != 0 {
+                    if self.key_wait != 0 {
                         return Ok(Flow::Retry);
                     }
                 }
@@ -750,7 +756,7 @@ impl Vm {
                 let value = match kind {
                     1..=4 | 15 => 1,
                     11..=14 | 17 => 0,
-                    5 => i32::from(self.input.skip),
+                    5 => i32::from(self.message.skip),
                     10 => i32::from(self.input.auto_mode),
                     // Past the game's table the answer is left as it was.
                     ..=-1 | 18.. => self.threads[id].words[word::SCR_PARAM],
@@ -761,6 +767,12 @@ impl Vm {
             }
             // SG0: the game only steps over its type byte (0x485A80).
             Unk101B => {}
+            MSinit => {
+                let kind = self.eval(id, o.expr()?)?;
+                if !self.ms_init(kind) {
+                    return Err(Fault::Unsupported(kind as u8));
+                }
+            }
             SystemMenu | SaveMenu | Option | Album | SoundMenu | MovieMode | ClistInit | Help
             | Tips | MesRev | LoadData | Phone => {
                 let kind = o.byte()?;
@@ -770,7 +782,7 @@ impl Vm {
 
             // Effects for a renderer, platform services and bookkeeping that do not change
             // what the scripts do next.
-            MSinit | BGsetLink | BGeffectWave | CharaLayerLoad | CreateSurf | SetMesModeFormat
+            BGsetLink | BGeffectWave | CharaLayerLoad | CreateSurf | SetMesModeFormat
             | SetNGmoji | SetTextTable | SetRevMes | SysSel | LoadMovie | PlayMovieMemory
             | SFDpause | VoiceTableLoad | BGMflag | BGMduelPlay | SNDpause | ResetSoundAll
             | SNDloadStop | SysSeload | AutoSave | SetDic | SetEVflag | SetCutin | SetPlayMode
