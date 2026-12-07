@@ -23,16 +23,19 @@ MINGW* | MSYS* | CYGWIN*)
 	tools="${SG0_TOOLS:-$(cygpath -u "$LOCALAPPDATA")/sg0-tools}"
 	exe=.exe
 	platform=x86_64-windows
+	triple=x86_64-pc-windows-msvc
 	;;
 Linux)
 	tools="${SG0_TOOLS:-${XDG_CACHE_HOME:-$HOME/.cache}/sg0-tools}"
 	exe=
 	platform=x86_64-linux
+	triple=x86_64-unknown-linux-musl
 	;;
 Darwin)
 	tools="${SG0_TOOLS:-$HOME/Library/Caches/sg0-tools}"
 	exe=
 	platform="$(uname -m)-macos"
+	triple="$(uname -m | sed 's/arm64/aarch64/')-apple-darwin"
 	;;
 *)
 	echo "unsupported host $(uname -s)" >&2
@@ -54,11 +57,19 @@ bindgen_version="$(sed -n '/^name = "wasm-bindgen"$/{n;s/^version = "\(.*\)"$/\1
 if [ "$(wasm-bindgen --version 2>/dev/null || true)" = "wasm-bindgen $bindgen_version" ]; then
 	bindgen=wasm-bindgen
 else
-	bindgen="$tools/wasm-bindgen-$bindgen_version/bin/wasm-bindgen$exe"
+	# The project's prebuilt release: building it needs a C compiler on the PATH. No
+	# checksum is published; HTTPS from the official repository, then the version is checked.
+	name="wasm-bindgen-$bindgen_version-$triple"
+	bindgen="$tools/$name/wasm-bindgen$exe"
 	if [ ! -x "$bindgen" ]; then
-		# x.sh: the CLI is built for the host, with its linker.
-		./x.sh install wasm-bindgen-cli --version "$bindgen_version" --locked \
-			--root "$tools/wasm-bindgen-$bindgen_version"
+		curl -fsSL -o "$tools/$name.tar.gz" \
+			"https://github.com/wasm-bindgen/wasm-bindgen/releases/download/$bindgen_version/$name.tar.gz"
+		tar -xzf "$tools/$name.tar.gz" -C "$tools"
+		rm "$tools/$name.tar.gz"
+	fi
+	if [ "$("$bindgen" --version)" != "wasm-bindgen $bindgen_version" ]; then
+		echo "$bindgen is not wasm-bindgen $bindgen_version" >&2
+		exit 1
 	fi
 fi
 
