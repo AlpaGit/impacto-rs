@@ -7,7 +7,7 @@
 //! 0x46ED70). The options' third row (0x4724C0 toggles `$W[2016]` on it) is never reached
 //! either: the routine fixes the row count at two.
 
-use super::{PHONE_B, PhoneScreen, close_keys, label, phone_text, sw};
+use super::{LAYER_ROWS, PHONE_B, PhoneScreen, close_keys, label, phone_text, sw};
 use crate::draw::{Alpha, DrawCmd, DrawList, HitRect, Rect, Surface};
 use crate::input::{ACCEPT, CANCEL, MenuInput};
 use crate::script::ScriptVars;
@@ -15,7 +15,6 @@ use crate::text::Strings;
 use impacto_vm::pad;
 use impacto_vm::phone::PhoneTables;
 
-const LAYER_ROWS: u8 = 0x16;
 /// The ringtone chosen (its place in the table) and its sound; the message tone's.
 const SW_RINGTONE: usize = 2013;
 const SW_RING_SOUND: usize = 2011;

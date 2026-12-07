@@ -461,7 +461,8 @@ pub struct Wrap {
     pub y: i32,
     /// Line width; 0 for the default (1280).
     pub max_width: u32,
-    /// Lines skipped before the first drawn, and the line drawing stops at.
+    /// Lines skipped before the first drawn, and how many lines are drawn after them
+    /// (`Game.exe` 0x461220 counts again from 0 once past the skipped ones).
     pub first_line: u32,
     pub end_line: u32,
     /// 0xRRGGBB; black draws a shadow (colour codes pick their shadow colour).

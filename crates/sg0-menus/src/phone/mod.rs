@@ -8,9 +8,9 @@
 //! right. The script counts `$W[6601]` from 0 to 29 to bring it in and picks the screen in
 //! `$W[6602]`; flags 2603 and 2604 ask it to put the phone away.
 //!
-//! Every mode of `Phone(2)` but RINE's conversation (8, which waits for the VM's reply
-//! records): home (1) and the screens the script puts in its place (13, 17, 18), contacts
-//! (9) and the call question (10), RINE's messages (7), the options (3) with the
+//! Every mode of `Phone(2)`: home (1) and the screens the script puts in its place (13,
+//! 17, 18), contacts (9) and the call question (10), RINE's messages (7) and conversation
+//! (8, moved on by the VM through [`PhoneRequest`]), the options (3) with the
 //! wallpapers (4, 22), ringtones (5), message tone (6) and stamp sets (21), Amadeus (19,
 //! 20), turning off (2), calls under way (14 to 16) and the frozen screen (11, 12). Mode 0
 //! is the glass alone.
@@ -22,6 +22,7 @@ pub mod rine;
 pub mod settings;
 pub mod special;
 
+pub use rine::{PhoneRequest, REPLY_ACHIEVEMENT};
 pub use settings::PhoneSound;
 
 use crate::Language;
@@ -84,6 +85,8 @@ const SF_HOME_B: usize = 2743;
 const SF_HOME_C: usize = 2749;
 /// The script holds a call: cancel and the close keys do nothing.
 const SF_HELD: usize = 2747;
+/// Hit layer of the lists' rows.
+const LAYER_ROWS: u8 = 0x16;
 /// Hit layer of the dialogs' answers.
 const LAYER_DIALOG: u8 = 0x19;
 /// Hit layer of the handset, which keeps clicks from the scene behind.
@@ -126,6 +129,8 @@ pub struct PhoneScreen {
     /// The RINE messages measured so far, as the VM holds them.
     laid: Vec<rine::Laid>,
     settings: settings::Settings,
+    /// The reply arrow under the pointer (`Game.exe` 0x5CBAE0).
+    arrow: Option<usize>,
     /// The incoming call's answers move 32 pixels left in Chinese (`Game.exe` 0x198A374).
     shift: i32,
 }
@@ -143,6 +148,7 @@ impl PhoneScreen {
             // Built once, as long as the VM's message array.
             laid: Vec::with_capacity(impacto_vm::phone::MAX_MESSAGES),
             settings: settings::Settings::default(),
+            arrow: None,
             shift: if chinese { -32 } else { 0 },
         }
     }
@@ -166,7 +172,9 @@ impl PhoneScreen {
         vars.set_work(sw::CONTACT, 0);
     }
 
-    /// `Phone(2)` (`Game.exe` 0x472B50). `hits` are the rectangles of the last draw.
+    /// `Phone(2)` (`Game.exe` 0x472B50). `hits` are the rectangles of the last draw. RINE's
+    /// conversation returns what the VM should do; the host applies it, then measures with
+    /// [`PhoneScreen::measure_after`].
     pub fn update(
         &mut self,
         vars: &mut impl ScriptVars,
@@ -174,8 +182,9 @@ impl PhoneScreen {
         sound: &mut impl PhoneSound,
         input: &mut MenuInput,
         hits: &[HitRect],
-    ) {
+    ) -> Option<PhoneRequest> {
         let tables = &phone.tables;
+        let mut request = None;
         match vars.work(sw::MODE) {
             1 if vars.flag(SF_HOME_A) => special::update_call(vars, input, hits),
             1 if vars.flag(SF_HOME_C) => special::update_question(vars, input, hits),
@@ -183,7 +192,14 @@ impl PhoneScreen {
             1 => home::update(self, vars, &phone.tables, input, hits),
             9 => contacts::update(self, vars, &phone.tables, input, hits),
             10 => contacts::update_call(self, vars, input, hits),
-            7 => rine::update_view(vars, input, true),
+            7 => {
+                rine::update_view(vars, input, true);
+                vars.set_flag(SF_NEW_MESSAGE, false);
+            }
+            8 => {
+                request = rine::update_conversation(self, vars, phone, input, hits);
+                vars.set_flag(SF_NEW_MESSAGE, false);
+            }
             3 => settings::update(self, vars, tables, sound, input, hits),
             4 => settings::update_wallpaper(self, vars, tables, input),
             5 | 6 => settings::update_ringtone(self, vars, tables, sound, input, hits),
@@ -200,6 +216,7 @@ impl PhoneScreen {
             input.right_click = false;
             input.middle_click = false;
         }
+        request
     }
 
     /// `Game.exe` 0x46B870 then 0x46BC00: the screen first drawn into a texture when it
@@ -295,7 +312,7 @@ impl PhoneScreen {
             18 => special::draw_question(vars, tables, strings, [x, y], a, out),
             9 => contacts::draw(self, vars, tables, strings, [x, y], a, out),
             10 => contacts::draw_call(self, vars, tables, strings, [x, y], a, out),
-            7 => rine::draw(self, vars, phone, strings, [x, y], a, out),
+            7 | 8 => rine::draw(self, vars, phone, strings, [x, y], a, out),
             3 => settings::draw(self, vars, tables, strings, [x, y], a, out),
             4 => settings::draw_wallpaper(self, tables, [x, y], a, out),
             5 | 6 => settings::draw_ringtone(self, vars, tables, strings, [x, y], a, out),
@@ -377,6 +394,7 @@ fn phone_text(tables: &PhoneTables, n: u16) -> StrRef {
 /// L2 and R2 together, a key (the keyboard's action 62, `Game.exe` 0x46B010) or the middle
 /// button put the phone away, from any screen; the press is used up.
 fn close_keys(vars: &mut impl ScriptVars, input: &mut MenuInput) -> bool {
+    // TEMP: also take keyboard action 62 once MenuInput carries the keyboard actions (waits for: sg0-app to fill a new MenuInput::keys_pressed)
     if input.pressed & pad::CUSTOM[22] != pad::CUSTOM[22] && !input.middle_click {
         return false;
     }

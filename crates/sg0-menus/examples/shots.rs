@@ -722,6 +722,38 @@ fn main() -> Result<()> {
         frame(&mut vars, &mut screen, &mut list);
         shots.save(name, &list)?;
     }
+
+    // RINE's conversation: two text replies offered, the second under the cursor, then
+    // three stamps to pick.
+    use impacto_vm::phone::{Conversation, Reply, Typing};
+    use sg0_menus::phone::PhoneRequest;
+    let reply = |text| Reply { text, label: 0 };
+    let mut c = Conversation {
+        sender: 0,
+        reply_count: 2,
+        selected: 1,
+        ..Conversation::default()
+    };
+    c.replies[0] = reply(5);
+    c.replies[1] = reply(6);
+    phone.state.conversation = Some(c);
+    phone.state.typing = Typing::Text(6);
+    vars.set_work(6602, 8);
+    vars.set_work(6656, 1);
+    screen.measure_after(&mut vars, &phone, &strings, PhoneRequest::Select(1));
+    list.clear();
+    scene_under(&mut list);
+    screen.draw(&mut vars, &phone, &strings, &mut list);
+    shots.save("phone-rine-reply", &list)?;
+    c.mode = 1;
+    c.reply_count = 3;
+    c.replies = [reply(0), reply(4), reply(5)];
+    phone.state.conversation = Some(c);
+    phone.state.typing = Typing::Stamps;
+    list.clear();
+    scene_under(&mut list);
+    screen.draw(&mut vars, &phone, &strings, &mut list);
+    shots.save("phone-rine-stamps", &list)?;
     Ok(())
 }
 

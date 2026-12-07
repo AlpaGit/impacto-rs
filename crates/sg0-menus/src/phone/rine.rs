@@ -1,21 +1,32 @@
-//! RINE, the phone's chat (`Game.exe` mode 7: update 0x472130, draw 0x46DD70; mode 8 adds the
-//! replies). The messages come from the VM ([`impacto_vm::phone::PhoneState`]); their
-//! heights need the font, so this side measures them as the game does when a message is
-//! added (0x473560): a text's lines wrapped at 330 at size 30, a stamp's height, a gap's.
+//! RINE, the phone's chat (`Game.exe` mode 7: update 0x472130, draw 0x46DD70; mode 8, the
+//! conversation, adds the replies: 0x472010). The messages and the conversation come from
+//! the VM ([`impacto_vm::phone::PhoneState`]); their heights need the font, so this side
+//! measures them as the game does when a message is added (0x473560): a text's lines
+//! wrapped at 330 at size 30, a stamp's height, a gap's. The VM moves the conversation on
+//! through the [`PhoneRequest`]s the screen returns.
 //!
 //! The list is drawn into render target 6, then the part in view is copied into the screen.
 
-use super::{PHONE_B, PhoneScreen, close_keys, sw};
-use crate::draw::{Alpha, DrawCmd, DrawList, Rect, Surface};
-use crate::input::{CANCEL, MenuInput};
+use super::{LAYER_ROWS, PHONE_B, PhoneScreen, close_keys, sw};
+use crate::draw::{Alpha, DrawCmd, DrawList, HitRect, Rect, Surface};
+use crate::input::{ACCEPT, CANCEL, MenuInput};
 use crate::script::ScriptVars;
 use crate::text::{self, Font, StrRef, Strings, TextRun, Wrap};
+use impacto_vm::NativeCall;
 use impacto_vm::pad;
-use impacto_vm::phone::{Message, MessageKind, Phone, PhoneState, PhoneTables};
+use impacto_vm::phone::{Message, MessageKind, Phone, PhoneState, PhoneTables, Typing};
 
-/// The list's scroll and its largest value.
+/// A reply's lines typed so far and in all (`$W[6650]`, `$W[6651]`).
+const SW_TYPED: usize = 6650;
+const SW_TYPED_ALL: usize = 6651;
+/// The list's scroll and its largest value, and the scroll to a message (`Phone(49)`).
 const SW_SCROLL: usize = 6652;
 const SW_SCROLL_MAX: usize = 6653;
+const SW_SCROLL_TO: usize = 6654;
+/// Hit layer of the reply arrows.
+const LAYER_ARROWS: u8 = 0x17;
+/// Steam achievement for the first reply sent (`Game.exe` 0x477B20(0x1A)).
+pub const REPLY_ACHIEVEMENT: u8 = 0x1A;
 /// The list follows new messages.
 const SF_FOLLOW: usize = 2610;
 /// Stamp set in the stamp sheet.
@@ -83,7 +94,128 @@ fn message_text(tables: &PhoneTables, n: i32) -> StrRef {
     }
 }
 
+/// What a conversation's screen asks of the VM this frame; the host calls the matching
+/// `Vm` method, then [`PhoneScreen::measure_after`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PhoneRequest {
+    /// `Vm::phone_select_reply(k)`: the reply under the cursor (`Game.exe` 0x476D16).
+    Select(usize),
+    /// `Vm::phone_pick_reply(k)`: the player sends it (0x476BC1); the host also unlocks
+    /// achievement [`REPLY_ACHIEVEMENT`].
+    Pick(usize),
+    /// `Vm::phone_conversation_step(accept)`, every frame once a reply is sent
+    /// (`$W[6656]` 3, 99, 100).
+    Step { accept: bool },
+}
+
+/// The input box under the list as `Game.exe` 0x46DDB0 sizes it each frame: a reply's lines
+/// typed so far (`$W[6650]`, at most `$W[6651]`, standing in for 0x198A2E4 which the game
+/// sets with it), three shown at most; or the stamps to pick.
+#[derive(Debug, Clone, Copy)]
+struct InputBox {
+    text: Option<i32>,
+    stamps: bool,
+    typed: i32,
+    shown: i32,
+}
+
+impl InputBox {
+    fn of(vars: &impl ScriptVars, phone: &Phone) -> Self {
+        let (text, stamps) = match phone.state.typing {
+            Typing::Empty => (None, false),
+            Typing::Text(t) => (Some(t), false),
+            Typing::Stamps => (None, true),
+        };
+        let typed = if text.is_some() {
+            // Unsigned in the game.
+            (vars.work(SW_TYPED) as u32).min(vars.work(SW_TYPED_ALL) as u32) as i32
+        } else {
+            0
+        };
+        let shown = if stamps || typed == 0 {
+            1
+        } else {
+            typed.min(3)
+        };
+        Self {
+            text,
+            stamps,
+            typed,
+            shown,
+        }
+    }
+
+    fn height(self) -> i32 {
+        if self.stamps {
+            0x7E
+        } else {
+            (self.shown * 30 + 0x24).max(0x42)
+        }
+    }
+
+    /// The list's height above the box.
+    fn view(self) -> i32 {
+        if self.stamps {
+            0x20A
+        } else {
+            0x264 - 30 * self.shown
+        }
+    }
+}
+
 impl PhoneScreen {
+    /// `NativeHost::phone_layout`: measures what the script's phone instruction `call`
+    /// changed, as the game does inside it: a message (`Phone(46)`, 0x473560), the input
+    /// box's lines (`Phone(48)`, 0x475000), the scroll to a message (`Phone(49)`, 0x4745E0)
+    /// or the first reply's lines (`Phone(10)`, 0x4772A0).
+    pub fn measure(
+        &mut self,
+        vars: &mut impl ScriptVars,
+        phone: &Phone,
+        strings: &impl Strings,
+        call: &NativeCall<'_>,
+    ) {
+        match (call.kind, call.args) {
+            (46, _) => self.sync_messages(vars, phone, strings),
+            (48, &[text, ..]) => {
+                let lines = text_lines(&phone.tables, strings, text);
+                vars.set_work(SW_TYPED_ALL, lines);
+            }
+            (49, &[sender, kind, ..]) => scroll_to(self, vars, phone, (sender, kind)),
+            (10, _) => reply_lines(vars, phone, strings),
+            _ => {}
+        }
+    }
+
+    /// Measures what the VM changed for `request`: the reply now typed out, or the messages
+    /// added.
+    pub fn measure_after(
+        &mut self,
+        vars: &mut impl ScriptVars,
+        phone: &Phone,
+        strings: &impl Strings,
+        request: PhoneRequest,
+    ) {
+        match request {
+            PhoneRequest::Select(_) => reply_lines(vars, phone, strings),
+            PhoneRequest::Pick(_) | PhoneRequest::Step { .. } => {
+                self.sync_messages(vars, phone, strings);
+            }
+        }
+    }
+
+    /// After a load: every message measured again, and the reply offered (0x470900).
+    pub fn measure_loaded(
+        &mut self,
+        vars: &mut impl ScriptVars,
+        phone: &Phone,
+        strings: &impl Strings,
+    ) {
+        self.laid.clear();
+        self.sync_messages(vars, phone, strings);
+        reply_lines(vars, phone, strings);
+    }
+
     /// Measures the messages the VM added since last time, and does what the game does as
     /// each arrives: the largest scroll grows, and the list follows when flag 2610 says so.
     pub(super) fn sync_messages(
@@ -109,6 +241,138 @@ impl PhoneScreen {
             vars.set_work(SW_SCROLL, vars.work(SW_SCROLL_MAX));
         }
     }
+}
+
+/// The lines of message string `text` in the input box, as 0x45D9D0 counts them.
+fn text_lines(tables: &PhoneTables, strings: &impl Strings, text: i32) -> i32 {
+    let s = message_text(tables, text);
+    text::wrapped_lines(strings, s, WRAP, SIZE) as i32
+}
+
+/// `Game.exe` 0x4772A0: a text reply offered shows whole in the input box.
+fn reply_lines(vars: &mut impl ScriptVars, phone: &Phone, strings: &impl Strings) {
+    let offered = matches!(vars.work(sw::CONVERSATION), 1 | 2);
+    if let (true, Typing::Text(text)) = (offered, phone.state.typing) {
+        let lines = text_lines(&phone.tables, strings, text);
+        vars.set_work(SW_TYPED, lines);
+        vars.set_work(SW_TYPED_ALL, lines);
+    }
+}
+
+/// `Game.exe` 0x4745E0: the scroll that brings the first message from `sender` of raw kind
+/// `kind` (the game adds 0x10 for the player's) to the bottom of the view, or the
+/// messages' end when none matches.
+fn scroll_to(
+    screen: &mut PhoneScreen,
+    vars: &mut impl ScriptVars,
+    phone: &Phone,
+    (sender, kind): (i32, i32),
+) {
+    let mut total = 0;
+    for (m, laid) in phone.state.messages.iter().zip(&screen.laid) {
+        total += laid.height;
+        let raw = match m.kind {
+            MessageKind::Text => 0,
+            MessageKind::Stamp => 1,
+            MessageKind::Gap => 2,
+            MessageKind::Unknown(k) => k,
+        } + if m.mine { 0x10 } else { 0 };
+        if m.sender == sender && raw == kind {
+            break;
+        }
+    }
+    vars.set_work(SW_SCROLL_TO, if total > 0x22D { total - 0x22E } else { 0 });
+}
+
+/// `Game.exe` 0x472010, mode 8: the list scrolls; while the replies wait (`$W[6656]` 1 or
+/// 2), the player points at one and sends it (0x476A00); once sent, each accept plays the
+/// conversation on.
+pub(super) fn update_conversation(
+    screen: &mut PhoneScreen,
+    vars: &mut impl ScriptVars,
+    phone: &Phone,
+    input: &mut MenuInput,
+    hits: &[HitRect],
+) -> Option<PhoneRequest> {
+    update_view(vars, input, false);
+    screen.arrow = None;
+    match vars.work(sw::CONVERSATION) {
+        1 | 2 => update_replies(screen, vars, phone, input, hits),
+        3 | 99 | 100 => Some(PhoneRequest::Step {
+            accept: input.pressed & ACCEPT != 0 || input.click,
+        }),
+        _ => None,
+    }
+}
+
+/// `Game.exe` 0x476A00: stamps are pointed at; a text reply turns with the arrows, left and
+/// right or the wheel. Accept, a click on a stamp or a click beside the arrows sends it.
+/// While `$W[6656]` is 1 the player may still leave.
+fn update_replies(
+    screen: &mut PhoneScreen,
+    vars: &mut impl ScriptVars,
+    phone: &Phone,
+    input: &mut MenuInput,
+    hits: &[HitRect],
+) -> Option<PhoneRequest> {
+    let c = phone.state.conversation.as_ref()?;
+    let n = c.replies().len();
+    let stamps = phone.state.typing == Typing::Stamps;
+    let mut chosen = usize::from(c.selected);
+    // The stamps under the pointer, the last taking the cursor and the first a click.
+    // INVARIANT: three replies at most.
+    let over = |layer, k: usize| input.over(hits, layer, k as u16);
+    let (first, last) = if stamps {
+        let mut under = (0..n).filter(|&k| over(LAYER_ROWS, k));
+        let first = under.next();
+        (first, under.next_back().or(first))
+    } else {
+        (None, None)
+    };
+    if let Some(k) = last {
+        chosen = k;
+    }
+    screen.arrow = if stamps {
+        None
+    } else {
+        (0..2).find(|&k| over(LAYER_ARROWS, k))
+    };
+    if vars.work(sw::CONVERSATION) == 1 {
+        if close_keys(vars, input) {
+            return None;
+        }
+        if input.pressed & CANCEL != 0 || input.right_click {
+            vars.set_work(sw::MODE, 1);
+            return None;
+        }
+    }
+    if n == 0 {
+        return None;
+    }
+    let previous = |k: usize| if k == 0 { n - 1 } else { k - 1 };
+    let next = |k: usize| if k < n - 1 { k + 1 } else { 0 };
+    if input.pressed & ACCEPT != 0 {
+        return Some(PhoneRequest::Pick(chosen));
+    }
+    let moved = if input.click {
+        if stamps {
+            return first.map(PhoneRequest::Pick);
+        }
+        match screen.arrow {
+            Some(0) => previous(chosen),
+            Some(_) => next(chosen),
+            None => return Some(PhoneRequest::Pick(chosen)),
+        }
+    } else if input.repeated & pad::LEFT != 0 || (input.wheel > 0 && !stamps) {
+        previous(chosen)
+    } else if input.repeated & pad::RIGHT != 0 || (input.wheel < 0 && !stamps) {
+        next(chosen)
+    } else if chosen != usize::from(c.selected) {
+        chosen
+    } else {
+        return None;
+    };
+    Some(PhoneRequest::Select(moved))
 }
 
 /// `Game.exe` 0x472130: the list scrolls with the wheel (36) and the pad held (12); with
@@ -153,10 +417,8 @@ pub(super) fn draw(
     out: &mut DrawList,
 ) {
     let scroll = vars.work(SW_SCROLL);
-    // The input box under the list: one line while no reply is under way, the view above
-    // it (`Game.exe` 0x46DDB0).
-    let input_lines = 1;
-    let view = 0x264 - 30 * input_lines;
+    let input = InputBox::of(vars, phone);
+    let view = input.view();
     out.push(DrawCmd::BeginTarget {
         target: Surface::TARGET6,
         clear: [0, 0, 0, 0],
@@ -191,7 +453,7 @@ pub(super) fn draw(
     let src = Rect::new(LIST[0], LIST[1], 450.0, view as f32);
     out.sprite(Surface::TARGET6, src, x + 1386.0, y + 114.0, a);
     draw_members(&phone.state, &phone.tables, [x, y], a, out);
-    draw_input(input_lines, [x, y], a, out);
+    draw_input(vars, phone, strings, (input, screen.arrow), [x, y], a, out);
     out.sprite(
         PHONE_B,
         Rect::new(1476.0, 1464.0, 450.0, 60.0),
@@ -237,10 +499,20 @@ fn draw_members(
     }
 }
 
-/// `Game.exe` 0x4747A0 with no reply under way: the input box `lines` tall, its icons.
-fn draw_input(lines: i32, [x, y]: [f32; 2], a: Alpha, out: &mut DrawList) {
+/// `Game.exe` 0x4747A0: the input box, with the reply typed so far or the stamps to pick
+/// (the chosen one framed), its two icons, and while the text replies wait their arrows,
+/// the one pointed at lit.
+fn draw_input(
+    vars: &impl ScriptVars,
+    phone: &Phone,
+    strings: &impl Strings,
+    (input, arrow): (InputBox, Option<usize>),
+    [x, y]: [f32; 2],
+    a: Alpha,
+    out: &mut DrawList,
+) {
     let left = x + 1386.0;
-    let height = (lines * 30 + 0x24).max(0x42);
+    let height = input.height();
     let top = y - height as f32 + 756.0;
     let piece = |sy: f32, h: f32| Rect::new(2556.0, sy, 450.0, h);
     out.sprite(PHONE_B, piece(1224.0, 30.0), left, top, a);
@@ -276,6 +548,74 @@ fn draw_input(lines: i32, [x, y]: [f32; 2], a: Alpha, out: &mut DrawList) {
         y + 708.0,
         a,
     );
+    let tables = &phone.tables;
+    let conversation = phone.state.conversation.as_ref();
+    if input.stamps {
+        let chosen = conversation.map_or(0.0, |c| f32::from(c.selected));
+        let sx = x + 1470.0 + 108.0 * chosen;
+        out.push(DrawCmd::Fill {
+            dst: Rect::new(sx - 1.0, y + 647.0, 104.0, 92.0),
+            color: 0,
+            alpha: a,
+        });
+        out.push(DrawCmd::Fill {
+            dst: Rect::new(sx, y + 648.0, 102.0, 90.0),
+            color: 0xCC_E048,
+            alpha: a,
+        });
+        // Stamp `t` of the set: three a row, the second set three columns on.
+        let set = vars.work(SW_STAMPS);
+        for (k, r) in conversation
+            .map_or(&[][..], |c| c.replies())
+            .iter()
+            .enumerate()
+        {
+            let t = r.text;
+            let src = Rect::new(
+                ((t % 3 + set * 3) * 198 + 96) as f32,
+                ((t / 3) * 174) as f32,
+                192.0,
+                168.0,
+            );
+            let dst = Rect::new(x + 1470.0 + 108.0 * k as f32, y + 648.0, 102.0, 90.0);
+            out.stretched(RINE, src, dst, 0xFF_FFFF, a);
+            // INVARIANT: three replies at most.
+            out.hit(LAYER_ROWS, k as u16, dst);
+        }
+        return;
+    }
+    if let (Some(text), true) = (input.text, input.typed != 0) {
+        let s = message_text(tables, text);
+        let (lx, ly) = (x as i32, y as i32);
+        for (d, color) in [(1, 0x80_8080), (0, 0)] {
+            let run = Wrap {
+                x: (lx * 2 + 0xB70) / 3 + d,
+                y: ((ly - input.shown * 30) * 2 + 0x5C4) / 3 + d,
+                max_width: 220,
+                first_line: (input.typed - input.shown) as u32,
+                end_line: input.shown as u32,
+                color,
+                size: 20,
+                alpha: a,
+                font: Font::Phone,
+            };
+            text::draw_wrapped(out, strings, s, run);
+        }
+    }
+    if !matches!(vars.work(sw::CONVERSATION), 1 | 2) {
+        return;
+    }
+    let ay = y - (height / 2) as f32 + 711.0;
+    for (k, (sx, ax)) in [(2388.0, 1398.0), (2466.0, 1788.0)].into_iter().enumerate() {
+        out.sprite(PHONE_B, Rect::new(sx, 1218.0, 72.0, 90.0), x + ax, ay, a);
+        if arrow == Some(k) {
+            out.sprite(PHONE_B, Rect::new(sx, 1314.0, 72.0, 90.0), x + ax, ay, a);
+        }
+    }
+    for (k, hx) in [1410.0, 1782.0].into_iter().enumerate() {
+        let hit = Rect::new(x + hx, top, 66.0, height as f32);
+        out.hit(LAYER_ARROWS, k as u16, hit);
+    }
 }
 
 /// One message being drawn at `top` in the list's space (its top at 144 in the target).
@@ -571,5 +911,55 @@ mod tests {
         screen.sync_messages(&mut vars, &phone, &strings);
         assert_eq!(vars.work(SW_SCROLL_MAX), 21 * 54 - VIEW);
         assert_eq!(vars.work(SW_SCROLL), 0, "stays where the player put it");
+    }
+
+    #[test]
+    fn the_replies_turn_with_the_pad_and_accept_sends_the_one_shown() {
+        let mut phone = Phone::default();
+        let mut c = impacto_vm::phone::Conversation {
+            reply_count: 3,
+            selected: 0,
+            ..Default::default()
+        };
+        phone.state.conversation = Some(c);
+        phone.state.typing = Typing::Text(0);
+        let mut screen = PhoneScreen::new(Language::English);
+        let mut vars = Vars::new();
+        vars.set_work(sw::CONVERSATION, 2);
+        let mut step = |phone: &Phone, pressed: u32, repeated: u32| {
+            let mut input = MenuInput {
+                pressed,
+                repeated,
+                ..MenuInput::default()
+            };
+            update_conversation(&mut screen, &mut vars, phone, &mut input, &[])
+        };
+        assert_eq!(
+            step(&phone, 0, pad::LEFT),
+            Some(PhoneRequest::Select(2)),
+            "wraps"
+        );
+        c.selected = 2;
+        phone.state.conversation = Some(c);
+        assert_eq!(step(&phone, 0, pad::RIGHT), Some(PhoneRequest::Select(0)));
+        assert_eq!(step(&phone, ACCEPT, 0), Some(PhoneRequest::Pick(2)));
+        assert_eq!(step(&phone, 0, 0), None);
+    }
+
+    #[test]
+    fn once_sent_each_frame_steps_the_conversation_and_accept_plays_it_on() {
+        let phone = Phone::default();
+        let mut screen = PhoneScreen::new(Language::English);
+        let mut vars = Vars::new();
+        vars.set_work(sw::CONVERSATION, 3);
+        let mut input = MenuInput {
+            click: true,
+            ..MenuInput::default()
+        };
+        let request = update_conversation(&mut screen, &mut vars, &phone, &mut input, &[]);
+        assert_eq!(request, Some(PhoneRequest::Step { accept: true }));
+        let mut input = MenuInput::default();
+        let request = update_conversation(&mut screen, &mut vars, &phone, &mut input, &[]);
+        assert_eq!(request, Some(PhoneRequest::Step { accept: false }));
     }
 }
