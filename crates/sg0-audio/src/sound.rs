@@ -8,6 +8,7 @@
 
 use std::io::Cursor;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU8, Ordering};
 
 use impacto_assets::{AudioError, MAX_CHUNK_FRAMES, VorbisStream};
 use rtrb::{Consumer, Producer, RingBuffer};
@@ -16,6 +17,11 @@ use rtrb::{Consumer, Producer, RingBuffer};
 const RING_FRAMES: usize = 8192;
 /// Frames the reader takes from the ring at a time.
 const READ_FRAMES: usize = 256;
+/// Loop decision shared by both halves: not played yet, plays to its end, loops.
+const LOOP_UNDECIDED: u8 = 0;
+const LOOP_ONCE: u8 = 1;
+const LOOP_ALWAYS: u8 = 2;
+
 /// Frames kept before the read position for the interpolation.
 const HISTORY: usize = 1;
 /// Frames the interpolation reads after the read position.
@@ -56,22 +62,30 @@ impl Sound {
         let loop_start = info.loop_start.unwrap_or(0);
         // Boxed: a decoder is 1.5 KB, moved between threads.
         let decoder = Decoder::Vorbis(Box::new(stream));
-        Self::new(file, decoder, info.sample_rate, info.channels, loop_start)
+        let format = Format {
+            rate: info.sample_rate,
+            channels: info.channels,
+            loop_start,
+            frames: info.frames,
+        };
+        Self::new(file, decoder, format)
     }
 
-    fn new(
-        file: u32,
-        decoder: Decoder,
-        rate: u32,
-        channels: u8,
-        loop_start: u64,
-    ) -> Result<Self, SoundError> {
+    fn new(file: u32, decoder: Decoder, format: Format) -> Result<Self, SoundError> {
+        let Format {
+            rate,
+            channels,
+            loop_start,
+            frames,
+        } = format;
         let (tx, rx) = RingBuffer::new(RING_FRAMES * usize::from(channels));
+        // Shared by the two halves, which live on two threads.
+        let looping = Arc::new(AtomicU8::new(LOOP_UNDECIDED));
         let mut feeder = Feeder {
             decoder,
             tx: Some(tx),
             loop_start,
-            looped: None,
+            looping: Arc::clone(&looping),
             pending: Vec::with_capacity(MAX_CHUNK_FRAMES * usize::from(channels)),
             sent: 0,
         };
@@ -83,6 +97,10 @@ impl Sound {
             file,
             rate,
             channels,
+            frames,
+            loop_start,
+            looping,
+            stop_at: None,
             rx,
             buf,
             pos: (HISTORY as u64) << 32,
@@ -112,15 +130,31 @@ impl Sound {
         loop_start: u64,
         chunk: usize,
     ) -> Self {
+        // Lossless: test data.
+        let frames = Some((samples.len() / usize::from(channels)) as u64);
         let decoder = Decoder::Pcm {
             samples,
             channels: usize::from(channels),
             next: 0,
             chunk,
         };
+        let format = Format {
+            rate,
+            channels,
+            loop_start,
+            frames,
+        };
         // INVARIANT: PCM decoding cannot fail.
-        Self::new(file, decoder, rate, channels, loop_start).expect("PCM decodes")
+        Self::new(file, decoder, format).expect("PCM decodes")
     }
+}
+
+struct Format {
+    rate: u32,
+    channels: u8,
+    loop_start: u64,
+    /// Frames of the file, when its headers say.
+    frames: Option<u64>,
 }
 
 /// The decoding half: fills the ring, loops at `LOOPSTART`, and drops its end of the ring
@@ -129,8 +163,9 @@ pub(crate) struct Feeder {
     decoder: Decoder,
     tx: Option<Producer<f32>>,
     loop_start: u64,
-    /// Decided when the sound is played; until then decoding stops at the end of the file.
-    looped: Option<bool>,
+    /// Decided when the sound is played, until then decoding stops at the end of the file;
+    /// `BGMstop` may end the loop later.
+    looping: Arc<AtomicU8>,
     /// The last decoded packet, sent from `sent` on as room frees up.
     pending: Vec<f32>,
     sent: usize,
@@ -150,7 +185,8 @@ enum Decoder {
 
 impl Feeder {
     pub(crate) fn set_looped(&mut self, looped: bool) {
-        self.looped = Some(looped);
+        let state = if looped { LOOP_ALWAYS } else { LOOP_ONCE };
+        self.looping.store(state, Ordering::Relaxed);
     }
 
     /// Whether the feeder still has a reader to feed and audio to give.
@@ -209,10 +245,10 @@ impl Feeder {
                 looped_once = false;
                 continue;
             }
-            match self.looped {
+            match self.looping.load(Ordering::Relaxed) {
                 // Not played yet: wait for the decision.
-                None => return Ok(()),
-                Some(true) if !looped_once => {
+                LOOP_UNDECIDED => return Ok(()),
+                LOOP_ALWAYS if !looped_once => {
                     looped_once = true;
                     let frame = self.loop_start;
                     match &mut self.decoder {
@@ -229,7 +265,7 @@ impl Feeder {
                     }
                 }
                 // Ended, or a loop that yields nothing.
-                Some(_) => {
+                _ => {
                     self.tx = None;
                     return Ok(());
                 }
@@ -243,6 +279,12 @@ pub(crate) struct Reader {
     file: u32,
     rate: u32,
     channels: u8,
+    /// Frames of the file, when known.
+    frames: Option<u64>,
+    loop_start: u64,
+    looping: Arc<AtomicU8>,
+    /// Played frames at which the sound ends: the next end of the file once a loop ended.
+    stop_at: Option<u64>,
     rx: Consumer<f32>,
     /// Frames taken from the ring, as interleaved stereo, `HISTORY` frames before `pos`.
     buf: Vec<f32>,
@@ -267,7 +309,31 @@ impl Reader {
         self.played
     }
 
-    fn frames(&self) -> usize {
+    /// Frames of the file, 0 when unknown.
+    pub(crate) fn frames(&self) -> u64 {
+        self.frames.unwrap_or(0)
+    }
+
+    /// Lets a looping sound play to the next end of its file and stop there (`BGMstop` with
+    /// a non-zero byte clears the player's loop flag, `Game.exe` 0x480d30 then 0x4c7b20).
+    pub(crate) fn end_loop(&mut self) {
+        let was = self.looping.swap(LOOP_ONCE, Ordering::Relaxed);
+        if was != LOOP_ALWAYS {
+            self.looping.store(was, Ordering::Relaxed);
+            return;
+        }
+        // The decoder may have looped ahead already: stop at the end of the pass playing.
+        let Some(frames) = self.frames else { return };
+        let period = frames.saturating_sub(self.loop_start).max(1);
+        let past = self.played.saturating_sub(frames);
+        self.stop_at = Some(if self.played < frames {
+            frames
+        } else {
+            frames + past.div_ceil(period).max(1) * period
+        });
+    }
+
+    fn buffered(&self) -> usize {
         self.buf.len() / 2
     }
 
@@ -289,7 +355,10 @@ impl Reader {
         energy: &mut f32,
     ) -> bool {
         for frame in out.chunks_exact_mut(2) {
-            while (self.pos >> 32) as usize + LOOKAHEAD >= self.frames() && self.end.is_none() {
+            if self.stop_at.is_some_and(|stop| self.played >= stop) {
+                return false;
+            }
+            while (self.pos >> 32) as usize + LOOKAHEAD >= self.buffered() && self.end.is_none() {
                 if !self.refill() {
                     // Underrun: wait for the decoder.
                     return true;
@@ -347,7 +416,7 @@ impl Reader {
         let n = available.min(READ_FRAMES).min(room);
         if n == 0 {
             if abandoned {
-                self.end = Some(self.frames());
+                self.end = Some(self.buffered());
                 self.buf.resize(self.buf.len() + LOOKAHEAD * 2, 0.0);
                 return true;
             }

@@ -204,6 +204,16 @@ impl Mixer {
                     }
                 }
             }
+            Command::EndLoop { channel } => {
+                // Game.exe also clears the loop flag of the request (0x480d30).
+                let slot = &mut self.slots[channel.index()];
+                if let Some(playing) = &mut slot.current {
+                    playing.sound.end_loop();
+                }
+                if let Request::Play(pending) = &mut slot.request {
+                    pending.sound.end_loop();
+                }
+            }
             Command::Resume { channel } => {
                 // SEplay type 2 (0x480e30) also drops a pending fade-in.
                 let slot = &mut self.slots[channel.index()];
@@ -288,17 +298,19 @@ impl Mixer {
     /// Publishes what each channel plays for the game thread.
     fn publish(&self) {
         for (slot, shared) in self.slots.iter().zip(&self.shared.channels) {
-            let (file, state, played, rate) = match &slot.current {
+            let (file, state, played, frames, rate) = match &slot.current {
                 Some(p) => (
                     p.sound.file(),
                     if p.ended { STATE_ENDED } else { STATE_PLAYING },
                     p.sound.played(),
+                    p.sound.frames(),
                     p.sound.rate(),
                 ),
-                None => (u32::MAX, STATE_IDLE, 0, 0),
+                None => (u32::MAX, STATE_IDLE, 0, 0, 0),
             };
             shared.file.store(file, Ordering::Relaxed);
             shared.played.store(played, Ordering::Relaxed);
+            shared.frames.store(frames, Ordering::Relaxed);
             shared.rate.store(rate, Ordering::Relaxed);
             shared.state.store(state, Ordering::Relaxed);
         }
@@ -449,7 +461,7 @@ fn retire(retired: &mut Producer<Retired>, sound: Box<Reader>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::engine::{Controller, Decoders, engine};
+    use crate::engine::{Controller, Decoders, Fade, engine};
     use crate::sound::Sound;
     use crate::volume::ConfigVolumes;
 
@@ -650,10 +662,50 @@ mod tests {
         c.play_se(0, 1, true, false, 0, || Some(dc(1, 1.0, 10)));
         c.play_voice(2, 4, false, || Some(dc(4, 1.0, 10)));
         run(&mut m, &mut d, 1);
-        c.stop_se(10, 0);
+        c.stop(Channel::Se0, Fade::Immediate);
         assert!(close(run(&mut m, &mut d, 1)[0], 1.0));
         c.reset();
         assert!(run(&mut m, &mut d, 1).iter().all(|v| *v == 0.0));
         assert_eq!(c.file(Channel::Voice2), None);
+    }
+
+    #[test]
+    fn ending_the_loop_plays_the_file_out_and_reports_the_first_wrap() {
+        let (mut c, mut m, mut d) = engine(RATE);
+        unity(&mut c);
+        // 3 game frames long, looping.
+        let short: Arc<[f32]> = vec![1.0; 3 * FRAME].into();
+        c.play_se(1, 8, true, false, 0, || {
+            Some(Sound::pcm(8, short, RATE, 1, 0, 64))
+        });
+        run(&mut m, &mut d, 2);
+        assert!(!c.has_looped(Channel::Se1));
+        run(&mut m, &mut d, 2);
+        assert!(c.has_looped(Channel::Se1) && c.is_playing(Channel::Se1));
+        // SEstop(11), one frame into the second pass: the two frames left of it play,
+        // although the decoder has looped many times ahead.
+        c.stop_se(11, 0);
+        let rest = run(&mut m, &mut d, 4);
+        assert!(close(rest[2 * FRAME - 1], 1.0));
+        assert!(
+            rest[2 * FRAME..].iter().all(|v| *v == 0.0),
+            "played past the end"
+        );
+        assert!(c.is_ended(Channel::Se1));
+    }
+
+    #[test]
+    fn a_request_is_pending_while_the_old_sound_fades() {
+        let (mut c, mut m, mut d) = engine(RATE);
+        unity(&mut c);
+        c.play_se(2, 1, true, false, 0, || Some(dc(1, 1.0, 10)));
+        run(&mut m, &mut d, 1);
+        assert!(!c.is_pending(Channel::Se2));
+        c.play_se(2, 2, false, false, 0, || Some(dc(2, 1.0, 10)));
+        run(&mut m, &mut d, 10);
+        assert!(c.is_pending(Channel::Se2));
+        run(&mut m, &mut d, 8);
+        assert!(!c.is_pending(Channel::Se2));
+        assert_eq!(c.file(Channel::Se2), Some(2));
     }
 }

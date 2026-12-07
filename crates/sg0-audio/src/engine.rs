@@ -8,7 +8,7 @@ use std::sync::mpsc;
 use rtrb::{Consumer, Producer, RingBuffer};
 
 use crate::channel::{Channel, Group};
-use crate::mixer::{Mixer, STATE_IDLE, STATE_PLAYING};
+use crate::mixer::{Mixer, STATE_ENDED, STATE_IDLE, STATE_PLAYING};
 use crate::sound::{Feeder, Reader, Sound};
 use crate::volume::{DEFAULT_FADE_FRAMES, Levels};
 use crate::wavtable::LipSyncTable;
@@ -35,6 +35,10 @@ pub(crate) enum Command {
         fade: Fade,
     },
     Resume {
+        channel: Channel,
+    },
+    /// Let the sound play to the end of its file instead of looping.
+    EndLoop {
         channel: Channel,
     },
     PauseAll(bool),
@@ -66,6 +70,8 @@ pub(crate) struct ChannelShared {
     pub(crate) state: AtomicU8,
     pub(crate) file: AtomicU32,
     pub(crate) played: AtomicU64,
+    /// Frames of the file, 0 when unknown.
+    pub(crate) frames: AtomicU64,
     pub(crate) rate: AtomicU32,
     /// `f32` bits.
     pub(crate) rms: AtomicU32,
@@ -226,19 +232,23 @@ impl Controller {
         }
     }
 
-    /// `BGMstop`: fades the music out over `fade` frames (`SW_BGMFADE`), 16 when 0, or stops
-    /// it at once when the instruction's byte is not 0 (`Game.exe` 0x480d30).
-    pub fn stop_bgm(&mut self, fade: u32, immediate: bool) {
+    /// `BGMstop` (`Game.exe` 0x480d30). With the instruction's byte at 0, fades the music
+    /// out over `fade` frames (`SW_BGMFADE`), 16 when 0. With any other byte, the track keeps
+    /// its request and plays on to the end of its file, then stops: the game only clears a
+    /// player's loop flag (0x4868d0 calls 0x4c7b20 with 0), and always the player of
+    /// [`Channel::Bgm0`], even when a crossfade moved the music to [`Channel::Bgm1`].
+    pub fn stop_bgm(&mut self, fade: u32, at_end_of_file: bool) {
         self.maintain();
+        if at_end_of_file {
+            self.send(Command::EndLoop {
+                channel: Channel::Bgm0,
+            });
+            return;
+        }
         self.requested[self.bgm.index()] = None;
-        let fade = if immediate {
-            Fade::Immediate
-        } else {
-            Fade::Frames(fade)
-        };
         self.send(Command::Stop {
             channel: self.bgm,
-            fade,
+            fade: Fade::Frames(fade),
         });
     }
 
@@ -278,7 +288,9 @@ impl Controller {
     }
 
     /// `SEstop` (`Game.exe` 0x481080): `n` 0..=2 fades channel `n` out over `fade` frames
-    /// (`SW_SEFADE`, 16 when 0), 10..=12 stops channel `n - 10` at once, 255 fades all three.
+    /// (`SW_SEFADE`, 16 when 0), 10..=12 lets the effect on channel `n - 10` play to the end
+    /// of its file instead of looping (0x486a30 clears its player's loop flag), 255 fades all
+    /// three.
     pub fn stop_se(&mut self, n: u8, fade: u32) {
         self.maintain();
         match n {
@@ -289,7 +301,7 @@ impl Controller {
             }
             10..=12 => {
                 if let Some(channel) = Channel::se(n - 10) {
-                    self.stop(channel, Fade::Immediate);
+                    self.send(Command::EndLoop { channel });
                 }
             }
             255 => {
@@ -407,6 +419,29 @@ impl Controller {
     /// A sound plays on `channel` and has not reached its end.
     pub fn is_playing(&self, channel: Channel) -> bool {
         self.state(channel) == STATE_PLAYING
+    }
+
+    /// The sound on `channel` played to its end and holds the channel until the next
+    /// request (`+0x3c` of `Game.exe`'s channel record).
+    pub fn is_ended(&self, channel: Channel) -> bool {
+        self.state(channel) == STATE_ENDED
+    }
+
+    /// A sound requested on `channel` has not started yet: it waits for the sound in place
+    /// to fade out (`+0x0c` and `+0x20` of the game's channel record).
+    pub fn is_pending(&self, channel: Channel) -> bool {
+        self.requested[channel.index()].is_some_and(|file| self.file(channel) != Some(file))
+    }
+
+    /// The sound on `channel` played past the end of its file at least once: a looping
+    /// track came back to its loop start. The music player of the extras reads this to
+    /// move to the next track (`Game.exe` 0x487a30 from 0x42e390).
+    pub fn has_looped(&self, channel: Channel) -> bool {
+        let shared = &self.shared.channels[channel.index()];
+        let frames = shared.frames.load(Ordering::Relaxed);
+        shared.state.load(Ordering::Relaxed) != STATE_IDLE
+            && frames != 0
+            && shared.played.load(Ordering::Relaxed) >= frames
     }
 
     /// Source frames played on `channel` and their rate.
