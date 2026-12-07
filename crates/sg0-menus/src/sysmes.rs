@@ -460,6 +460,7 @@ fn shadowed(
 ) {
     for (dx, dy, color) in [(-1, -1, 0), (1, 1, 0), (0, 0, 0xFF_FFFF)] {
         let run = TextRun {
+            font: crate::text::Font::Main,
             x: x + dx,
             y: y + dy,
             max_width,

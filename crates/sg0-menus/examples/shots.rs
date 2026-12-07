@@ -474,6 +474,26 @@ fn main() -> Result<()> {
         }
         phone.tables.table5.push([w(0), w(1), w(2)]);
     }
+    // The base word (label 2) and the contacts (label 3: a title word, then an icon byte
+    // and four words each, up to 0xFF), as `Phone(0)` reads them.
+    phone.tables.buffer = 3;
+    let word_at = |label| -> Result<usize> {
+        Ok(phone_script.label(label).ok_or("no phone label")? as usize)
+    };
+    let bytes = phone_script.bytes();
+    let le = |at: usize| u16::from_le_bytes([bytes[at], bytes[at + 1]]);
+    phone.tables.word = le(word_at(2)?);
+    let mut at = word_at(3)? + 2;
+    while bytes[at] != 0xFF {
+        phone.tables.contacts.push(impacto_vm::phone::Contact {
+            icon: bytes[at],
+            name: le(at + 1),
+            detail: le(at + 3),
+            flag_a: le(at + 5),
+            flag_b: le(at + 7),
+        });
+        at += 9;
+    }
     let mut screen = PhoneScreen::default();
     for (handset, slide, name) in [
         (1, 15, "phone-woxia-sliding"),
@@ -492,9 +512,53 @@ fn main() -> Result<()> {
         vars.set_flag(2602, true);
         list.clear();
         scene_under(&mut list);
-        screen.draw(&mut vars, &phone, &mut list);
+        screen.draw(&mut vars, &phone, &strings, &mut list);
         shots.save(name, &list)?;
     }
+    // The contacts, every one shown, from the home's first icon; then the call question.
+    let mut vars = Vars::new();
+    for (k, v) in [
+        (6611, 0),
+        (6601, 29),
+        (6602, 1),
+        (6605, 0),
+        (6603, 0xFF),
+        (6610, 0xFF),
+    ] {
+        vars.set_work(k, v);
+    }
+    for c in &phone.tables.contacts {
+        vars.set_flag(usize::from(c.flag_a), true);
+        vars.set_flag(usize::from(c.flag_b), true);
+    }
+    let mut accept = MenuInput {
+        pressed: ACCEPT,
+        ..MenuInput::default()
+    };
+    screen.update(&mut vars, &phone, &mut accept, &[]);
+    let mut down = MenuInput {
+        repeated: impacto_vm::pad::DOWN,
+        ..MenuInput::default()
+    };
+    screen.update(&mut vars, &phone, &mut down, &[]);
+    list.clear();
+    scene_under(&mut list);
+    screen.draw(&mut vars, &phone, &strings, &mut list);
+    shots.save("phone-contacts", &list)?;
+    let mut accept = MenuInput {
+        pressed: ACCEPT,
+        ..MenuInput::default()
+    };
+    screen.update(&mut vars, &phone, &mut accept, &[]);
+    let mut left = MenuInput {
+        repeated: sg0_menus::input::LEFT,
+        ..MenuInput::default()
+    };
+    screen.update(&mut vars, &phone, &mut left, &[]);
+    list.clear();
+    scene_under(&mut list);
+    screen.draw(&mut vars, &phone, &strings, &mut list);
+    shots.save("phone-call", &list)?;
     Ok(())
 }
 
@@ -1112,8 +1176,8 @@ fn load_textures(usrdir: &Path) -> Result<HashMap<Surface, Tex>> {
     let mut mpk = open(usrdir, "system.mpk")?;
     let mut textures = HashMap::new();
     for slot in [
-        4, 5, 6, 7, 76, 77, 80, 96, 150, 151, 152, 153, 170, 172, 175, 176, 154, 155, 156, 157,
-        159, 164,
+        4, 5, 6, 7, 76, 77, 80, 78, 79, 96, 150, 151, 152, 153, 170, 172, 175, 176, 179, 154, 155,
+        156, 157, 159, 164,
     ] {
         let surface = Surface(slot);
         let name = surface.system_file().ok_or("unnamed slot")?;
@@ -1147,6 +1211,7 @@ impl ScriptStrings {
             load_script(usrdir, "_Startup_win.scx")?,
             load_script(usrdir, "_system.scx")?,
             load_script(usrdir, "_tips.scx")?,
+            load_script(usrdir, "_phone.scx")?,
         ];
         let mut tables = [None; 10];
         for (table, buffer, label) in [

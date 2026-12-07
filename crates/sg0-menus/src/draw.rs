@@ -37,6 +37,8 @@ impl Surface {
     pub const MESWIN: Self = Self(74);
     pub const FONT_A: Self = Self(76);
     pub const FONT_B: Self = Self(77);
+    pub const FONT2_A: Self = Self(78);
+    pub const FONT2_B: Self = Self(79);
     pub const DATA01: Self = Self(80);
     pub const MENUCHIP: Self = Self(96);
     pub const BACKLOG: Self = Self(154);
@@ -81,7 +83,7 @@ impl Surface {
 
 /// `LoadPic(slot, 2, file)` calls of `_system.scx`, file ids resolved to their names in
 /// `system.mpk`; sorted by slot.
-const SYSTEM_FILES: [(u16, &str); 29] = [
+const SYSTEM_FILES: [(u16, &str); 31] = [
     (4, "title_logo1.dds"),
     (5, "title_logo2.dds"),
     (6, "title_logo3.dds"),
@@ -89,6 +91,8 @@ const SYSTEM_FILES: [(u16, &str); 29] = [
     (74, "meswin.dds"),
     (76, "font_a.dds"),
     (77, "font_b.dds"),
+    (78, "font2_a.dds"),
+    (79, "font2_b.dds"),
     (78, "font2_a.dds"),
     (79, "font2_b.dds"),
     (80, "data01.dds"),

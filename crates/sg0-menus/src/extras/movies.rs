@@ -146,6 +146,7 @@ impl Movies {
             let mut buf = [0; 20];
             text::draw_ascii(out, row_number(i + 1, &mut buf), [356, y], 24, color, a);
             let run = |x, max_width| TextRun {
+                font: crate::text::Font::Main,
                 x,
                 y,
                 max_width,

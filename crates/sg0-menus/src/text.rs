@@ -48,6 +48,52 @@ const DEFAULT_MAX_WIDTH: u32 = 0x500;
 /// French patch's [`FRENCH_WIDTHS`] applied.
 const GLYPH_WIDTHS: [u8; 351] = patched(EXE_WIDTHS, &FRENCH_WIDTHS);
 
+/// Glyph widths of the phone's font (`Game.exe` 0x5CB250), in 1/32 of the size.
+const PHONE_WIDTHS: [u8; 351] = [
+    32, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17,
+    17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17,
+    17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17,
+    17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17,
+    17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17,
+    17, 17, 17, 17, 17, 17, 17, 17, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32,
+    32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32,
+    32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32,
+    32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32,
+    32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32,
+    32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32,
+    32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32,
+    32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32,
+    32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32,
+    32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32,
+];
+
+/// The game's two text fonts: the main one (`font_a`, `font_b`, the routines' font 0x4C)
+/// and the phone's (`font2_a`, `font2_b`, font 0x4E), whose glyphs are centred in cells of
+/// mostly one width. The routines take the phone's widths for any font but 0x4C
+/// (`Game.exe` 0x462FC3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Font {
+    #[default]
+    Main,
+    Phone,
+}
+
+impl Font {
+    fn widths(self) -> &'static [u8; 351] {
+        match self {
+            Font::Main => &GLYPH_WIDTHS,
+            Font::Phone => &PHONE_WIDTHS,
+        }
+    }
+
+    fn sheets(self) -> (Surface, Surface) {
+        match self {
+            Font::Main => (Surface::FONT_A, Surface::FONT_B),
+            Font::Phone => (Surface::FONT2_A, Surface::FONT2_B),
+        }
+    }
+}
+
 /// Widths the French patch gives the accented letters it draws into free cells of the font
 /// (project `sg0-fr-patch`, `dll/src/widths.rs`). `Game.exe` leaves 32 there, a full cell; the
 /// patch's DLL rewrites the table in memory at startup, so the patched game spaces them so.
@@ -192,7 +238,12 @@ const COLORS: [[u32; 2]; 70] = [
 /// (`Game.exe` 0x4644FE): from the table below 0x15F, a full cell up to 0x1EBF, then the
 /// width of glyph 1. Its advance at `size` is `width * size >> 5`.
 pub fn glyph_width(glyph: u16) -> u32 {
-    let table = |g: usize| u32::from(GLYPH_WIDTHS[g]);
+    glyph_width_in(Font::Main, glyph)
+}
+
+/// [`glyph_width`] in `font`.
+pub fn glyph_width_in(font: Font, glyph: u16) -> u32 {
+    let table = |g: usize| u32::from(font.widths()[g]);
     match glyph {
         0..0x15F => table(usize::from(glyph)),
         // Full-width glyphs.
@@ -208,8 +259,8 @@ pub(crate) fn color(index: u8) -> u32 {
 }
 
 /// A glyph's table width and its advance at `size`.
-fn metrics(glyph: u16, size: u32) -> (u32, u32) {
-    let w = glyph_width(glyph);
+fn metrics(font: Font, glyph: u16, size: u32) -> (u32, u32) {
+    let w = glyph_width_in(font, glyph);
     (w, (w * size) >> 5)
 }
 
@@ -218,6 +269,15 @@ fn metrics(glyph: u16, size: u32) -> (u32, u32) {
 /// Deviation: the game loops forever on a control code other than a colour; here it is
 /// skipped. Menu strings have none.
 pub fn width(text: Text<'_>, size: u32) -> u32 {
+    width_in(Font::Main, text, size)
+}
+
+/// `Game.exe` 0x4643A0: [`width`] in the phone's font, as the phone centres its buttons.
+pub fn phone_width(text: Text<'_>, size: u32) -> u32 {
+    width_in(Font::Phone, text, size)
+}
+
+fn width_in(font: Font, text: Text<'_>, size: u32) -> u32 {
     let mut width = 0;
     let mut glyphs = 0;
     for token in text.tokens() {
@@ -226,7 +286,7 @@ pub fn width(text: Text<'_>, size: u32) -> u32 {
         }
         match token {
             Ok(Token::Glyph(g)) => {
-                width += metrics(g, size).1;
+                width += metrics(font, g, size).1;
                 glyphs += 1;
             }
             Ok(_) => {}
@@ -247,6 +307,7 @@ pub struct TextRun {
     pub color: u32,
     pub size: u32,
     pub alpha: Alpha,
+    pub font: Font,
 }
 
 /// `Game.exe` 0x462F30: draws string `s` as glyph sprites of `font_a` (or `font_b` for the
@@ -285,7 +346,7 @@ fn draw_evaluated(out: &mut DrawList, text: Text<'_>, run: TextRun, eval: impl F
         }
         match token {
             Ok(Token::Glyph(g)) => {
-                total += metrics(g, run.size).1;
+                total += metrics(run.font, g, run.size).1;
                 count += 1;
             }
             Ok(Token::LineBreak) => total = 0,
@@ -307,13 +368,21 @@ fn draw_evaluated(out: &mut DrawList, text: Text<'_>, run: TextRun, eval: impl F
         }
         match token {
             Ok(Token::Glyph(g)) => {
-                let (w, mut advance) = metrics(g, run.size);
+                let (w, mut advance) = metrics(run.font, g, run.size);
                 if squeeze {
                     advance = advance * max_width / total;
                 }
                 // INVARIANT: advances are at most a font size, far below i32::MAX.
                 let right = x + advance as i32;
-                glyph(out, g, w, [x, right], [top, bottom], color, run.alpha);
+                glyph(
+                    out,
+                    run.font,
+                    g,
+                    w,
+                    ([x, right], [top, bottom]),
+                    color,
+                    run.alpha,
+                );
                 x = right;
                 drawn += 1;
             }
@@ -333,10 +402,10 @@ fn draw_evaluated(out: &mut DrawList, text: Text<'_>, run: TextRun, eval: impl F
 /// pixels), as the game's routines cut it: one unit inside the cell, `width - 2` wide.
 fn glyph(
     out: &mut DrawList,
+    font: Font,
     g: u16,
     width: u32,
-    x: [i32; 2],
-    y: [f32; 2],
+    (x, y): ([i32; 2], [f32; 2]),
     color: u32,
     alpha: Alpha,
 ) {
@@ -347,10 +416,11 @@ fn glyph(
         (width as f32 - 2.0) * SCALE,
         45.0,
     );
-    let mut surface = Surface::FONT_A;
+    let (first, second) = font.sheets();
+    let mut surface = first;
     if src.y > FONT_A_HEIGHT {
         src.y -= FONT_A_HEIGHT;
-        surface = Surface::FONT_B;
+        surface = second;
     }
     let dst = Rect::new(
         x[0] as f32 * SCALE,
@@ -374,13 +444,182 @@ pub fn draw_glyphs(
     let rows = [y as f32 * SCALE, (y + size as i32) as f32 * SCALE];
     let mut x = x;
     for &g in glyphs {
-        let (w, advance) = metrics(g, size);
+        let (w, advance) = metrics(Font::Main, g, size);
         // INVARIANT: an advance is at most a font size.
         let right = x + advance as i32;
-        glyph(out, g, w, [x, right], rows, color, alpha);
+        glyph(out, Font::Main, g, w, ([x, right], rows), color, alpha);
         x = right;
     }
     x
+}
+
+/// A string wrapped at word boundaries, as the phone draws its texts (`Game.exe` 0x461220).
+/// Positions and sizes in the 1280x720 space.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Wrap {
+    pub x: i32,
+    pub y: i32,
+    /// Line width; 0 for the default (1280).
+    pub max_width: u32,
+    /// Lines skipped before the first drawn, and the line drawing stops at.
+    pub first_line: u32,
+    pub end_line: u32,
+    /// 0xRRGGBB; black draws a shadow (colour codes pick their shadow colour).
+    pub color: u32,
+    /// Font size, also the line height.
+    pub size: u32,
+    pub alpha: Alpha,
+    pub font: Font,
+}
+
+/// Glyphs that count as letters for wrapping besides 1 to 0x3E and 0x4A (`Game.exe`
+/// 0x5CB108).
+const WORD_GLYPHS: [u16; 10] = [71, 92, 68, 66, 69, 70, 202, 203, 216, 217];
+/// The space glyph, dropped at the start of a line.
+const SPACE: u16 = 0x3F;
+/// The game's buffers for one string.
+const MAX_WRAPPED: usize = 512;
+
+/// One element of a string being wrapped.
+#[derive(Debug, Clone, Copy)]
+enum Piece {
+    Glyph(u16),
+    Break,
+    Color(u32),
+}
+
+/// `Game.exe` 0x461220: draws `s` wrapped at `run.max_width`, breaking a line before the
+/// word that overflows it unless that word starts the line. The game decodes as it goes and
+/// steps back to the word's start; here the string is decoded once into a buffer of the
+/// game's size, then laid out over it the same way.
+///
+/// The lines skipped first wrap at any glyph, as the game's first pass does. A word longer
+/// than a line steps back to its own start each time, as in the game, which leaves empty
+/// lines up to `end_line`.
+pub fn draw_wrapped(out: &mut DrawList, strings: &impl Strings, s: StrRef, run: Wrap) {
+    let Some(text) = text_of(strings, s) else {
+        return;
+    };
+    let shadow = run.color == 0;
+    let mut pieces = [Piece::Break; MAX_WRAPPED];
+    let mut n = 0;
+    for token in text.tokens() {
+        let piece = match token {
+            Ok(Token::Glyph(g)) => Piece::Glyph(g),
+            Ok(Token::LineBreak) => Piece::Break,
+            Ok(Token::Color(at)) => {
+                let code = strings.eval(s, at);
+                match usize::try_from(code).ok().and_then(|i| COLORS.get(i)) {
+                    Some(pair) => Piece::Color(pair[usize::from(shadow)]),
+                    None => continue,
+                }
+            }
+            Ok(_) => continue,
+            Err(_) => break,
+        };
+        if n == MAX_WRAPPED {
+            break;
+        }
+        pieces[n] = piece;
+        n += 1;
+    }
+    let pieces = &pieces[..n];
+    let max_width = if run.max_width == 0 {
+        DEFAULT_MAX_WIDTH
+    } else {
+        run.max_width
+    };
+    let width = |g: u16| {
+        let table = match g {
+            0..0x15F => u32::from(run.font.widths()[usize::from(g)]),
+            0x15F..0x1EC0 => 32,
+            // The game takes the main font's second width here, whatever the font.
+            _ => u32::from(GLYPH_WIDTHS[1]),
+        };
+        (table, (table * run.size) >> 5)
+    };
+    // The lines skipped, wrapped at any glyph.
+    let (mut i, mut line, mut acc) = (0, 0, 0);
+    while line < run.first_line {
+        let Some(piece) = pieces.get(i) else { return };
+        match *piece {
+            Piece::Glyph(g) => {
+                acc += width(g).1;
+                if acc > max_width {
+                    line += 1;
+                    acc = 0;
+                } else {
+                    i += 1;
+                }
+            }
+            Piece::Break => {
+                line += 1;
+                acc = 0;
+                i += 1;
+            }
+            Piece::Color(_) => i += 1,
+        }
+    }
+    let (mut line, mut acc, mut pen) = (0, 0, run.x);
+    let mut color = run.color;
+    // The current word's first piece and where it started, while in one.
+    let mut word: Option<(usize, u32)> = None;
+    while i < pieces.len() && line < run.end_line {
+        match pieces[i] {
+            Piece::Glyph(g) => {
+                if acc == 0 && g == SPACE {
+                    i += 1;
+                    continue;
+                }
+                let letter = matches!(g, 1..=0x3E | 0x4A) || WORD_GLYPHS.contains(&g);
+                if !letter {
+                    word = None;
+                } else if word.is_none() {
+                    word = Some((i, acc));
+                }
+                let (table, advance) = width(g);
+                acc += advance;
+                if acc > max_width {
+                    if let Some((start, x)) = word
+                        && x != 0
+                    {
+                        i = start;
+                    }
+                    line += 1;
+                    acc = 0;
+                    pen = run.x;
+                    continue;
+                }
+                let top = ((line * run.size) as i32 + run.y) as f32 * SCALE;
+                let bottom = (((line + 1) * run.size) as i32 + run.y) as f32 * SCALE;
+                // INVARIANT: advances are at most a font size.
+                let right = pen + advance as i32;
+                glyph(
+                    out,
+                    run.font,
+                    g,
+                    table,
+                    ([pen, right], [top, bottom]),
+                    color,
+                    run.alpha,
+                );
+                pen = right;
+                i += 1;
+            }
+            Piece::Break => {
+                line += 1;
+                acc = 0;
+                pen = run.x;
+                word = None;
+                i += 1;
+            }
+            Piece::Color(c) => {
+                color = c;
+                word = None;
+                i += 1;
+            }
+        }
+    }
 }
 
 /// `Game.exe` 0x48B6B0: `n` in decimal, right-aligned with spaces in `width` characters, or
@@ -572,6 +811,53 @@ mod tests {
     }
 
     #[test]
+    fn wrapping_moves_the_overflowing_word_down_whole() {
+        // "ab ab" in the phone's font at size 32, where advances are the table's widths; the
+        // line fits "ab " exactly.
+        let (a, b) = (0x0B, 0x0C);
+        let w = |g| glyph_width_in(Font::Phone, g);
+        let s = Glyphs::of(&[&[a, b, SPACE, a, b]]);
+        let mut out = DrawList::with_capacity(8);
+        let run = Wrap {
+            x: 0,
+            y: 0,
+            max_width: w(a) + w(b) + w(SPACE),
+            first_line: 0,
+            end_line: 100,
+            color: 0xFF_FFFF,
+            size: 32,
+            alpha: 256,
+            font: Font::Phone,
+        };
+        let at = StrRef {
+            buffer: 0,
+            index: 0,
+        };
+        draw_wrapped(&mut out, &s, at, run);
+        let placed: Vec<[f32; 2]> = out
+            .cmds()
+            .iter()
+            .filter_map(|c| match c {
+                DrawCmd::Sprite { dst, .. } => Some([dst.x, dst.y]),
+                _ => None,
+            })
+            .collect();
+        // The space ends the first line; "ab" starts the second at x 0.
+        let px = |units: u32| units as f32 * SCALE;
+        let second = px(w(a));
+        assert_eq!(
+            placed,
+            [
+                [0.0, 0.0],
+                [second, 0.0],
+                [px(w(a) + w(b)), 0.0],
+                [0.0, 48.0],
+                [second, 48.0]
+            ]
+        );
+    }
+
+    #[test]
     fn numbers_pad_and_cut_like_the_game() {
         let mut buf = [0; 20];
         assert_eq!(padded(7, 2, &mut buf), b" 7");
@@ -613,6 +899,7 @@ mod tests {
         let s = Glyphs::of(&[&[A, KANJI]]);
         let mut out = DrawList::with_capacity(4);
         let run = TextRun {
+            font: Font::Main,
             x: 100,
             y: 200,
             max_width: 0,
@@ -649,6 +936,7 @@ mod tests {
         let s = Glyphs::of(&[&[KANJI; 4]]);
         let mut out = DrawList::with_capacity(4);
         let run = TextRun {
+            font: Font::Main,
             x: 0,
             y: 0,
             max_width: 56,

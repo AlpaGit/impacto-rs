@@ -482,6 +482,7 @@ impl Music {
                 // INVARIANT: s < 34.
                 if let Some(title) = strings.table(4, s as u16 * 2 + 6) {
                     let run = TextRun {
+                        font: crate::text::Font::Main,
                         x: 752,
                         y: 60,
                         max_width: 384,
@@ -550,6 +551,7 @@ impl Music {
             let mut buf = [0; 20];
             text::draw_ascii(out, row_number(i + 1, &mut buf), [356, y], 24, color, a);
             let run = |x, max_width| TextRun {
+                font: crate::text::Font::Main,
                 x,
                 y,
                 max_width,

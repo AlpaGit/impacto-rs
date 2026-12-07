@@ -172,6 +172,7 @@ impl ClearList {
                 .map_or(0, |t| text::width(t, SIZE) as i32)
         };
         let run = |x, y, color| TextRun {
+            font: crate::text::Font::Main,
             x,
             y,
             max_width: MAX_WIDTH,

@@ -594,6 +594,7 @@ impl TipsMenu {
     fn draw_rows(&self, table: &TipsTable, strings: &impl Strings, a: Alpha, out: &mut DrawList) {
         let list = self.list();
         let run = |x, y, max_width, color, size| TextRun {
+            font: crate::text::Font::Main,
             x,
             y,
             max_width,
@@ -642,6 +643,7 @@ impl TipsMenu {
     ) {
         let tip = self.shown;
         let run = |x, y, max_width, color, size| TextRun {
+            font: crate::text::Font::Main,
             x,
             y,
             max_width,

@@ -6,7 +6,6 @@ use super::{PHONE_B, PhoneScreen, sw};
 use crate::draw::{DrawCmd, DrawList, HitRect, Rect};
 use crate::input::{ACCEPT, CANCEL, DOWN, LEFT, MenuInput, RIGHT, UP};
 use crate::script::ScriptVars;
-use impacto_vm::pad;
 use impacto_vm::phone::PhoneTables;
 
 /// Hit layer of the icons.
@@ -74,13 +73,7 @@ pub(super) fn update(
     if let Some(i) = hovered {
         vars.set_work(sw::HOME, i);
     }
-    // L2 and R2 together, a key (the keyboard's action 62, `Game.exe` 0x46B010) or the
-    // middle button put the phone away.
-    if input.pressed & pad::CUSTOM[22] == pad::CUSTOM[22] || input.middle_click {
-        for flag in [2617, super::SF_CLOSE_KEEP, super::SF_CLOSE] {
-            vars.set_flag(flag, true);
-        }
-        input.pressed &= !pad::CUSTOM[22];
+    if super::close_keys(vars, input) {
         return;
     }
     let cursor = vars.work(sw::HOME);

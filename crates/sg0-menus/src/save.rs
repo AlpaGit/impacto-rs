@@ -438,6 +438,7 @@ impl SaveMenu {
             SaveMode::Load => 0xFF_8A00,
         };
         let run = |x, y, max_width, color, size| TextRun {
+            font: crate::text::Font::Main,
             x,
             y,
             max_width,

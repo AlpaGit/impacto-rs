@@ -8,13 +8,16 @@
 //! right. The script counts `$W[6601]` from 0 to 29 to bring it in and picks the screen in
 //! `$W[6602]`; flags 2603 and 2604 ask it to put the phone away.
 //!
-//! Screens so far: home (mode 1).
+//! Screens so far: home (mode 1), contacts (9) and the call question (10).
 
+pub mod contacts;
 pub mod home;
 
 use crate::draw::{Alpha, DrawCmd, DrawList, HitRect, Rect, Surface};
 use crate::input::MenuInput;
 use crate::script::ScriptVars;
+use crate::text::{StrRef, Strings};
+use impacto_vm::pad;
 use impacto_vm::phone::{Phone, PhoneTables};
 
 const PHONE_B: Surface = Surface::PHONE_B;
@@ -139,8 +142,11 @@ impl PhoneScreen {
         input: &mut MenuInput,
         hits: &[HitRect],
     ) {
-        if vars.work(sw::MODE) == 1 && !special_home(vars) {
-            home::update(self, vars, &phone.tables, input, hits);
+        match vars.work(sw::MODE) {
+            1 if !special_home(vars) => home::update(self, vars, &phone.tables, input, hits),
+            9 => contacts::update(self, vars, &phone.tables, input, hits),
+            10 => contacts::update_call(self, vars, input, hits),
+            _ => {}
         }
         // The handset swallows the clicks on it.
         if input.over(hits, LAYER_BODY, 0) {
@@ -152,7 +158,13 @@ impl PhoneScreen {
 
     /// `Game.exe` 0x46B870 then 0x46BC00: the screen first drawn into a texture when it
     /// has to be warped or faded as a whole, then the handset.
-    pub fn draw(&mut self, vars: &mut impl ScriptVars, phone: &Phone, out: &mut DrawList) {
+    pub fn draw(
+        &mut self,
+        vars: &mut impl ScriptVars,
+        phone: &Phone,
+        strings: &impl Strings,
+        out: &mut DrawList,
+    ) {
         let slide = vars.work(sw::SLIDE);
         let below = |w| (vars.work(w) as u32) < 101;
         let capture = slide != 0
@@ -165,10 +177,10 @@ impl PhoneScreen {
                 target: Surface::TARGET9,
                 clear: [0, 0, 0, 255],
             });
-            self.draw_phone(vars, phone, true, false, out);
+            self.draw_phone(vars, phone, strings, true, false, out);
             out.push(DrawCmd::EndTarget);
         }
-        self.draw_phone(vars, phone, false, capture, out);
+        self.draw_phone(vars, phone, strings, false, capture, out);
     }
 
     /// `Game.exe` 0x46BC00. `capturing`: drawing into the texture, in place and opaque;
@@ -177,6 +189,7 @@ impl PhoneScreen {
         &mut self,
         vars: &mut impl ScriptVars,
         phone: &Phone,
+        strings: &impl Strings,
         capturing: bool,
         captured: bool,
         out: &mut DrawList,
@@ -210,8 +223,12 @@ impl PhoneScreen {
             return;
         }
         let mode = vars.work(sw::MODE);
-        if mode == 1 && !special_home(vars) {
-            home::draw(vars, &phone.tables, [x, y], a, out);
+        let tables = &phone.tables;
+        match mode {
+            1 if !special_home(vars) => home::draw(vars, tables, [x, y], a, out),
+            9 => contacts::draw(self, vars, tables, strings, [x, y], a, out),
+            10 => contacts::draw_call(self, vars, tables, strings, [x, y], a, out),
+            _ => {}
         }
         if matches!(mode, 1..=6 | 9 | 10 | 21 | 22) && !(mode == 1 && special_home(vars)) {
             draw_bottom_bar([x, y], a, out);
@@ -266,6 +283,27 @@ impl PhoneScreen {
     pub fn is_animating(&self, vars: &impl ScriptVars) -> bool {
         (1..29).contains(&vars.work(sw::SLIDE))
     }
+}
+
+/// String `n` of the phone script, counted from its base word.
+fn phone_text(tables: &PhoneTables, n: u16) -> StrRef {
+    StrRef {
+        buffer: tables.buffer,
+        index: tables.word + n,
+    }
+}
+
+/// L2 and R2 together, a key (the keyboard's action 62, `Game.exe` 0x46B010) or the middle
+/// button put the phone away, from any screen; the press is used up.
+fn close_keys(vars: &mut impl ScriptVars, input: &mut MenuInput) -> bool {
+    if input.pressed & pad::CUSTOM[22] != pad::CUSTOM[22] && !input.middle_click {
+        return false;
+    }
+    for flag in [2617, SF_CLOSE_KEEP, SF_CLOSE] {
+        vars.set_flag(flag, true);
+    }
+    input.pressed &= !pad::CUSTOM[22];
+    true
 }
 
 /// One of the special screens replaces the home screen.
