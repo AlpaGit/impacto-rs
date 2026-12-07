@@ -476,3 +476,120 @@ fn a_key_wait_ends_on_advance_or_after_its_auto_time() {
     run.frame(auto);
     assert_eq!(run.global(1), 1);
 }
+
+#[test]
+fn swapping_layers_exchanges_their_flags_records_and_surfaces() {
+    let mut a = Asm::default();
+    a.label();
+    // Character layer 1 (bit 2) is built and shown, then swapped with layer 0 (bit 1).
+    a.set_global(5100 + 40, 7)
+        .set_global(5100 + 40 + 39, 8)
+        .set_global(3451, 9);
+    a.ins(0x00, 0x12, &[&e(2411)]) // SetFlag(SF_CHA1DISP + 1)
+        .ins(0x10, 0x06, &[&e(2), &e(1)]) // CHAswap(2, 1)
+        .ins(0x10, 0x10, &[&e(4)]) // BGrelease(4): layer 2
+        .ins(0x00, 0x06, &[]);
+    let mut run = Run::new(vec![(6, a.script(&[]))]);
+    let events = run.frame(Input::default());
+    assert_eq!(
+        events,
+        [
+            "CharacterSwap { a: 1, b: 0 }",
+            "BackgroundRelease { slot: 2 }"
+        ]
+    );
+    assert_eq!(
+        [5100, 5139, 3450, 5140, 3451].map(|i| run.global(i)),
+        [7, 8, 9, 0, 0]
+    );
+    assert_eq!(
+        (run.vm.flag(2410), run.vm.flag(2411)),
+        (Some(true), Some(false))
+    );
+    assert_eq!(run.global(vars::SW_BG1NO + 2 * vars::BG_STRUCT), 0xFFFF);
+}
+
+#[test]
+fn music_follows_the_game_and_takes_its_fade() {
+    let mut a = Asm::default();
+    a.label();
+    a.set_global(vars::SW_BGMFADE as i32, 32);
+    a.ins(0x00, 0x21, &[&[4], &e(12)]) // BGMplay(4, 12): crossfade, looping
+        .ins(0x00, 0x21, &[&[1], &e(12)]) // the same track: nothing
+        .ins(0x00, 0x21, &[&[1], &e(10_000)]) // past 9999: a stop
+        .ins(0x00, 0x22, &[&[0]]) // BGMstop(0): fades, ends the frame
+        .ins(0x00, 0x06, &[]);
+    let mut run = Run::new(vec![(6, a.script(&[]))]);
+    assert_eq!(
+        run.frame(Input::default()),
+        [
+            "Bgm { track: 12, mode: 4, fade: 32 }",
+            "BgmStop { immediate: true, fade: 0 }",
+            "BgmStop { immediate: false, fade: 0 }"
+        ]
+    );
+    assert_eq!(run.global(vars::SW_BGMFADE), 0);
+    assert_eq!(run.global(vars::SW_BGMREQNO), 0xFFFF);
+    assert!(run.vm.track_heard(12));
+    assert_eq!(run.vm.flag(vars::SF_BGMMODE), Some(true));
+}
+
+#[test]
+fn a_loop_asked_for_again_goes_on_until_stopped() {
+    let mut a = Asm::default();
+    a.label();
+    // SEplay(1, play, 5, looped) twice, each ending the frame, then SEstop(11) at once.
+    a.ins(0x00, 0x23, &[&[1], &[0], &e(5), &e(1)])
+        .ins(0x00, 0x23, &[&[1], &[0], &e(5), &e(1)])
+        .ins(0x00, 0x24, &[&[11]])
+        .ins(0x00, 0x06, &[]);
+    let mut run = Run::new(vec![(6, a.script(&[]))]);
+    assert_eq!(
+        run.frame(Input::default()),
+        ["Se { channel: 1, id: 5, looped: true, prepare: false, fade: 0 }"]
+    );
+    assert_eq!(run.global(vars::SW_SEREQNO + 1), 5);
+    assert_eq!(
+        run.frame(Input::default()),
+        ["SeStop { channel: 11, fade: 0 }"]
+    );
+    assert_eq!(run.global(vars::SW_SEREQNO + 1), 0xFFFF);
+}
+
+#[test]
+fn a_muted_speaker_says_the_line_without_a_voice() {
+    let mut a = Asm::default();
+    a.label();
+    // Character 3 follows voice switch 40, past the saved ones: on; character 4 follows
+    // switch 2, turned off below.
+    a.set_global(vars::SW_VOICEMAP as i32 + 3, 40)
+        .set_global(vars::SW_VOICEMAP as i32 + 4, 2);
+    a.ins(0x01, 0x0C, &[&[1], &e(77), &e(3), &w(0)]) // Mes(voice 77, character 3)
+        .ins(0x01, 0x0D, &[&[0]])
+        .ins(0x01, 0x0C, &[&[1], &e(78), &e(4), &w(0)])
+        .ins(0x00, 0x06, &[]);
+    let line = [MAYURI, &[0xFF]].concat();
+    let mut run = Run::new(vec![(6, a.script(&[&line]))]);
+    let mut config = *run.vm.config();
+    config.0[crate::save::config::VOICE_ON + 2] = 0;
+    run.vm.set_config(config);
+    let mut voices = Vec::new();
+    let mut frame = |run: &mut Run, input: Input| {
+        run.vm
+            .frame(&input, &mut run.source, &mut |event| {
+                if let VmEvent::Line(line) = event {
+                    voices.push(line.voice);
+                }
+            })
+            .unwrap();
+    };
+    frame(&mut run, Input::default());
+    frame(
+        &mut run,
+        Input {
+            advance: true,
+            ..Input::default()
+        },
+    );
+    assert_eq!(voices, [Some(77), None]);
+}

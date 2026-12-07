@@ -237,6 +237,16 @@ impl ConfigBytes {
     pub fn tips_notification(&self) -> bool {
         self.0[config::TIPS_NOTIFICATION] != 0
     }
+
+    /// Voice switch `i` of the settings (0x2EE5538), `None` past the 33 saved.
+    pub fn voice_on(&self, i: usize) -> Option<bool> {
+        (i < 33).then(|| self.0[config::VOICE_ON + i] == 1)
+    }
+
+    /// 0x2EE76B0: a line without a voice stops the one still playing (`Mes`, 0x47C2E4).
+    pub fn cuts_voices(&self) -> bool {
+        self.0[config::EXTRA + 1] == 1
+    }
 }
 
 /// Blobs changed since the host last asked: the system data, and a bit per slot.

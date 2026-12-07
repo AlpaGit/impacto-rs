@@ -353,6 +353,9 @@ pub struct Vm {
     pub(crate) message: MessageInput,
     /// The save system, with the settings (auto mode speed...) and the unlocks.
     pub(crate) saves: Box<crate::save::Saves>,
+    /// Effect asked for on each channel, or none (`Game.exe` 0x2ED16E0, a channel record
+    /// every 0x98 bytes): a loop asked for again goes on.
+    pub(crate) se_requests: [i32; crate::sound::SE_CHANNELS],
     pub(crate) switch_value: i32,
     /// State of the C runtime's `rand()`, which the game's `$Rand` calls.
     pub(crate) rng: u32,
@@ -400,6 +403,7 @@ impl Vm {
             key_wait: 0,
             message: MessageInput::default(),
             saves: Box::default(),
+            se_requests: [crate::sound::NO_SOUND; crate::sound::SE_CHANNELS],
             switch_value: 0,
             rng: seed,
             frame: 0,
@@ -1058,10 +1062,5 @@ impl<'i> Operands<'i> {
             Operand::Expr(at) => Ok(at),
             _ => Err(self.bad()),
         }
-    }
-
-    /// Whether operands remain (optional ones, present for some types).
-    pub(crate) fn has_more(&self) -> bool {
-        self.next < self.ops.len()
     }
 }

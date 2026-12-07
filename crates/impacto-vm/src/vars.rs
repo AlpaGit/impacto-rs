@@ -86,6 +86,26 @@ pub const SW_CHA1FACE: usize = 5112;
 pub const BG_STRUCT: usize = 40;
 pub const CHA_STRUCT: usize = 40;
 pub const SW_BGMREQNO: usize = 4310;
+/// Looping effects asked for on channels 0 to 2, 0xFFFF for none (`SEplay`, 0x480FF9).
+pub const SW_SEREQNO: usize = 4311;
+/// Fade frames the next `BGMplay` or `BGMstop`, and `SEplay` or `SEstop`, take; the
+/// instruction clears them (0x480D13, 0x480FD0).
+pub const SW_BGMFADE: usize = 2190;
+pub const SW_SEFADE: usize = 2191;
+/// The music loops (0x480C9D): the load path passes it back to `BGMplay`. Our name.
+pub const SF_BGMMODE: usize = 2484;
+/// Sound is paused (`SNDpause`, 0x482251). Our name.
+pub const SF_SOUNDPAUSE: usize = 1208;
+/// Per character (capped at 31), the voice switch of the settings it follows (0x47C1B8).
+pub const SW_VOICEMAP: usize = 2068;
+/// Backgrounds and characters per layer: shown flag, 40-word record and surface, which
+/// `BGswap` and `CHAswap` exchange (`Game.exe` 0x484E00, 0x485340).
+pub const SF_BG1DISP: usize = 2400;
+pub const SW_BG1POSX: usize = 4500;
+pub const SW_BG1SURF: usize = 3400;
+pub const SF_CHA1DISP: usize = 2410;
+pub const SW_CHA1POSX: usize = 5100;
+pub const SW_CHA1SURF: usize = 3450;
 
 pub const SF_CHAANIME: usize = 1213;
 /// Also set while `ScriptLoad` or `LoadJump` reads a script (`Game.exe` 0x47FBDE).

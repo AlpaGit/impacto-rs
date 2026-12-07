@@ -28,6 +28,7 @@ pub mod expr;
 mod msinit;
 pub mod save;
 pub mod script;
+mod sound;
 pub mod text;
 pub mod vars;
 mod vm;

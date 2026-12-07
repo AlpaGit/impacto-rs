@@ -132,7 +132,9 @@ pub struct Line<'a> {
     pub read: bool,
     /// Character id, which picks the name plate and the lip-sync sprite.
     pub character: i32,
-    /// Voice file in `voice.mpk`.
+    /// Voice file in `voice.mpk`, played on voice channel `page` (`Game.exe` gives page 0
+    /// voice channel 0, 0x4646D2). `None` also when the settings turn the speaker's voice
+    /// off.
     pub voice: Option<i32>,
     pub animation: Option<i32>,
     /// The whole string; [`Text::split_name`] separates the speaker's name.
@@ -197,32 +199,61 @@ pub enum VmEvent<'a> {
     PictureRelease {
         surface: i32,
     },
-    /// Play track `track` of `bgm.mpk`.
+    /// Play track `track` of `bgm.mpk` (`BGMplay`, `Game.exe` 0x480A40): `mode` is the
+    /// instruction's byte (0 once, 1 and 2 looping, 3 and 4 a crossfade once or looping),
+    /// `fade` the frames of `$W[2190]` the instruction took. Not sent for the track already
+    /// asked for.
     Bgm {
         track: i32,
-        looped: bool,
+        mode: u8,
+        fade: i32,
     },
-    BgmStop,
-    /// Play sound effect `id` of `se.mpk` on `channel`.
+    /// Stop the music: at once, or fading over `fade` frames (`BGMstop`, 0x480D30; also a
+    /// track past 9999).
+    BgmStop {
+        immediate: bool,
+        fade: i32,
+    },
+    /// Play sound effect `id` of `se.mpk` on `channel` (`SEplay`, 0x480E30), fading in over
+    /// `fade` frames; with `prepare`, load it paused until [`VmEvent::SeResume`]. Not sent
+    /// for a loop the channel already plays.
     Se {
         channel: u8,
         id: i32,
         looped: bool,
+        prepare: bool,
+        fade: i32,
     },
-    SeStop {
+    /// Start the effect prepared on `channel`.
+    SeResume {
         channel: u8,
     },
+    /// Stop effects (`SEstop`, 0x481080), `channel` as the script gives it: 0 to 2 fade that
+    /// channel out over `fade` frames, 10 to 12 stop channel `channel - 10` at once, 255
+    /// stops all three.
+    SeStop {
+        channel: u8,
+        fade: i32,
+    },
+    /// Pause or resume every sound (`SNDpause`, 0x482230).
+    SoundPause(bool),
+    /// Every channel back to rest (`ResetSoundAll`, 0x488F90).
+    SoundReset,
     /// A system sound effect (cursor, confirm).
     SystemSe {
         id: i32,
     },
-    /// Play voice `file` of `voice.mpk` on `channel`.
+    /// Play voice `file` of `voice.mpk` on voice channel `channel` (`VoicePlay`,
+    /// 0x481D80).
     Voice {
         channel: u8,
         file: i32,
+        looped: bool,
     },
+    /// Stop voice channel `channel`, fading over `fade` frames (`VoiceStop`, 0x481E20).
     VoiceStop {
         channel: u8,
+        fade: i32,
     },
     /// Play movie `id`: the id-th file of `movie/<resolution>/` in name order. Until the
     /// host reports its end ([`Input::movie`] back to `None`), scripts that wait for it wait.

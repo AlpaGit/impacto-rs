@@ -393,6 +393,7 @@ impl Vm {
                 self.globals[vars::SW_SCRIPTID + 2 * p] = script_id.0 as i32;
                 self.pages[p].waiting = true;
                 let read = self.line_read(script_id, line);
+                let voice = self.line_voice(page, character, voice, ctx);
                 let script = self.thread_script(id)?;
                 let at = script.string(line).ok_or(Fault::BadString(line))?;
                 let text = Text::new(&script.bytes()[at as usize..]);
@@ -622,16 +623,19 @@ impl Vm {
                 self.globals[vars::SW_BG1NO + vars::BG_STRUCT * usize::from(slot)] = id_;
                 (ctx.events)(VmEvent::Background { slot, id: id_ });
             }
+            // `Game.exe` 0x4857D0: the layer's number word takes 0xFFFF.
             BGrelease => {
                 let slot = layer(self.eval(id, o.expr()?)?);
+                self.globals[vars::SW_BG1NO + vars::BG_STRUCT * usize::from(slot)] = 0xFFFF;
                 (ctx.events)(VmEvent::BackgroundRelease { slot });
             }
+            // `Game.exe` 0x484E00 and 0x485340: the two layers exchange their shown flags,
+            // their 40-word records and their surfaces; impacto only swaps its sprites.
             BGswap => {
                 let (a, b) = self.eval2(id, &mut o)?;
-                (ctx.events)(VmEvent::BackgroundSwap {
-                    a: layer(a),
-                    b: layer(b),
-                });
+                let (a, b) = (layer(a), layer(b));
+                self.swap_layers(a, b, vars::SF_BG1DISP, vars::SW_BG1POSX, vars::SW_BG1SURF);
+                (ctx.events)(VmEvent::BackgroundSwap { a, b });
             }
             CHAload => {
                 o.byte()?;
@@ -648,16 +652,23 @@ impl Vm {
                     face,
                 });
             }
+            // `Game.exe` 0x485840.
             CHArelease => {
                 let slot = layer(self.eval(id, o.expr()?)?);
+                self.globals[vars::SW_CHA1NO + vars::CHA_STRUCT * usize::from(slot)] = 0xFFFF;
                 (ctx.events)(VmEvent::CharacterRelease { slot });
             }
             CHAswap => {
                 let (a, b) = self.eval2(id, &mut o)?;
-                (ctx.events)(VmEvent::CharacterSwap {
-                    a: layer(a),
-                    b: layer(b),
-                });
+                let (a, b) = (layer(a), layer(b));
+                self.swap_layers(
+                    a,
+                    b,
+                    vars::SF_CHA1DISP,
+                    vars::SW_CHA1POSX,
+                    vars::SW_CHA1SURF,
+                );
+                (ctx.events)(VmEvent::CharacterSwap { a, b });
             }
             LoadPic => {
                 let (surface, archive) = self.eval2(id, &mut o)?;
@@ -698,53 +709,9 @@ impl Vm {
                 self.set_global(v[0], value)?;
             }
 
-            // Sound.
-            BGMplay => {
-                let looped = o.byte()? != 0;
-                let track = self.eval(id, o.expr()?)?;
-                if o.has_more() {
-                    self.eval(id, o.expr()?)?;
-                }
-                // `Game.exe` 0x480A94: a new track below 10000 counts as heard.
-                if track <= 9999 && track != self.globals[vars::SW_BGMREQNO] {
-                    self.hear_track(track)?;
-                }
-                self.globals[vars::SW_BGMREQNO] = track;
-                (ctx.events)(VmEvent::Bgm { track, looped });
-            }
-            BGMstop => {
-                o.byte()?;
-                (ctx.events)(VmEvent::BgmStop);
-            }
-            SEplay => {
-                let channel = o.byte()?;
-                if o.byte()? != 2 {
-                    let (se, looped) = self.eval2(id, &mut o)?;
-                    (ctx.events)(VmEvent::Se {
-                        channel,
-                        id: se,
-                        looped: looped != 0,
-                    });
-                }
-            }
-            SEstop => {
-                let channel = o.byte()?;
-                (ctx.events)(VmEvent::SeStop { channel });
-            }
-            SSEplay => {
-                let se = self.eval(id, o.expr()?)?;
-                (ctx.events)(VmEvent::SystemSe { id: se });
-            }
-            VoicePlay => {
-                let channel = o.byte()?;
-                let (file, _looped) = self.eval2(id, &mut o)?;
-                (ctx.events)(VmEvent::Voice { channel, file });
-            }
-            VoiceStop => {
-                let channel = o.byte()?;
-                self.eval(id, o.expr()?)?;
-                (ctx.events)(VmEvent::VoiceStop { channel });
-            }
+            // Sound (`sound.rs`).
+            BGMplay | BGMstop | SEplay | SEstop | SSEplay | VoicePlay | VoiceStop | SNDpause
+            | ResetSoundAll => return self.sound(id, ins.op, &mut o, ctx),
 
             // Video, as impacto's PlayMovie and MovieMain: flags tell the scripts where the
             // player is; `Vm::follow_movie` updates them from the host's input.
@@ -877,10 +844,10 @@ impl Vm {
             // what the scripts do next.
             BGsetLink | BGeffectWave | CharaLayerLoad | CreateSurf | SetMesModeFormat
             | SetNGmoji | SetTextTable | SetRevMes | SysSel | LoadMovie | PlayMovieMemory
-            | SFDpause | VoiceTableLoad | SNDpause | ResetSoundAll | SNDloadStop | SysSeload
-            | SetCutin | SetPlayMode | Presence | SetAchievement | SetPlayer | SignIn
-            | UPLmenuUI | PadAct | SetPadCustom | PackFileAddBind | SetX360SysMesPos
-            | GlobalSystemMessage | AchChkTitle | DebugPrint | ScreenChange | ExitGame => {
+            | SFDpause | VoiceTableLoad | SNDloadStop | SysSeload | SetCutin | SetPlayMode
+            | Presence | SetAchievement | SetPlayer | SignIn | UPLmenuUI | PadAct
+            | SetPadCustom | PackFileAddBind | SetX360SysMesPos | GlobalSystemMessage
+            | AchChkTitle | DebugPrint | ScreenChange | ExitGame => {
                 self.eval_all(id, ins)?;
                 tracing::trace!(op = %ins.op, "skipped");
             }
@@ -942,12 +909,25 @@ impl Vm {
         Ok(())
     }
 
+    /// Exchanges two layers' shown flags, 40-word records and surfaces (`BGswap`, `CHAswap`).
+    fn swap_layers(&mut self, a: u8, b: u8, disp: usize, records: usize, surfaces: usize) {
+        let (a, b) = (usize::from(a), usize::from(b));
+        let (shown_a, shown_b) = (self.engine_flag(disp + a), self.engine_flag(disp + b));
+        self.set_engine_flag(disp + a, shown_b);
+        self.set_engine_flag(disp + b, shown_a);
+        for i in 0..40 {
+            self.globals
+                .swap(records + 40 * a + i, records + 40 * b + i);
+        }
+        self.globals.swap(surfaces + a, surfaces + b);
+    }
+
     fn clear_movie_numbers(&mut self, channel: usize) {
         self.globals[vars::SW_MOVIE_PLAYNO + 20 * channel] = 0xFFFF;
         self.globals[vars::SW_MOVIE_LOADNO + 20 * channel] = 0xFFFF;
     }
 
-    fn eval2(&mut self, id: usize, o: &mut Operands) -> Result<(i32, i32), Fault> {
+    pub(crate) fn eval2(&mut self, id: usize, o: &mut Operands) -> Result<(i32, i32), Fault> {
         let a = self.eval(id, o.expr()?)?;
         Ok((a, self.eval(id, o.expr()?)?))
     }
