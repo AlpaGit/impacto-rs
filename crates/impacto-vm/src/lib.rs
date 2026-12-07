@@ -1,7 +1,9 @@
 //! SC3 virtual machine of the MAGES. engine, limited to what STEINS;GATE 0 (Steam) needs.
 //!
-//! Port of the `vm` module of impacto (Committee of Zero). The VM reads no file, draws
-//! nothing and owns no clock:
+//! Mapped from the `vm` module of impacto (Committee of Zero), but the reference is the
+//! game: where impacto differs from `Game.exe` (Steam build, checked in its decrypted code),
+//! this crate does what the game does, and says so where it happens ("`Game.exe` 0x...").
+//! The VM reads no file, draws nothing and owns no clock:
 //!
 //! - scripts come from a [`ScriptSource`] when an instruction loads one;
 //! - time advances one [`Vm::frame`] (1/60 s) at a time;

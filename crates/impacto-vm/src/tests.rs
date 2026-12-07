@@ -176,7 +176,8 @@ fn a_new_thread_runs_at_once_and_learns_its_parent() {
     let mut run = Run::new(vec![(6, a.script(&[]))]);
     run.frame(Input::default());
     assert_eq!(run.global(4), 5);
-    assert_eq!(run.global(3), 1);
+    // A thread pointer: the id with the high bit set.
+    assert_eq!(run.global(3), 1 | i32::MIN);
 }
 
 #[test]
@@ -223,22 +224,36 @@ fn choices_wait_for_an_answer() {
 }
 
 #[test]
-fn loads_scripts_into_buffers() {
+fn a_script_load_takes_a_frame_and_ends_the_threads_of_its_buffer() {
     let mut a = Asm::default();
     a.label();
-    // ScriptLoad(buffer 1, script 7), CallFar(1, label 0, return 0), End.
+    // ScriptLoad(1, 7), CreateThread(1, 1, far label 0), Wait(3), ScriptLoad(1, 7), End.
     a.ins(0x00, 0x04, &[&e(1), &e(7)])
-        .ins(0x00, 0x0D, &[&e(1), &w(0), &w(0)]);
-    a.return_here();
-    a.ins(0x00, 0x00, &[]);
+        .ins(0x00, 0x01, &[&e(1), &e(1), &w(0)])
+        .ins(0x00, 0x05, &[&e(3)])
+        .ins(0x00, 0x04, &[&e(1), &e(7)])
+        .ins(0x00, 0x00, &[]);
+    // Script 7: $W[9] += 1, Wait(1), Jump(label 0), counting the frames it runs.
     let mut b = Asm::default();
-    b.label();
-    b.set_global(9, 42).ins(0x00, 0x0E, &[]);
+    let top = b.label();
+    b.code.push(0xFE);
+    b.code
+        .extend_from_slice(&expr(&[op(0x28, 10), imm(9), op(0x17, 0), imm(1)]));
+    b.ins(0x00, 0x05, &[&e(1)]).ins(0x00, 0x07, &[&w(top)]);
     let mut run = Run::new(vec![(6, a.script(&[])), (7, b.script(&[]))]);
     run.frame(Input::default());
-    assert_eq!(run.global(9), 42);
-    assert_eq!(run.global(vars::SW_SCRIPTNO0 + 1), 7);
+    assert_eq!(run.vm.script_in(1), None);
+    assert_eq!(run.vm.flag(vars::SF_SYSTEMMENUDISABLE2), Some(true));
+    run.frame(Input::default());
     assert_eq!(run.vm.script_in(1), Some(ScriptId(7)));
+    assert_eq!(run.global(vars::SW_SCRIPTNO0 + 1), 7);
+    assert_eq!(run.vm.flag(vars::SF_SYSTEMMENUDISABLE2), Some(false));
+    assert_eq!(run.global(9), 1);
+    for _ in 0..4 {
+        run.frame(Input::default());
+    }
+    // It ran in frames 2 to 4; the second load ended it in frame 5.
+    assert_eq!(run.global(9), 3);
 }
 
 #[test]
@@ -347,4 +362,70 @@ fn unknown_opcodes_are_errors_with_script_and_address() {
         other => panic!("expected an unknown opcode, got {other}"),
     }
     assert_eq!(vm.global(1), Some(1));
+}
+
+#[test]
+fn key_on_jump_type_0_jumps_while_the_button_is_up() {
+    let mut a = Asm::default();
+    a.label();
+    let up = 1u16;
+    // KeyOnJump(0, A, held, up), $W[1] = 1, End; up: $W[1] = 2, End.
+    a.ins(0x00, 0x15, &[&[0], &e(pad::A as i32), &e(0), &w(up)]);
+    a.set_global(1, 1).ins(0x00, 0x00, &[]);
+    a.label();
+    a.set_global(1, 2).ins(0x00, 0x00, &[]);
+    let script = a.script(&[]);
+    let mut run = Run::new(vec![(6, script.clone())]);
+    run.frame(Input::default());
+    assert_eq!(run.global(1), 2);
+    let mut run = Run::new(vec![(6, script)]);
+    run.frame(Input {
+        held: pad::A,
+        ..Input::default()
+    });
+    assert_eq!(run.global(1), 1);
+}
+
+#[test]
+fn flag_on_call_calls_only_when_the_flag_matches() {
+    let mut a = Asm::default();
+    a.label();
+    let sub = 1u16;
+    // FlagOnCall(1, flag 30, sub) twice, the flag set in between, then End.
+    a.ins(0x00, 0x54, &[&[1], &e(30), &w(sub), &w(0)]);
+    a.return_here();
+    a.ins(0x00, 0x12, &[&e(30)]);
+    a.ins(0x00, 0x54, &[&[1], &e(30), &w(sub), &w(1)]);
+    a.return_here();
+    a.ins(0x00, 0x00, &[]);
+    // sub: $W[2] += 1, Return.
+    a.label();
+    a.code.push(0xFE);
+    a.code
+        .extend_from_slice(&expr(&[op(0x28, 10), imm(2), op(0x17, 0), imm(1)]));
+    a.ins(0x00, 0x0E, &[]);
+    let mut run = Run::new(vec![(6, a.script(&[]))]);
+    run.frame(Input::default());
+    assert_eq!(run.global(2), 1);
+}
+
+#[test]
+fn calc_uses_the_games_sine_and_rounding() {
+    let mut a = Asm::default();
+    a.label();
+    // Calc(3, dst, base, angle, offset): offset + base * sin, in 16.16.
+    a.ins(0x01, 0x05, &[&[3], &e(1), &e(2), &e(0x2000), &e(5)])
+        .ins(0x01, 0x05, &[&[3], &e(2), &e(1), &e(0xC000), &e(0)])
+        // Calc(5, dst, value, multiplier, divider): rounded value * multiplier / divider.
+        .ins(0x01, 0x05, &[&[5], &e(3), &e(5), &e(3), &e(2)])
+        .ins(0x01, 0x05, &[&[5], &e(4), &e(1), &e(1), &e(0)])
+        .ins(0x00, 0x00, &[]);
+    let mut run = Run::new(vec![(6, a.script(&[]))]);
+    run.frame(Input::default());
+    // floor(65536 * sin(pi / 4)) = 46340.
+    assert_eq!(run.global(1), 5 + 2 * 46340);
+    assert_eq!(run.global(2), -0x10000);
+    assert_eq!(run.global(3), 8);
+    // Division by zero: infinity, which x86 truncates to i32::MIN.
+    assert_eq!(run.global(4), i32::MIN);
 }

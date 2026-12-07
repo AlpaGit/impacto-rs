@@ -16,6 +16,11 @@ use crate::movies::Movies;
 
 /// Game time without a new line after which the run counts as stuck: 30 minutes.
 const STALL_FRAMES: u64 = 60 * 60 * 30;
+/// Game time without a new line after which the player taps fast forward, once: 10 s. Some
+/// scenes wait for the player to answer the phone (`SkipWait` in `macrosys2.scx`), which
+/// goes through the game's phone screens; this player has none, and fast forward is the
+/// other way past that wait.
+const TAP_SKIP_FRAMES: u64 = 60 * 10;
 
 pub struct Options {
     pub lines: usize,
@@ -48,6 +53,13 @@ pub fn run(usrdir: &Path, options: &Options) -> Result<()> {
         result.map_err(|e| describe(e, &scripts))?;
         if player.next.advance {
             last_line_frame = vm.frame_count();
+        }
+        if vm.frame_count() - last_line_frame == TAP_SKIP_FRAMES {
+            tracing::debug!(
+                frame = vm.frame_count(),
+                "nothing for 10 s: fast forward tapped"
+            );
+            player.next.skip = true;
         }
         if vm.frame_count() - last_line_frame > STALL_FRAMES {
             let mut threads = String::new();

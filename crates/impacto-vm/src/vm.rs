@@ -1,5 +1,5 @@
-//! The machine: script memory, script buffers, threads and their scheduling (port of
-//! impacto's `vm.cpp` and `thread.cpp`).
+//! The machine: script memory, script buffers, threads and their scheduling, as `Game.exe`
+//! does them (impacto's `vm.cpp` and `thread.cpp` as a map).
 //!
 //! Everything is allocated by [`Vm::new`]: running a frame allocates nothing, except when a
 //! script is loaded into a buffer whose previous script was smaller.
@@ -23,22 +23,46 @@ pub(crate) const CALL_STACK: usize = 8;
 /// Instructions a thread may run in one frame before it counts as stuck in a loop.
 const STEP_LIMIT: u32 = 1_000_000;
 
-/// A thread's state is an array of 32-bit words that scripts read and write with `$T[i]` and
-/// `MemberWrite`; these are the indices impacto names (`ThreadMemberOffset`).
+/// A thread is a record of 32-bit words that scripts read and write with `$T[i]`,
+/// `MemberWrite` and `CopyThreadWork`, laid out as in `Game.exe`: records of 0x150 bytes in
+/// one array from 0x2EDCE78, an index past a record reaching the next records.
+///
+/// impacto's `ThreadMemberOffset` puts the script buffer in word 5 and the address in word 8;
+/// the game keeps the group in word 5 (`CreateThread`, 0x47FAFA), the thread id in 28 and
+/// the buffer in 29 (0x47FB00), its code pointer in 83 (0x47F0F2).
 pub(crate) mod word {
     pub const FLAGS: usize = 0;
     pub const EXEC_PRI: usize = 4;
-    pub const SCR_BUF: usize = 5;
+    pub const GROUP: usize = 5;
     pub const WAIT_COUNT: usize = 6;
+    /// Where instructions answer and assignments copy their value ([`crate::expr::RESULT_WORD`]).
     pub const SCR_PARAM: usize = 7;
-    pub const SCR_ADDR: usize = 8;
     pub const LOOP_COUNT: usize = 9;
     pub const LOOP_LABEL: usize = 10;
     pub const RET_COUNT: usize = 11;
     pub const RET_ID: usize = 12;
     pub const RET_BUF: usize = 20;
+    pub const ID: usize = 28;
+    pub const SCR_BUF: usize = 29;
     pub const VARS: usize = 47;
-    pub const COUNT: usize = VARS + 32;
+    /// The game's pointer to the next instruction; its offset in the script here.
+    pub const SCR_ADDR: usize = 83;
+    pub const COUNT: usize = 84;
+}
+
+/// A thread's "pointer" as scripts see it: its id with the high bit set (`GetSelfPointer`,
+/// `Game.exe` 0x4806F0).
+pub(crate) fn thread_pointer(id: usize) -> i32 {
+    // Lossless: ids are below MAX_THREADS.
+    (id as u32 | 0x8000_0000) as i32
+}
+
+/// The word `index` words after the start of record `thread`, if it is in a record.
+fn record_word(threads: &[Thread], thread: usize, index: i32) -> Option<(usize, usize)> {
+    let flat = i64::try_from(thread).ok()? * word::COUNT as i64 + i64::from(index);
+    let flat = usize::try_from(flat).ok()?;
+    let (t, w) = (flat / word::COUNT, flat % word::COUNT);
+    (t < threads.len()).then_some((t, w))
 }
 
 /// Thread and group state flags (impacto's `ThreadStateFlag`).
@@ -111,6 +135,8 @@ pub enum Fault {
     BadPage(i32),
     #[error("script id {0} is negative")]
     BadScriptId(i32),
+    #[error("thread {0:#x} does not exist")]
+    BadThread(i32),
     #[error("call stack overflow")]
     CallStackOverflow,
     #[error("return with an empty call stack")]
@@ -161,6 +187,11 @@ impl Thread {
         self.words[word::SCR_BUF]
     }
 
+    pub(crate) fn set_buffer(&mut self, buffer: usize) {
+        // Lossless: buffers are below MAX_BUFFERS.
+        self.words[word::SCR_BUF] = buffer as i32;
+    }
+
     pub(crate) fn ip(&self) -> u32 {
         self.words[word::SCR_ADDR] as u32
     }
@@ -175,6 +206,13 @@ struct Group {
     state: u32,
     members: [u8; MAX_THREADS],
     len: usize,
+}
+
+/// A script being read for `ScriptLoad` or `LoadJump`. The game reads in the background and
+/// the instruction waits at least one frame (0x47FBB0, 0x480700); here the bytes are read
+/// when the load starts and take their place the next time the instruction runs.
+pub(crate) struct Loading {
+    pub(crate) bytes: Vec<u8>,
 }
 
 #[derive(Default)]
@@ -265,11 +303,20 @@ pub struct Vm {
     pub(crate) flags: Box<[u8]>,
     pub(crate) buffers: [Buffer; MAX_BUFFERS],
     pub(crate) threads: Box<[Thread]>,
-    /// Free thread ids, the next one last (impacto's free list).
+    /// Free thread ids, the next one last: 0 to 99 in order, then the freed ones first, as
+    /// the game's free list (0x48C460, 0x48BB70), so ids match the game's.
     free: [u8; MAX_THREADS],
     free_len: usize,
     groups: [Group; MAX_GROUPS],
+    /// This frame's runnable threads, in run order (the game's table at 0x2EE51E8).
+    run: [u8; MAX_THREADS],
+    run_len: usize,
+    /// The script `ScriptLoad` or `LoadJump` is reading, completed the next time it runs.
+    pub(crate) loading: Option<Loading>,
+    /// Counter of `SkipWait` (`Game.exe` 0x2ED14D4).
+    pub(crate) skip_wait: i32,
     pub(crate) switch_value: i32,
+    /// State of the C runtime's `rand()`, which the game's `$Rand` calls.
     pub(crate) rng: u32,
     pub(crate) frame: u64,
     /// This frame's input; waits take `advance` and `answer` so each serves once.
@@ -307,9 +354,12 @@ impl Vm {
                 members: [0; MAX_THREADS],
                 len: 0,
             }),
+            run: [0; MAX_THREADS],
+            run_len: 0,
+            loading: None,
+            skip_wait: 0,
             switch_value: 0,
-            // xorshift needs a non-zero state.
-            rng: seed | 1,
+            rng: seed,
             frame: 0,
             input: Input::default(),
             pages: [Page::default(); MAX_PAGES],
@@ -401,7 +451,6 @@ impl Vm {
         self.input = *input;
         self.follow_movie();
         let mut ctx = Ctx { scripts, events };
-        let mut table = [0u8; MAX_THREADS];
         let mut len = 0;
         for g in 0..MAX_GROUPS {
             let state = self.groups[g].state;
@@ -425,26 +474,33 @@ impl Vm {
                     continue;
                 }
                 if flags & TF_PAUSE == 0 {
-                    table[len] = id as u8;
+                    self.run[len] = id as u8;
                     len += 1;
                 }
                 k += 1;
             }
         }
-        // impacto sorts with a bubble sort: stable, by execution priority.
-        let table = &mut table[..len];
-        for i in 1..table.len() {
-            let mut j = i;
-            while j > 0 && self.priority(table[j - 1]) > self.priority(table[j]) {
-                table.swap(j - 1, j);
-                j -= 1;
+        self.run_len = len;
+        // impacto bubble-sorts by ascending unsigned priority, a stable sort. The game
+        // (0x48C390) swaps a higher signed priority into each slot in turn: highest first,
+        // not stable. SG0 gives its main threads -10, so the order among them differs.
+        for i in 0..len {
+            for j in i..len {
+                if self.priority(self.run[j]) > self.priority(self.run[i]) {
+                    self.run.swap(i, j);
+                }
             }
         }
-        for &id in table.iter() {
-            self.run_thread(usize::from(id), &mut ctx)?;
+        for k in 0..len {
+            let id = usize::from(self.run[k]);
+            // A `ScriptLoad` may have ended it this frame; the game would run the cleared
+            // record and crash.
+            if self.threads[id].alive {
+                self.run_thread(id, &mut ctx)?;
+            }
         }
-        for &id in table.iter() {
-            let id = usize::from(id);
+        for k in 0..len {
+            let id = usize::from(self.run[k]);
             if self.threads[id].alive && self.threads[id].flags() & TF_DESTROY != 0 {
                 self.destroy_thread(id);
             }
@@ -483,8 +539,8 @@ impl Vm {
         }
     }
 
-    fn priority(&self, id: u8) -> u32 {
-        self.threads[usize::from(id)].words[word::EXEC_PRI] as u32
+    fn priority(&self, id: u8) -> i32 {
+        self.threads[usize::from(id)].words[word::EXEC_PRI]
     }
 
     pub(crate) fn run_thread<S, F>(&mut self, id: usize, ctx: &mut Ctx<S, F>) -> Result<(), VmError>
@@ -535,7 +591,7 @@ impl Vm {
         })
     }
 
-    /// Takes a free thread and appends it to `group`, as impacto's `CreateThread`.
+    /// Takes a free thread and appends it to `group` (`Game.exe` 0x48BCF0).
     pub(crate) fn create_thread(&mut self, group: i32) -> Result<usize, Fault> {
         let g = usize::try_from(group)
             .ok()
@@ -550,10 +606,38 @@ impl Vm {
         *thread = Thread::new();
         thread.alive = true;
         thread.group = g as u8;
+        // The game's allocation (0x48BCF0): a cleared record that keeps its id, the group in
+        // word 5 (written by CreateThread) and no loop label.
+        thread.words[word::ID] = i32::from(id);
+        thread.words[word::GROUP] = group;
+        thread.words[word::LOOP_LABEL] = 0xFFFF;
         let group = &mut self.groups[g];
         group.members[group.len] = id;
         group.len += 1;
         Ok(usize::from(id))
+    }
+
+    /// Ends the threads of this frame's run table that execute in `buffer`, as `ScriptLoad`
+    /// does in the game (0x48BD70), the running one included.
+    pub(crate) fn end_threads_in(&mut self, buffer: usize) {
+        for k in 0..self.run_len {
+            let id = usize::from(self.run[k]);
+            let thread = &self.threads[id];
+            if thread.alive && usize::try_from(thread.buffer()) == Ok(buffer) {
+                tracing::trace!(thread = id, buffer, "thread ended by a script load");
+                self.destroy_thread(id);
+            }
+        }
+    }
+
+    /// Takes the bytes of the script in `buffer`, leaving it empty, to read another into.
+    pub(crate) fn empty_buffer(&mut self, buffer: usize) -> Vec<u8> {
+        let slot = &mut self.buffers[buffer];
+        slot.id = None;
+        slot.script
+            .take()
+            .map(Script::into_bytes)
+            .unwrap_or_default()
     }
 
     fn destroy_thread(&mut self, id: usize) {
@@ -571,7 +655,7 @@ impl Vm {
         self.free_len += 1;
     }
 
-    /// impacto's `ControlThreadGroup`.
+    /// impacto's `ControlThreadGroup` (`ThreadControl`; destroy checked at `Game.exe` 0x48BC12).
     pub(crate) fn control_group(&mut self, group: i32, control: i32) -> Result<(), Fault> {
         let g = usize::try_from(group)
             .ok()
@@ -636,8 +720,7 @@ impl Vm {
 
     /// Evaluates the expression at `at` in the script of thread `id`.
     pub(crate) fn eval(&mut self, id: usize, at: u32) -> Result<i32, Fault> {
-        let thread = &mut self.threads[id];
-        let buffer = thread.buffer();
+        let buffer = self.threads[id].buffer();
         let script = usize::try_from(buffer)
             .ok()
             .and_then(|b| self.buffers.get(b))
@@ -646,7 +729,9 @@ impl Vm {
         let mut env = Env {
             globals: &mut self.globals,
             flags: &mut self.flags,
-            thread: &mut thread.words,
+            threads: &mut self.threads,
+            id,
+            buffers: &self.buffers,
             script,
             rng: &mut self.rng,
         };
@@ -726,9 +811,20 @@ fn write_flag(flags: &mut [u8], index: i32, value: bool) -> Result<(), ExprError
 struct Env<'a> {
     globals: &'a mut [i32],
     flags: &'a mut [u8],
-    thread: &'a mut [i32; word::COUNT],
+    threads: &'a mut [Thread],
+    /// The running thread.
+    id: usize,
+    buffers: &'a [Buffer],
     script: &'a Script,
     rng: &'a mut u32,
+}
+
+impl Env<'_> {
+    fn far(&self, thread: i32, index: i32) -> Result<(usize, usize), ExprError> {
+        let t = (thread & 0x7FFF_FFFF) as usize;
+        record_word(self.threads, t, index)
+            .ok_or(ExprError::FarThreadVarOutOfRange { thread, index })
+    }
 }
 
 impl expr::Env for Env<'_> {
@@ -752,26 +848,31 @@ impl expr::Env for Env<'_> {
         write_flag(self.flags, index, value)
     }
 
+    /// As in the game, an index past the record reads the next records: SG0's macrosys.scx
+    /// reads `$T[1022]` (a typo of `$W[1022]`), word 14 of the thread 12 ids further, a
+    /// return id that is 0 unless that thread is three calls deep. impacto reads past its
+    /// thread object (undefined behavior).
     fn thread_var(&self, index: i32) -> Result<i32, ExprError> {
-        let i = usize::try_from(index).map_err(|_| ExprError::ThreadVarOutOfRange(index))?;
-        match self.thread.get(i) {
-            Some(&value) => Ok(value),
-            None => {
-                // SG0's macrosys.scx reads $T[1022] once, a typo of $W[1022] (the loop
-                // divides by $W[1022] and resets it after). The engine reads past the thread
-                // there; impacto too (undefined behavior). Unused memory reads as 0 here,
-                // which ends that loop at once, as it likely does in the game.
-                tracing::debug!(index, "read past the thread's words, taken as 0");
-                Ok(0)
-            }
-        }
+        let (t, w) = record_word(self.threads, self.id, index)
+            .ok_or(ExprError::ThreadVarOutOfRange(index))?;
+        Ok(self.threads[t].words[w])
     }
 
     fn set_thread_var(&mut self, index: i32, value: i32) -> Result<(), ExprError> {
-        *usize::try_from(index)
-            .ok()
-            .and_then(|i| self.thread.get_mut(i))
-            .ok_or(ExprError::ThreadVarOutOfRange(index))? = value;
+        let (t, w) = record_word(self.threads, self.id, index)
+            .ok_or(ExprError::ThreadVarOutOfRange(index))?;
+        self.threads[t].words[w] = value;
+        Ok(())
+    }
+
+    fn far_thread_var(&self, thread: i32, index: i32) -> Result<i32, ExprError> {
+        let (t, w) = self.far(thread, index)?;
+        Ok(self.threads[t].words[w])
+    }
+
+    fn set_far_thread_var(&mut self, thread: i32, index: i32, value: i32) -> Result<(), ExprError> {
+        let (t, w) = self.far(thread, index)?;
+        self.threads[t].words[w] = value;
         Ok(())
     }
 
@@ -783,6 +884,16 @@ impl expr::Env for Env<'_> {
             .ok_or(ExprError::BadLabel(label))
     }
 
+    fn far_label_address(&self, buffer: i32, label: i32) -> Result<i32, ExprError> {
+        usize::try_from(buffer)
+            .ok()
+            .and_then(|b| self.buffers.get(b)?.script.as_ref())
+            .zip(u16::try_from(label).ok())
+            .and_then(|(script, l)| script.label(l))
+            .map(|a| a as i32)
+            .ok_or(ExprError::BadFarLabel { buffer, label })
+    }
+
     fn data(&self, address: i32, index: i32) -> Result<i32, ExprError> {
         let at = i64::from(address) + 4 * i64::from(index);
         usize::try_from(at)
@@ -792,14 +903,11 @@ impl expr::Env for Env<'_> {
             .ok_or(ExprError::BadData { address, index })
     }
 
+    /// The Microsoft C runtime's `rand()`, which `$Rand` calls (`Game.exe` 0x4F173B);
+    /// impacto calls the host's. The game seeds it itself.
     fn random15(&mut self) -> u32 {
-        // xorshift32: deterministic for a given seed, unlike impacto's rand().
-        let mut x = *self.rng;
-        x ^= x << 13;
-        x ^= x >> 17;
-        x ^= x << 5;
-        *self.rng = x;
-        x >> 17
+        *self.rng = self.rng.wrapping_mul(214_013).wrapping_add(2_531_011);
+        *self.rng >> 16 & 0x7FFF
     }
 }
 
@@ -861,13 +969,6 @@ impl<'i> Operands<'i> {
     pub(crate) fn return_id(&mut self) -> Result<u16, Fault> {
         match self.take()? {
             Operand::ReturnId(r) => Ok(r),
-            _ => Err(self.bad()),
-        }
-    }
-
-    pub(crate) fn int(&mut self) -> Result<i32, Fault> {
-        match self.take()? {
-            Operand::Int(v) => Ok(v),
             _ => Err(self.bad()),
         }
     }

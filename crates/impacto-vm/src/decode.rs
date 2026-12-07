@@ -36,8 +36,6 @@ pub enum Operand {
     String(u16),
     /// A return id: an index into the return table of the calling script.
     ReturnId(u16),
-    /// A 32-bit immediate.
-    Int(i32),
     /// An expression starting at this offset of the script.
     Expr(u32),
 }
@@ -137,16 +135,19 @@ ops! {
     0x00:0x44 => SystemMenu,
     0x00:0x46 => GetSystemStatus,
     0x00:0x4B => SysSeload,
-    // SG0: a dummy in Chaos;Child.
-    0x00:0x4C => Unk004C,
+    // SG0, a dummy in Chaos;Child: `(0, frames)` arms a counter, `(1)` waits until fast
+    // forward clears it (`Game.exe` 0x482BE0). Our name.
+    0x00:0x4C => SkipWait,
     0x00:0x50 => PressStartNew,
     0x00:0x51 => GlobalSystemMessage,
     0x00:0x53 => ClickOnJump,
-    // SG0: KeyboardOnJump in Chaos;Child, with another layout; meaning unknown.
-    0x00:0x54 => Unk0054,
-    // SG0: GetControl in Chaos;Child, without operands there; meaning unknown.
-    0x00:0x56 => Unk0056,
-    // SG0: not in Chaos;Child; same layout as ClickOnJump, next to the logo skips.
+    // SG0, KeyboardOnJump in Chaos;Child: `Call` when a flag has a value (`Game.exe`
+    // 0x47F510). Our name.
+    0x00:0x54 => FlagOnCall,
+    // SG0, GetControl in Chaos;Child: `CallFar` when a flag has a value (`Game.exe`
+    // 0x47F640). Our name.
+    0x00:0x56 => FlagOnCallFar,
+    // SG0: not in Chaos;Child; a mouse test like ClickOnJump (`Game.exe` 0x47F770).
     0x00:0x58 => Unk0058,
     // SG0: not in Chaos;Child, whose KeyboardOnJump (00:54) has this layout and these
     // keyboard ids.
@@ -311,15 +312,6 @@ impl Reader<'_> {
         Ok(())
     }
 
-    fn int(&mut self) -> Result<()> {
-        let mut le = [0u8; 4];
-        for b in &mut le {
-            *b = self.raw_byte()?;
-        }
-        self.push(Operand::Int(i32::from_le_bytes(le)));
-        Ok(())
-    }
-
     fn expr(&mut self) -> Result<()> {
         // Lossless: scripts are checked to fit 32-bit offsets.
         let at = self.pos as u32;
@@ -376,7 +368,10 @@ pub fn decode(code: &[u8], at: u32) -> Result<Instruction> {
             at,
         })?;
         r.ins.op = op;
-        operands(&mut r, op, group & 0x80 != 0)?;
+        // impacto reads a byte and an immediate for a `MemberWrite` whose group has bit 7
+        // set (another game); `Game.exe` masks the bit for every instruction (0x47F106) and
+        // its MemberWrite always reads two expressions (0x480660). SG0 never sets it.
+        operands(&mut r, op)?;
     }
     // Lossless: `pos` only moved inside `code`, whose length fits 32 bits.
     r.ins.end = r.pos as u32;
@@ -384,7 +379,7 @@ pub fn decode(code: &[u8], at: u32) -> Result<Instruction> {
 }
 
 /// Reads the operands of `op`, following impacto's `Pop*` sequence for Chaos;Child.
-fn operands(r: &mut Reader, op: Op, no_expressions: bool) -> Result<()> {
+fn operands(r: &mut Reader, op: Op) -> Result<()> {
     use Op::*;
     match op {
         Expression | End | Halt | Return | GetSelfPointer | SetPadCustom | ResetSoundAll
@@ -414,9 +409,18 @@ fn operands(r: &mut Reader, op: Op, no_expressions: bool) -> Result<()> {
             r.expr()?;
             r.label()
         }
-        If | FlagOnJump | ClickOnJump | Unk0058 => {
+        If | FlagOnJump | ClickOnJump => {
             r.byte()?;
             r.expr()?;
+            r.label()
+        }
+        // Types 2 and 3 test a rectangle: four expressions (`Game.exe` 0x47F793).
+        Unk0058 => {
+            if matches!(r.byte()?, 2 | 3) {
+                r.exprs(4)?;
+            } else {
+                r.expr()?;
+            }
             r.label()
         }
         Call => {
@@ -445,14 +449,7 @@ fn operands(r: &mut Reader, op: Op, no_expressions: bool) -> Result<()> {
             r.exprs(2)?;
             r.label()
         }
-        MemberWrite => {
-            if no_expressions {
-                r.byte()?;
-                r.int()
-            } else {
-                r.exprs(2)
-            }
-        }
+        MemberWrite => r.exprs(2),
         BGMplay => {
             if r.byte()? == 2 {
                 r.exprs(2)
@@ -498,27 +495,26 @@ fn operands(r: &mut Reader, op: Op, no_expressions: bool) -> Result<()> {
             }
             Ok(())
         }
-        // SG0: `(0, expr)` or `(1)`, in `zz`.
-        Unk004C => {
+        SkipWait => {
             if r.byte()? == 0 {
                 r.expr()?;
             }
             Ok(())
         }
-        // SG0: `(1, 2620, word, word)` right after a line; the last word lies between the
-        // save point ids around it.
-        Unk0054 => {
+        // `(value, flag, label, return id)`: 525 times `(1, 2620, 0, n)` after a line, flag
+        // 2620 being raised by the phone.
+        FlagOnCall => {
             r.byte()?;
             r.expr()?;
-            r.word()?;
-            r.word()
+            r.label()?;
+            r.return_id()
         }
-        // SG0: `(1, 600, 11, word, word)`, twice in `SG0_A02_01`.
-        Unk0056 => {
+        // `(value, flag, buffer, label, return id)`, twice in `SG0_A02_01`.
+        FlagOnCallFar => {
             r.byte()?;
             r.exprs(2)?;
-            r.word()?;
-            r.word()
+            r.far_label()?;
+            r.return_id()
         }
 
         CreateSurf => {
@@ -748,7 +744,6 @@ impl fmt::Display for Disassembly<'_> {
                 Operand::FarLabel(l) => write!(f, "far label {l}")?,
                 Operand::String(s) => write!(f, "string {s}")?,
                 Operand::ReturnId(id) => write!(f, "return {id}")?,
-                Operand::Int(v) => write!(f, "{v}")?,
                 Operand::Expr(at) => write!(
                     f,
                     "{}",

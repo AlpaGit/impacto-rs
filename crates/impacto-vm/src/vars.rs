@@ -29,6 +29,7 @@ pub const CHA_STRUCT: usize = 40;
 pub const SW_BGMREQNO: usize = 4310;
 
 pub const SF_CHAANIME: usize = 1213;
+/// Also set while `ScriptLoad` or `LoadJump` reads a script (`Game.exe` 0x47FBDE).
 pub const SF_SYSTEMMENUDISABLE2: usize = 1222;
 pub const SF_TITLEEND: usize = 1241;
 pub const SF_SHOWWAITICON: usize = 1251;
@@ -60,3 +61,17 @@ pub const TITLE_PROMPT_SHOWN: i32 = 60;
 pub const SF_PHONEOPEN: usize = 2600;
 pub const SW_PHONEANIM: usize = 6601;
 pub const PHONE_OPENED: i32 = 29;
+
+/// SG0's script loads (`Game.exe` 0x47FBB0, 0x480700), our names. While this flag is set,
+/// `ScriptLoad` leaves the threads of its buffer and `LOAD_CLEARED_FLAGS` alone; the start
+/// script sets it around the title screen.
+pub const SF_LOADKEEPTHREADS: usize = 1262;
+pub const LOAD_CLEARED_FLAGS: [usize; 6] = [1291, 1292, 1293, 1294, 1295, 1296];
+/// Cancels a load before it starts: the buffer stays empty, its `SW_SCRIPTNO` takes 0xFFFF.
+pub const SF_LOADCANCEL: usize = 1850;
+/// Loads in progress.
+pub const SW_LOADING: usize = 3329;
+/// Set to 0 when a load ends; scripts test it.
+pub const SW_LOADEND: usize = 3301;
+/// `LoadJump` reads its script into this buffer before it replaces the thread's.
+pub const LOAD_STAGING_BUFFER: usize = 8;

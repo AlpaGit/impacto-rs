@@ -103,8 +103,12 @@ pub struct Input {
     /// Where the movie started by [`VmEvent::Movie`] is; `None` once it has ended (or
     /// when none plays). The scripts follow its frames.
     pub movie: Option<MoviePosition>,
-    /// Auto mode is on: the scripts' own waits (phone messages) go on by themselves.
+    /// Auto mode is on: the scripts' own waits (phone messages) go on by themselves
+    /// (`GetSystemStatus(10)`).
     pub auto_mode: bool,
+    /// Fast forward is held: `Mwait` and `SkipWait` end at once, `GetSystemStatus(5)` says so
+    /// (the game's 0x2EE565C).
+    pub skip: bool,
 }
 
 /// Position of a playing movie, in the movie's own frames.
