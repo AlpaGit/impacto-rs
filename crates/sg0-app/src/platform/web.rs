@@ -127,7 +127,7 @@ impl WebApp {
     /// Starts the engine on `canvas`, of `width` x `height` device pixels. Game files come
     /// from the web pack at `pack` (a base URL) or, if it is undefined, from `files` (the
     /// files of a picked folder). `webgl` skips WebGPU. `wake` is called, from a future, when
-    /// loading results wait for [`Self::pump`].
+    /// loading results wait for [`Self::pump`]. `seed` drives the scripts' random numbers.
     ///
     /// # Errors
     /// No WebGPU or WebGL 2 in this browser, or the GPU setup failed. Missing game files are
@@ -141,8 +141,9 @@ impl WebApp {
         width: u32,
         height: u32,
         wake: js_sys::Function,
+        seed: u32,
     ) -> Result<WebApp, JsError> {
-        start(canvas, pack, files, webgl, width, height, wake)
+        start(canvas, pack, files, webgl, width, height, wake, seed)
             .await
             .map_err(|e| JsError::new(&format!("{e:#}")))
     }
@@ -156,9 +157,32 @@ impl WebApp {
         }
     }
 
-    /// A click or a tap. The screen changes when the next background has loaded.
-    pub fn next(&mut self) {
-        self.app.next();
+    /// Runs `frames` frames of the game (1/60 s each), and redraws if they changed the screen.
+    pub fn tick(&mut self, frames: u32) {
+        if self.app.tick(frames) {
+            self.render();
+        }
+    }
+
+    /// A click or a tap at (`x`, `y`) device pixels of the canvas.
+    pub fn click(&mut self, x: f32, y: f32) {
+        if self.app.click(x, y, self.config.width, self.config.height) {
+            self.render();
+        }
+    }
+
+    /// Enter or Space.
+    pub fn advance(&mut self) {
+        if self.app.advance() {
+            self.render();
+        }
+    }
+
+    /// Arrow keys: the next or previous choice.
+    pub fn select(&mut self, down: bool) {
+        if self.app.select(down) {
+            self.render();
+        }
     }
 
     /// Applies the loading results that arrived, and redraws if the screen changed.
@@ -220,6 +244,7 @@ fn folder_source(files: &js_sys::Array) -> RangeSource<Blob> {
     RangeSource::new(archives)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn start(
     canvas: OffscreenCanvas,
     pack: Option<String>,
@@ -228,6 +253,7 @@ async fn start(
     width: u32,
     height: u32,
     wake: js_sys::Function,
+    seed: u32,
 ) -> Result<WebApp> {
     let (width, height) = (width.max(1), height.max(1));
     canvas.set_width(width);
@@ -270,7 +296,7 @@ async fn start(
         images: Rc::new(RefCell::new(Vec::new())),
         wake,
     };
-    let app = App::new(device, queue, format, loader, hint);
+    let app = App::new(device, queue, format, loader, hint, seed);
     let config = wgpu::SurfaceConfiguration {
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
         format,

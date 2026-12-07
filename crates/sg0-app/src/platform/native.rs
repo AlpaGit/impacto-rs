@@ -1,16 +1,17 @@
-//! The winit event loop shared by PC and Android: one window, a wgpu surface, and a loading
-//! thread whose results arrive as winit user events.
+//! The winit event loop shared by PC and Android: one window, a wgpu surface, a 60 Hz clock
+//! for the game's frames, and a loading thread whose results arrive as winit user events.
 //!
-//! Deviation from impacto, which redraws every frame: this redraws only when something
-//! changed (input, a loaded file, a resize). Nothing animates yet, and an idle phone then
-//! spends no GPU time or battery.
+//! Deviation from impacto, which redraws at every frame: the game's frames run at 60 Hz, but
+//! the screen is redrawn only when a frame changed it (a fade, text appearing, a new
+//! background). While a line waits to be read, the GPU does nothing.
 
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use winit::application::ApplicationHandler;
-use winit::event::{ElementState, MouseButton, TouchPhase, WindowEvent};
+use winit::event::{ElementState, MouseButton, StartCause, TouchPhase, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{Key, NamedKey};
 use winit::window::{Window, WindowId};
@@ -21,12 +22,15 @@ use crate::assets::file::FileSource;
 use crate::assets::thread::ThreadLoader;
 use crate::render;
 
+/// One frame of the game.
+const FRAME: Duration = Duration::from_nanos(1_000_000_000 / 60);
+
 /// Runs the app on the game files of `usrdir` until its window closes. `hint` is shown if
-/// they are missing.
+/// they are missing; `seed` drives the scripts' random numbers.
 ///
 /// # Errors
 /// The event loop fails, or the GPU cannot be set up.
-pub fn run(event_loop: EventLoop<Loaded>, usrdir: PathBuf, hint: String) -> Result<()> {
+pub fn run(event_loop: EventLoop<Loaded>, usrdir: PathBuf, hint: String, seed: u32) -> Result<()> {
     event_loop.set_control_flow(ControlFlow::Wait);
     let proxy = event_loop.create_proxy();
     let loader = ThreadLoader::spawn(FileSource::new(usrdir), move |loaded| {
@@ -37,8 +41,10 @@ pub fn run(event_loop: EventLoop<Loaded>, usrdir: PathBuf, hint: String) -> Resu
         instance: wgpu::Instance::new(
             wgpu::InstanceDescriptor::new_without_display_handle_from_env(),
         ),
-        pending: Some((loader, hint)),
+        pending: Some((loader, hint, seed)),
         window: None,
+        clock: None,
+        cursor: (0.0, 0.0),
         format: None,
         surface: None,
         app: None,
@@ -51,7 +57,12 @@ pub fn run(event_loop: EventLoop<Loaded>, usrdir: PathBuf, hint: String) -> Resu
 struct Shell {
     instance: wgpu::Instance,
     /// Handed to the app when the first window gives us a GPU.
-    pending: Option<(ThreadLoader, String)>,
+    pending: Option<(ThreadLoader, String, u32)>,
+    /// When the game's frame 0 was, and how many frames ran since; `None` while in the
+    /// background, so that coming back does not try to catch up.
+    clock: Option<(Instant, u64)>,
+    /// Last mouse position, in window pixels.
+    cursor: (f64, f64),
     /// Shared with the surface, which must keep the window alive as long as it exists.
     window: Option<Arc<Window>>,
     /// The format the app's pipeline renders to, chosen with the first surface.
@@ -86,8 +97,9 @@ impl Shell {
                 let format =
                     render::pick_surface_format(&surface.get_capabilities(&adapter).formats)
                         .context("the GPU cannot draw to this window")?;
-                let (loader, hint) = self.pending.take().context("the app was started twice")?;
-                let app = App::new(device, queue, format, loader, hint);
+                let (loader, hint, seed) =
+                    self.pending.take().context("the app was started twice")?;
+                let app = App::new(device, queue, format, loader, hint, seed);
                 (&*self.app.insert(app), *self.format.insert(format))
             }
         };
@@ -107,6 +119,7 @@ impl Shell {
             surface.configure(app.device(), &config);
         }
         self.surface = Some((surface, config));
+        self.clock = Some((Instant::now(), 0));
         window.request_redraw();
         Ok(())
     }
@@ -164,14 +177,58 @@ impl Shell {
         }
     }
 
-    fn next(&mut self) {
+    /// Runs the frames due, and plans the next wake-up.
+    fn tick(&mut self, event_loop: &ActiveEventLoop) {
+        let (Some(app), Some((start, done)), Some(window)) =
+            (&mut self.app, &mut self.clock, &self.window)
+        else {
+            event_loop.set_control_flow(ControlFlow::Wait);
+            return;
+        };
+        let due = (start.elapsed().as_nanos() / FRAME.as_nanos()) as u64;
+        if due > *done {
+            // The app caps the catch-up after a stall; the clock forgets what it skipped.
+            let frames = u32::try_from(due - *done).unwrap_or(u32::MAX);
+            *done = due;
+            if app.tick(frames) {
+                window.request_redraw();
+            }
+        }
+        // FRAME is 16.7 ms: the product stays far below u32::MAX frames.
+        let next = *start + FRAME * (*done + 1) as u32;
+        event_loop.set_control_flow(ControlFlow::WaitUntil(next));
+    }
+
+    /// Hands an input result to the window: a redraw if the screen changed.
+    fn changed(&self, changed: bool) {
+        if let (true, Some(window)) = (changed, &self.window) {
+            window.request_redraw();
+        }
+    }
+
+    fn click(&mut self, x: f64, y: f64) {
+        let Some((_, config)) = &self.surface else {
+            return;
+        };
+        let (width, height) = (config.width, config.height);
         if let Some(app) = &mut self.app {
-            app.next();
+            let changed = app.click(x as f32, y as f32, width, height);
+            self.changed(changed);
         }
     }
 }
 
 impl ApplicationHandler<Loaded> for Shell {
+    fn new_events(&mut self, event_loop: &ActiveEventLoop, cause: StartCause) {
+        if let StartCause::ResumeTimeReached { .. } | StartCause::Poll = cause {
+            self.tick(event_loop);
+        }
+    }
+
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        self.tick(event_loop);
+    }
+
     fn user_event(&mut self, _event_loop: &ActiveEventLoop, loaded: Loaded) {
         if let (Some(app), Some(window)) = (&mut self.app, &self.window)
             && app.on_loaded(loaded)
@@ -189,6 +246,8 @@ impl ApplicationHandler<Loaded> for Shell {
 
     fn suspended(&mut self, _event_loop: &ActiveEventLoop) {
         self.surface = None;
+        // The game pauses in the background, as on the original.
+        self.clock = None;
     }
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
@@ -201,22 +260,30 @@ impl ApplicationHandler<Loaded> for Shell {
                 }
             }
             WindowEvent::RedrawRequested => self.redraw(),
+            WindowEvent::CursorMoved { position, .. } => self.cursor = (position.x, position.y),
             WindowEvent::MouseInput {
                 state: ElementState::Pressed,
                 button: MouseButton::Left,
                 ..
-            } => self.next(),
-            WindowEvent::Touch(touch) if touch.phase == TouchPhase::Started => self.next(),
+            } => self.click(self.cursor.0, self.cursor.1),
+            WindowEvent::Touch(touch) if touch.phase == TouchPhase::Started => {
+                self.click(touch.location.x, touch.location.y);
+            }
             WindowEvent::KeyboardInput { event, .. }
                 if event.state == ElementState::Pressed && !event.repeat =>
             {
-                match event.logical_key {
-                    Key::Named(NamedKey::Escape) => event_loop.exit(),
-                    Key::Named(NamedKey::Space | NamedKey::Enter | NamedKey::ArrowRight) => {
-                        self.next();
+                let Some(app) = &mut self.app else { return };
+                let changed = match event.logical_key {
+                    Key::Named(NamedKey::Escape) => {
+                        event_loop.exit();
+                        false
                     }
-                    _ => {}
-                }
+                    Key::Named(NamedKey::Space | NamedKey::Enter) => app.advance(),
+                    Key::Named(NamedKey::ArrowUp) => app.select(false),
+                    Key::Named(NamedKey::ArrowDown) => app.select(true),
+                    _ => false,
+                };
+                self.changed(changed);
             }
             _ => {}
         }

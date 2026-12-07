@@ -21,11 +21,14 @@ const USAGE: &str = "usage:
   sg0-app <USRDIR> [--capture <out.png> [--size <W>x<H>] [--next <N>]]
   sg0-app pack <USRDIR> <OUT-DIR> [ARCHIVE...]   (web pack, see WEBPACK.md)";
 
+/// Ten minutes of game time.
+const MAX_CAPTURE_FRAMES: u32 = 60 * 60 * 10;
+
 struct Capture {
     out: PathBuf,
     width: u32,
     height: u32,
-    /// Clicks before the capture, to pick another background.
+    /// Lines read (clicked through) before the capture.
     next: usize,
 }
 
@@ -79,7 +82,13 @@ pub fn main() -> Result<()> {
     let hint = format!("Dossier lu : {}\n\n{USAGE}", usrdir.display());
     match capture {
         Some(capture) => self::capture(usrdir, hint, &capture),
-        None => native::run(EventLoop::with_user_event().build()?, usrdir, hint),
+        None => {
+            // Any varying number will do: the scripts' dice.
+            let seed = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |t| t.subsec_nanos());
+            native::run(EventLoop::with_user_event().build()?, usrdir, hint, seed)
+        }
     }
 }
 
@@ -100,8 +109,10 @@ fn init_logging() {
         .init();
 }
 
-/// Renders one frame into a texture and saves it as PNG, without opening a window. Loads go
-/// through the same loading thread as the window; here the main thread simply waits.
+/// Plays the game without a window until it shows a whole line (after reading `next` lines),
+/// then renders that frame into a texture and saves it as PNG. Frames run as fast as
+/// possible, each one after the files it asked for have loaded, so the result does not
+/// depend on the machine's speed.
 fn capture(usrdir: PathBuf, hint: String, capture: &Capture) -> Result<()> {
     let instance =
         wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
@@ -112,15 +123,31 @@ fn capture(usrdir: PathBuf, hint: String, capture: &Capture) -> Result<()> {
         // The receiver lives until the capture is done.
         let _ = results.send(result);
     })?;
-    let mut app = App::new(device, queue, format, loader, hint);
-    let mut clicks = capture.next;
-    while app.is_waiting() {
-        app.on_loaded(loaded.recv()?);
-        if !app.is_waiting() && clicks > 0 {
-            clicks -= 1;
-            app.next();
+    let mut app = App::new(device, queue, format, loader, hint, 0);
+    let mut lines = capture.next;
+    let mut frames = 0u32;
+    loop {
+        while app.is_loading() {
+            app.on_loaded(loaded.recv()?);
+        }
+        if let Some(message) = app.message() {
+            tracing::warn!("the game stopped: {message}");
+            break;
+        }
+        if app.line_ready() {
+            if lines == 0 {
+                break;
+            }
+            lines -= 1;
+            app.advance();
+        }
+        app.tick(1);
+        frames += 1;
+        if frames > MAX_CAPTURE_FRAMES {
+            bail!("no line after {MAX_CAPTURE_FRAMES} frames");
         }
     }
+    tracing::info!(frames, "captured after");
 
     let (width, height) = (capture.width, capture.height);
     let size = wgpu::Extent3d {

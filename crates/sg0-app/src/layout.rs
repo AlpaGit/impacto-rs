@@ -47,9 +47,35 @@ pub fn letterbox(width: u32, height: u32) -> Viewport {
     }
 }
 
+/// Design coordinates of the target pixel (`x`, `y`), or `None` in the black bars.
+pub fn to_design(view: Viewport, x: f32, y: f32) -> Option<(f32, f32)> {
+    if view.is_empty() {
+        return None;
+    }
+    // Viewport sides are whole pixels, exact in f32.
+    let (vx, vy, vw, vh) = (
+        view.x as f32,
+        view.y as f32,
+        view.width as f32,
+        view.height as f32,
+    );
+    let (dx, dy) = ((x - vx) / vw, (y - vy) / vh);
+    ((0.0..1.0).contains(&dx) && (0.0..1.0).contains(&dy))
+        .then_some((dx * DESIGN_WIDTH as f32, dy * DESIGN_HEIGHT as f32))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clicks_map_to_design_pixels_and_bars_to_nothing() {
+        let view = letterbox(1280, 800);
+        assert_eq!(to_design(view, 640.0, 400.0), Some((960.0, 540.0)));
+        assert_eq!(to_design(view, 0.0, 40.0), Some((0.0, 0.0)));
+        assert_eq!(to_design(view, 640.0, 20.0), None);
+        assert_eq!(to_design(view, 640.0, 790.0), None);
+    }
 
     #[test]
     fn exact_ratio_fills_the_target() {

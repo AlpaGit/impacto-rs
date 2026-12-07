@@ -61,9 +61,18 @@ if (params.has('folder')) {
   serviceWorker(pack).then(() => start({ pack }));
 }
 
-canvas.addEventListener('pointerdown', () => worker.postMessage({ type: 'next' }));
+canvas.addEventListener('pointerdown', (event) => {
+  // Device pixels of the canvas, as the engine draws in.
+  const box = canvas.getBoundingClientRect();
+  const x = (event.clientX - box.left) * devicePixelRatio;
+  const y = (event.clientY - box.top) * devicePixelRatio;
+  worker.postMessage({ type: 'click', x, y });
+});
 addEventListener('keydown', (event) => {
-  if ([' ', 'Enter', 'ArrowRight'].includes(event.key)) worker.postMessage({ type: 'next' });
+  if (event.repeat) return;
+  if (event.key === ' ' || event.key === 'Enter') worker.postMessage({ type: 'advance' });
+  else if (event.key === 'ArrowUp') worker.postMessage({ type: 'select', down: false });
+  else if (event.key === 'ArrowDown') worker.postMessage({ type: 'select', down: true });
 });
 new ResizeObserver(() => {
   if (started) worker.postMessage({ type: 'resize', ...pixelSize() });

@@ -14,6 +14,10 @@ use crate::layout::{self, DESIGN_HEIGHT, DESIGN_WIDTH};
 /// (background, characters, a screen of text) stays well below.
 const INITIAL_QUADS: usize = 4096;
 
+/// Texels of black outline [`Blend::Text`] draws around glyphs; their quads must reach that
+/// far beyond the ink.
+pub const TEXT_OUTLINE: f32 = 2.0;
+
 /// How a texture is sampled when scaled.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Filter {
@@ -79,6 +83,7 @@ pub struct Renderer {
     /// One pipeline per [`Blend`] mode.
     opaque: wgpu::RenderPipeline,
     alpha: wgpu::RenderPipeline,
+    text: wgpu::RenderPipeline,
     bind_layout: wgpu::BindGroupLayout,
     linear: wgpu::Sampler,
     nearest: wgpu::Sampler,
@@ -123,12 +128,13 @@ impl Renderer {
         let constants = [
             ("design_width", f64::from(DESIGN_WIDTH)),
             ("design_height", f64::from(DESIGN_HEIGHT)),
+            ("outline", f64::from(TEXT_OUTLINE)),
         ];
         let compilation_options = wgpu::PipelineCompilationOptions {
             constants: &constants,
             ..Default::default()
         };
-        let pipeline = |blend| {
+        let pipeline = |blend, fragment| {
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some("quads"),
                 layout: Some(&layout),
@@ -154,7 +160,7 @@ impl Renderer {
                 multisample: wgpu::MultisampleState::default(),
                 fragment: Some(wgpu::FragmentState {
                     module: &shader,
-                    entry_point: Some("fs_main"),
+                    entry_point: Some(fragment),
                     compilation_options: compilation_options.clone(),
                     targets: &[Some(wgpu::ColorTargetState {
                         format: target,
@@ -166,11 +172,13 @@ impl Renderer {
                 cache: None,
             })
         };
-        let opaque = pipeline(None);
+        let opaque = pipeline(None, "fs_main");
         // Deviation from impacto, which blends straight alpha (GL_SRC_ALPHA): textures are
         // premultiplied at load, so bilinear filtering never bleeds the colour of
         // transparent pixels into edges.
-        let alpha = pipeline(Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING));
+        let premultiplied = Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING);
+        let alpha = pipeline(premultiplied, "fs_main");
+        let text = pipeline(premultiplied, "fs_text");
         let sampler = |filter| {
             device.create_sampler(&wgpu::SamplerDescriptor {
                 mag_filter: filter,
@@ -191,6 +199,7 @@ impl Renderer {
             queue,
             opaque,
             alpha,
+            text,
             bind_layout,
             linear,
             nearest,
@@ -227,7 +236,11 @@ impl Renderer {
         };
         if let Some(id) = reuse {
             match &self.textures[id.0 as usize] {
-                Some(t) if t.texture.size() == size && t.filter == filter => {
+                Some(t)
+                    if t.texture.size() == size
+                        && t.filter == filter
+                        && t.texture.format() == self.texture_format =>
+                {
                     self.queue.write_texture(
                         t.texture.as_image_copy(),
                         rgba,
@@ -259,6 +272,63 @@ impl Renderer {
             wgpu::util::TextureDataOrder::LayerMajor,
             rgba,
         );
+        self.insert(texture, filter)
+    }
+
+    /// A coverage texture (one byte per pixel, as [`Blend::Text`] reads it), empty until
+    /// [`Self::write_coverage`] fills it.
+    pub fn create_coverage(&mut self, width: u32, height: u32) -> TextureId {
+        let texture = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("coverage"),
+            size: wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::R8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        });
+        self.insert(texture, Filter::Linear)
+    }
+
+    /// Writes `width * height` bytes of coverage at row `y` of a coverage texture.
+    pub fn write_coverage(&mut self, id: TextureId, y: u32, width: u32, height: u32, data: &[u8]) {
+        let Some(t) = &self.textures[id.0 as usize] else {
+            tracing::error!(?id, "coverage written to a removed texture");
+            return;
+        };
+        self.queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &t.texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d { x: 0, y, z: 0 },
+                aspect: wgpu::TextureAspect::All,
+            },
+            data,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(width),
+                rows_per_image: None,
+            },
+            wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+        );
+    }
+
+    /// Largest width or height a texture may have.
+    pub fn max_texture_side(&self) -> u32 {
+        self.device.limits().max_texture_dimension_2d
+    }
+
+    fn insert(&mut self, texture: wgpu::Texture, filter: Filter) -> TextureId {
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
         let sampler = match filter {
             Filter::Linear => &self.linear,
@@ -355,6 +425,7 @@ impl Renderer {
                         pass.set_pipeline(match draw.blend {
                             Blend::Opaque => &self.opaque,
                             Blend::Alpha => &self.alpha,
+                            Blend::Text => &self.text,
                         });
                         bound = Some(draw.blend);
                     }

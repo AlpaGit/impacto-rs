@@ -41,5 +41,9 @@ fn run(app: AndroidApp) -> Result<()> {
         ),
     };
     let event_loop = EventLoop::with_user_event().with_android_app(app).build()?;
-    native::run(event_loop, usrdir, hint)
+    // Any varying number will do: the scripts' dice.
+    let seed = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |t| t.subsec_nanos());
+    native::run(event_loop, usrdir, hint, seed)
 }

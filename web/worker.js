@@ -1,5 +1,6 @@
 // Worker side: runs the engine (sg0_app.wasm), which streams the game files (web pack over
-// HTTP, or the files of a picked folder) and draws to the transferred OffscreenCanvas.
+// HTTP, or the files of a picked folder), runs the game's frames at 60 per second and draws
+// to the transferred OffscreenCanvas when they change it.
 
 import init, { WebApp } from './pkg/sg0_app.js';
 
@@ -19,23 +20,47 @@ function wake() {
   });
 }
 
+// The game's clock: frames of 1/60 s, counted from real time. requestAnimationFrame stops
+// while the page is hidden, and so does the game, as the original does in the background.
+const nextFrame = self.requestAnimationFrame
+  ? (step) => self.requestAnimationFrame(step)
+  : (step) => setTimeout(() => step(performance.now()), 1000 / 60);
+let last = null;
+let owed = 0;
+function step(now) {
+  if (last !== null) owed += ((now - last) * 60) / 1000;
+  last = now;
+  const frames = Math.floor(owed);
+  owed -= frames;
+  if (frames > 0) app.tick(frames);
+  nextFrame(step);
+}
+
 self.addEventListener('message', async ({ data }) => {
   switch (data.type) {
     case 'start':
       try {
         await loaded;
+        const seed = (Math.random() * 0x100000000) >>> 0;
         app = await WebApp.start(
           data.canvas, data.pack ?? undefined, data.files ?? undefined,
-          data.webgl, data.width, data.height, wake);
+          data.webgl, data.width, data.height, wake, seed);
         if (size) app.resize(size.width, size.height);
         wake();
+        nextFrame(step);
         self.postMessage({ type: 'ready', backend: app.backend() });
       } catch (error) {
         self.postMessage({ type: 'error', message: String(error?.message ?? error) });
       }
       break;
-    case 'next':
-      app?.next();
+    case 'click':
+      app?.click(data.x, data.y);
+      break;
+    case 'advance':
+      app?.advance();
+      break;
+    case 'select':
+      app?.select(data.down);
       break;
     case 'resize':
       // Sizes that arrive while the engine starts are applied once it is up.

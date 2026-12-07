@@ -1,56 +1,105 @@
-//! The engine core shared by every platform: what is on screen and how input and loaded
-//! files change it. Platforms own the window or canvas, deliver input ([`App::next`]) and
-//! loading results ([`App::on_loaded`]), and redraw ([`App::render`]) when told to.
+//! The engine core shared by every platform: loads what the game needs, runs the script VM
+//! one frame (1/60 s) at a time, and draws the [`Scene`]. Platforms own the window or canvas,
+//! the clock and the input; they call [`App::tick`], [`App::on_loaded`] and the input methods,
+//! and redraw ([`App::render`]) when one of them says the screen changed.
 //!
 //! Nothing here waits for a file: requests go to a [`Loader`] and come back later.
 
-use std::fmt::Write as _;
+use impacto_vm::{START_SCRIPT, ScriptId, ScriptSource, Vm};
 
-use crate::assets::{Archive, EntryInfo, FileId, Loaded, Loader, Request};
-use crate::layout::{DESIGN_HEIGHT, DESIGN_WIDTH};
-use crate::render::{Blend, Filter, Quad, QuadBatch, Renderer, TextureId};
-use crate::text::{self, Font};
+use crate::assets::{Archive, Asset, EntryInfo, FileId, Loaded, Loader, Request};
+use crate::font::{self, Font, Sheet};
+use crate::layout;
+use crate::render::{Filter, QuadBatch, Renderer, TextureId};
+use crate::scene::{Scene, TEXTBOX};
+use crate::text;
 
-/// Where the dialogue box sits, in design pixels. Taken from impacto's Chaos;Child profile
-/// (`ADVBoxPos` and the `ADVBox` sprite) until SG0's own layout is ported.
-const DIALOGUE_BOX: [f32; 4] = [0.0, 760.0, 1920.0, 298.0];
-const DIALOGUE_COLOR: [u8; 4] = [0, 0, 0, 160];
-const TEXT_COLOR: [u8; 4] = [255, 255, 255, 255];
 /// Quads of a typical frame; the batch grows if a scene needs more.
-const BATCH_CAPACITY: usize = 1024;
+const BATCH_CAPACITY: usize = 2048;
+/// Frames a late tick may catch up at once; beyond, the game slows down instead of
+/// freezing to run them all.
+const MAX_CATCH_UP: u32 = 8;
+/// The font's first sheet, whose height is where the second one starts.
+const FONT_SHEETS: [&str; 2] = ["font_a.dds", "font_b.dds"];
+const FONT_A_HEIGHT: u32 = 4096;
+const WINDOW_SHEET: &str = "meswin.dds";
+
+/// Every script of `script.mpk`, read before the VM starts: the VM reads scripts
+/// synchronously, while sources answer later. 5.6 MB for SG0.
+#[derive(Default)]
+struct Scripts {
+    /// By id; `None` until loaded.
+    files: Vec<Option<Vec<u8>>>,
+    missing: usize,
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("script {0} is not in script.mpk")]
+pub struct MissingScript(u32);
+
+impl ScriptSource for Scripts {
+    type Error = MissingScript;
+
+    fn read(&mut self, id: ScriptId, buf: &mut Vec<u8>) -> Result<(), MissingScript> {
+        let data = self
+            .files
+            .get(id.0 as usize)
+            .and_then(Option::as_ref)
+            .ok_or(MissingScript(id.0))?;
+        buf.extend_from_slice(data);
+        Ok(())
+    }
+}
+
+/// What is still loading before the game can start.
+struct Startup {
+    scripts_listed: bool,
+    /// The first font sheet to arrive, kept until the other one gives the texture's size.
+    sheet: Option<Sheet>,
+    /// The font once both sheets are on the GPU.
+    font: Option<Font>,
+    textbox: Option<TextureId>,
+}
+
+struct Running<L> {
+    scene: Scene<L>,
+    vm: Vm,
+}
+
+enum State<L> {
+    Loading(L, Startup),
+    /// Boxed: built once at startup, then never moved with the state.
+    Running(Box<Running<L>>),
+    Message(String),
+}
 
 pub struct App<L> {
     renderer: Renderer,
-    font: Font,
+    debug: text::Font,
     batch: QuadBatch,
-    loader: L,
+    /// `None` only while moving between states.
+    state: Option<State<L>>,
+    scripts: Scripts,
     /// Shown under errors about missing data: where this platform expects it.
     hint: String,
-    scene: Scene,
-    background: Option<(TextureId, Blend)>,
-    /// Rewritten when the background changes; its buffer is reused.
-    caption: String,
-}
-
-enum Scene {
-    /// Waiting for the index of bg.mpk.
-    Loading,
-    Gallery(Gallery),
-    Message(String),
+    seed: u32,
+    dirty: bool,
 }
 
 impl<L: Loader> App<L> {
     /// `target` is the format of the surfaces [`Self::render`] will draw to; `hint` tells the
-    /// user where the game data should be if it is missing.
+    /// user where the game data should be if it is missing; `seed` drives the scripts'
+    /// random numbers.
     pub fn new(
         device: wgpu::Device,
         queue: wgpu::Queue,
         target: wgpu::TextureFormat,
         mut loader: L,
         hint: String,
+        seed: u32,
     ) -> Self {
         let mut renderer = Renderer::new(device, queue, target);
-        let font = Font {
+        let debug = text::Font {
             texture: renderer.upload(
                 None,
                 text::ATLAS_WIDTH,
@@ -59,16 +108,23 @@ impl<L: Loader> App<L> {
                 Filter::Nearest,
             ),
         };
-        loader.request(Request::Index(Archive::BG));
+        loader.request(Request::Index(Archive::SCRIPT));
+        loader.request(Request::Index(Archive::SYSTEM));
+        let startup = Startup {
+            scripts_listed: false,
+            sheet: None,
+            font: None,
+            textbox: None,
+        };
         let mut app = Self {
             renderer,
-            font,
+            debug,
             batch: QuadBatch::with_capacity(BATCH_CAPACITY),
-            loader,
+            state: Some(State::Loading(loader, startup)),
+            scripts: Scripts::default(),
             hint,
-            scene: Scene::Loading,
-            background: None,
-            caption: String::new(),
+            seed,
+            dirty: true,
         };
         app.compose();
         app
@@ -82,285 +138,332 @@ impl<L: Loader> App<L> {
         self.renderer.queue()
     }
 
-    /// A file is still awaited. Only the offline capture waits for that.
+    /// Requests are still loading (the offline capture waits for them before each frame).
     #[cfg(not(any(target_os = "android", target_arch = "wasm32")))]
-    pub fn is_waiting(&self) -> bool {
-        match &self.scene {
-            Scene::Loading => true,
-            Scene::Gallery(gallery) => gallery.pending,
-            Scene::Message(_) => false,
+    pub fn is_loading(&self) -> bool {
+        match &self.state {
+            Some(State::Loading(..)) => true,
+            Some(State::Running(game)) => game.scene.pending > 0,
+            _ => false,
         }
     }
 
-    /// A click or a tap: asks for the next background. The current one stays on screen
-    /// until the next is ready, so nothing flashes and nothing needs redrawing yet.
-    pub fn next(&mut self) {
-        if let Scene::Gallery(gallery) = &mut self.scene {
-            let id = gallery.advance();
-            self.loader.request(Request::Image(Archive::BG, id));
+    /// A whole line is shown and waits for the player (the offline capture stops there).
+    #[cfg(not(any(target_os = "android", target_arch = "wasm32")))]
+    pub fn line_ready(&self) -> bool {
+        matches!(&self.state, Some(State::Running(game)) if game.scene.line_ready())
+    }
+
+    /// The game has stopped on a message (missing data, script error).
+    #[cfg(not(any(target_os = "android", target_arch = "wasm32")))]
+    pub fn message(&self) -> Option<&str> {
+        match &self.state {
+            Some(State::Message(message)) => Some(message),
+            _ => None,
         }
     }
 
-    /// A loading result. Returns whether the screen changed and needs a redraw.
+    /// Runs `frames` frames of the game (the platform's clock counts them at 60 per second).
+    /// Returns whether the screen changed.
+    pub fn tick(&mut self, frames: u32) -> bool {
+        if let Some(State::Running(game)) = &mut self.state {
+            let Running { scene, vm } = &mut **game;
+            for _ in 0..frames.min(MAX_CATCH_UP) {
+                let input = std::mem::take(&mut scene.next);
+                let result = vm.frame(&input, &mut self.scripts, &mut |event| scene.handle(event));
+                for texture in scene.freed.drain(..) {
+                    self.renderer.remove(texture);
+                }
+                if let Err(error) = result {
+                    self.stop(format!("Erreur de script : {error}"));
+                    return true;
+                }
+                if let Some(error) = scene.error.take() {
+                    self.stop(format!("{error:#}"));
+                    return true;
+                }
+                self.dirty |= scene.follow(vm);
+            }
+        }
+        self.redraw_needed()
+    }
+
+    /// Click, tap, Enter or Space. Returns whether the screen changed.
+    pub fn advance(&mut self) -> bool {
+        if let Some(State::Running(game)) = &mut self.state {
+            let scene = &mut game.scene;
+            self.dirty |= scene.advance();
+        }
+        self.redraw_needed()
+    }
+
+    /// A click or tap at (`x`, `y`) of a `width` x `height` target.
+    pub fn click(&mut self, x: f32, y: f32, width: u32, height: u32) -> bool {
+        if let Some(State::Running(game)) = &mut self.state {
+            let scene = &mut game.scene;
+            match layout::to_design(layout::letterbox(width, height), x, y) {
+                Some((x, y)) => self.dirty |= scene.click(x, y),
+                None => self.dirty |= scene.advance(),
+            }
+        }
+        self.redraw_needed()
+    }
+
+    /// Arrow keys: move between choices.
+    pub fn select(&mut self, down: bool) -> bool {
+        if let Some(State::Running(game)) = &mut self.state {
+            let scene = &mut game.scene;
+            self.dirty |= scene.select(down);
+        }
+        self.redraw_needed()
+    }
+
+    /// A loading result. Returns whether the screen changed.
     pub fn on_loaded(&mut self, loaded: Loaded) -> bool {
-        match loaded {
-            Loaded::Index(Archive::BG, Ok(mut entries)) => {
-                entries.retain(|e| is_png(&e.name));
-                self.scene = match Gallery::new(entries) {
-                    Some(gallery) => {
-                        self.loader
-                            .request(Request::Image(Archive::BG, gallery.wanted_id()));
-                        Scene::Gallery(gallery)
-                    }
-                    None => Scene::Message("bg.mpk ne contient aucun fond PNG.".into()),
-                };
+        let Loaded { request, result } = loaded;
+        let asset = match result {
+            Ok(asset) => asset,
+            Err(error) => {
+                self.failed(request, error);
+                return self.redraw_needed();
             }
-            Loaded::Index(archive, Err(error)) => {
-                tracing::error!("{}.mpk: {error:#}", archive.0);
-                self.scene = Scene::Message(format!(
-                    "Données du jeu introuvables.\n\n{}\n\n({error:#})",
-                    self.hint
-                ));
+        };
+        match self.state.take() {
+            Some(State::Loading(loader, startup)) => {
+                self.state = Some(self.load_step(loader, startup, request, asset));
             }
-            Loaded::Index(_, Ok(_)) => return false,
-            Loaded::Image(_, id, result) => {
-                let Scene::Gallery(gallery) = &mut self.scene else {
-                    if let Ok(image) = result {
-                        self.loader.recycle(image.rgba);
-                    }
-                    return false;
-                };
-                match (gallery.on_result(id, result.is_ok()), result) {
-                    (Outcome::Show(index), Ok(image)) => {
-                        let entry = &gallery.entries[index];
-                        let reuse = self.background.map(|(texture, _)| texture);
-                        let texture = self.renderer.upload(
-                            reuse,
-                            image.rgba.width(),
-                            image.rgba.height(),
-                            image.rgba.pixels(),
-                            Filter::Linear,
-                        );
-                        // Deviation from impacto, which blends every sprite unless a call
-                        // site says otherwise: opaque pictures, found at load time, are
-                        // drawn without blending (less memory traffic on mobile GPUs).
-                        let blend = if image.opaque {
-                            Blend::Opaque
-                        } else {
-                            Blend::Alpha
-                        };
-                        self.background = Some((texture, blend));
-                        self.loader.recycle(image.rgba);
-                        self.caption.clear();
-                        // Writing to a String cannot fail.
-                        let _ = write!(
-                            self.caption,
-                            "{}/{}  {}",
-                            index + 1,
-                            gallery.entries.len(),
-                            entry.name
-                        );
-                        tracing::info!(id = id.0, name = %entry.name, "background");
-                    }
-                    (Outcome::Stale, Ok(image)) => {
-                        self.loader.recycle(image.rgba);
-                        return false;
-                    }
-                    (Outcome::Retry(next), Err(error)) => {
-                        tracing::warn!(id = id.0, "background skipped: {error:#}");
-                        self.loader.request(Request::Image(Archive::BG, next));
-                        return false;
-                    }
-                    (Outcome::Exhausted, Err(error)) => {
-                        self.scene = Scene::Message(format!(
-                            "Aucun fond de bg.mpk n'a pu être lu.\n\n({error:#})"
-                        ));
-                    }
-                    (_, _) => return false,
+            Some(State::Running(mut game)) => {
+                let scene = &mut game.scene;
+                scene.pending = scene.pending.saturating_sub(1);
+                if let (Request::Png(_, id), Asset::Image(image)) = (request, asset) {
+                    let texture = self.renderer.upload(
+                        None,
+                        image.width,
+                        image.height,
+                        image.pixels(),
+                        Filter::Linear,
+                    );
+                    // Deviation from impacto, which blends every sprite unless a call site
+                    // says otherwise: opaque pictures, found at load time, are drawn
+                    // without blending (less memory traffic on mobile GPUs).
+                    self.dirty |= scene.picture(id.0 as i32, texture, image.opaque);
+                    scene.loader.recycle(image.rgba);
+                }
+                self.state = Some(State::Running(game));
+            }
+            other => self.state = other,
+        }
+        self.redraw_needed()
+    }
+
+    fn failed(&mut self, request: Request, error: anyhow::Error) {
+        tracing::error!(?request, "{error:#}");
+        match &mut self.state {
+            Some(State::Running(game)) => {
+                let scene = &mut game.scene;
+                scene.pending = scene.pending.saturating_sub(1);
+                if let Request::Png(_, id) = request {
+                    scene.picture_failed(id.0 as i32);
                 }
             }
+            Some(State::Loading(..)) => {
+                let message = format!(
+                    "Données du jeu introuvables.\n\n{}\n\n({error:#})",
+                    self.hint
+                );
+                self.stop(message);
+            }
+            _ => {}
         }
-        self.compose();
-        true
     }
 
-    /// Draws the current scene to `target`, of `width` x `height` pixels.
+    /// One more piece of the startup arrived.
+    fn load_step(
+        &mut self,
+        mut loader: L,
+        mut startup: Startup,
+        request: Request,
+        asset: Asset,
+    ) -> State<L> {
+        match (request, asset) {
+            (Request::Index(archive), Asset::Index(entries)) if archive == Archive::SCRIPT => {
+                let count = entries
+                    .iter()
+                    .map(|e| e.id.0 as usize + 1)
+                    .max()
+                    .unwrap_or(0);
+                self.scripts.files = std::iter::repeat_with(|| None).take(count).collect();
+                self.scripts.missing = entries.len();
+                for entry in &entries {
+                    loader.request(Request::Bytes(Archive::SCRIPT, entry.id));
+                }
+                startup.scripts_listed = true;
+            }
+            (Request::Index(archive), Asset::Index(entries)) if archive == Archive::SYSTEM => {
+                let find = |name: &str| find(&entries, name);
+                match (
+                    find(FONT_SHEETS[0]),
+                    find(FONT_SHEETS[1]),
+                    find(WINDOW_SHEET),
+                ) {
+                    (Some(a), Some(b), Some(window)) => {
+                        loader.request(Request::FontSheet(Archive::SYSTEM, a, 0));
+                        loader.request(Request::FontSheet(Archive::SYSTEM, b, FONT_A_HEIGHT));
+                        loader.request(Request::DdsCrop(Archive::SYSTEM, window, TEXTBOX));
+                    }
+                    _ => {
+                        return State::Message(format!(
+                            "system.mpk ne contient pas la police ou la fenêtre de texte.\n\n{}",
+                            self.hint
+                        ));
+                    }
+                }
+            }
+            (Request::Bytes(Archive::SCRIPT, id), Asset::Bytes(bytes)) => {
+                if let Some(slot) = self.scripts.files.get_mut(id.0 as usize)
+                    && slot.replace(bytes).is_none()
+                {
+                    self.scripts.missing -= 1;
+                }
+            }
+            (Request::FontSheet(..), Asset::FontSheet(sheet)) => match startup.sheet.take() {
+                None => startup.sheet = Some(sheet),
+                Some(other) => match self.upload_font(other, sheet) {
+                    Ok(font) => startup.font = Some(font),
+                    Err(message) => return State::Message(message),
+                },
+            },
+            (Request::DdsCrop(..), Asset::Image(image)) => {
+                startup.textbox = Some(self.renderer.upload(
+                    None,
+                    image.width,
+                    image.height,
+                    image.pixels(),
+                    Filter::Linear,
+                ));
+                loader.recycle(image.rgba);
+            }
+            (request, _) => tracing::warn!(?request, "unexpected answer while loading"),
+        }
+        match startup {
+            Startup {
+                scripts_listed: true,
+                font: Some(font),
+                textbox: Some(textbox),
+                ..
+            } if self.scripts.missing == 0 => {
+                match Vm::new(&mut self.scripts, START_SCRIPT, self.seed) {
+                    Ok(vm) => {
+                        tracing::info!("game started");
+                        self.dirty = true;
+                        State::Running(Box::new(Running {
+                            scene: Scene::new(loader, font, self.debug, textbox),
+                            vm,
+                        }))
+                    }
+                    Err(error) => State::Message(format!("Erreur de script : {error}")),
+                }
+            }
+            _ => State::Loading(loader, startup),
+        }
+    }
+
+    /// Puts both font sheets in one coverage texture, one under the other.
+    fn upload_font(&mut self, a: Sheet, b: Sheet) -> Result<Font, String> {
+        let (a, b) = if a.first_row == 0 { (a, b) } else { (b, a) };
+        if a.height != FONT_A_HEIGHT
+            || b.first_row != FONT_A_HEIGHT
+            || a.width != font::WIDTH
+            || b.width != font::WIDTH
+        {
+            return Err(format!(
+                "Police inattendue : {}x{} puis {}x{} pixels.",
+                a.width, a.height, b.width, b.height
+            ));
+        }
+        let height = a.height + b.height;
+        if height > self.renderer.max_texture_side() {
+            return Err(format!(
+                "Le GPU n'accepte pas de texture de {height} pixels de haut."
+            ));
+        }
+        let texture = self.renderer.create_coverage(font::WIDTH, height);
+        let mut ink = Font::empty_ink();
+        for sheet in [&a, &b] {
+            self.renderer.write_coverage(
+                texture,
+                sheet.first_row,
+                sheet.width,
+                sheet.height,
+                &sheet.coverage,
+            );
+            Font::merge_ink(&mut ink, sheet);
+        }
+        Ok(Font::new(texture, height, ink))
+    }
+
+    fn stop(&mut self, message: String) {
+        tracing::error!("{message}");
+        self.state = Some(State::Message(message));
+        self.dirty = true;
+    }
+
+    /// Rebuilds the quads if the scene changed since the last call.
+    fn redraw_needed(&mut self) -> bool {
+        if self.dirty {
+            self.compose();
+        }
+        std::mem::take(&mut self.dirty)
+    }
+
+    /// Draws the current quads to `target`, of `width` x `height` pixels.
     pub fn render(&mut self, target: &wgpu::TextureView, width: u32, height: u32) {
         self.renderer.draw(&self.batch, target, width, height);
     }
 
-    /// Rebuilds the quads after the scene changed; redraws reuse them as they are.
     fn compose(&mut self) {
         self.batch.clear();
-        let full = [0.0, 0.0, DESIGN_WIDTH as f32, DESIGN_HEIGHT as f32];
-        match &self.scene {
-            Scene::Loading => {
-                self.font.text(
+        match &self.state {
+            Some(State::Running(game)) => game.scene.compose(&mut self.batch),
+            Some(State::Loading(..)) | None => {
+                self.debug.text(
                     &mut self.batch,
                     (120.0, 160.0),
                     4.0,
                     52,
-                    TEXT_COLOR,
+                    [255; 4],
                     "Chargement...",
                 );
             }
-            Scene::Gallery(_) => {
-                if let Some((texture, blend)) = self.background {
-                    self.batch.push(
-                        texture,
-                        blend,
-                        Quad {
-                            dst: full,
-                            uv: [0.0, 0.0, 1.0, 1.0],
-                            color: [255; 4],
-                        },
-                    );
-                }
-                self.font
-                    .rect(&mut self.batch, DIALOGUE_BOX, DIALOGUE_COLOR);
-                let [x, y, ..] = DIALOGUE_BOX;
-                self.font.text(
-                    &mut self.batch,
-                    (x + 120.0, y + 60.0),
-                    4.0,
-                    52,
-                    TEXT_COLOR,
-                    &self.caption,
-                );
-            }
-            Scene::Message(message) => {
-                self.font.text(
-                    &mut self.batch,
-                    (120.0, 160.0),
-                    4.0,
-                    52,
-                    TEXT_COLOR,
-                    message,
-                );
+            Some(State::Message(message)) => {
+                self.debug
+                    .text(&mut self.batch, (120.0, 160.0), 4.0, 52, [255; 4], message);
             }
         }
     }
 }
 
-/// Which background is wanted and what to do with each result. No GPU, no I/O.
-struct Gallery {
-    /// The PNG entries of bg.mpk, by id.
-    entries: Vec<EntryInfo>,
-    /// The background the user is waiting for (or looking at).
-    wanted: usize,
-    /// A request for `wanted` is in flight.
-    pending: bool,
-    /// Backgrounds that failed in a row; once all of them did, give up.
-    failures: usize,
-}
-
-#[derive(Debug, PartialEq, Eq)]
-enum Outcome {
-    /// Show entry `index`.
-    Show(usize),
-    /// An older request, overtaken by a later click.
-    Stale,
-    /// That one failed: request this one instead.
-    Retry(FileId),
-    /// Every background failed.
-    Exhausted,
-}
-
-impl Gallery {
-    /// `None` without any entry.
-    fn new(entries: Vec<EntryInfo>) -> Option<Self> {
-        (!entries.is_empty()).then_some(Self {
-            entries,
-            wanted: 0,
-            pending: true,
-            failures: 0,
-        })
-    }
-
-    fn wanted_id(&self) -> FileId {
-        self.entries[self.wanted].id
-    }
-
-    /// Moves to the next background (wrapping) and returns the id to request.
-    fn advance(&mut self) -> FileId {
-        self.wanted = (self.wanted + 1) % self.entries.len();
-        self.pending = true;
-        self.wanted_id()
-    }
-
-    fn on_result(&mut self, id: FileId, ok: bool) -> Outcome {
-        if !self.pending || id != self.wanted_id() {
-            return Outcome::Stale;
-        }
-        if ok {
-            self.pending = false;
-            self.failures = 0;
-            return Outcome::Show(self.wanted);
-        }
-        self.failures += 1;
-        if self.failures >= self.entries.len() {
-            self.pending = false;
-            return Outcome::Exhausted;
-        }
-        Outcome::Retry(self.advance())
-    }
-}
-
-fn is_png(name: &str) -> bool {
-    name.as_bytes()
-        .get(name.len().wrapping_sub(4)..)
-        .is_some_and(|ext| ext.eq_ignore_ascii_case(b".png"))
+fn find(entries: &[EntryInfo], name: &str) -> Option<FileId> {
+    entries
+        .iter()
+        .find(|e| e.name.eq_ignore_ascii_case(name))
+        .map(|e| e.id)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn gallery(ids: &[u32]) -> Gallery {
-        let entries = ids
-            .iter()
-            .map(|&id| EntryInfo {
-                id: FileId(id),
-                name: format!("BG{id}.png"),
-                size: 1,
-            })
-            .collect();
-        Gallery::new(entries).unwrap()
-    }
-
     #[test]
-    fn png_names_are_recognised_whatever_the_case() {
-        assert!(is_png("BG01A.PNG"));
-        assert!(is_png("bg01a.png"));
-        assert!(!is_png("png"));
-        assert!(!is_png("bg01a.lay"));
-    }
-
-    #[test]
-    fn only_the_latest_click_is_shown() {
-        let mut g = gallery(&[10, 20, 30]);
-        assert_eq!(g.on_result(FileId(10), true), Outcome::Show(0));
-        assert_eq!(g.advance(), FileId(20));
-        assert_eq!(g.advance(), FileId(30));
-        assert_eq!(g.on_result(FileId(20), true), Outcome::Stale);
-        assert_eq!(g.on_result(FileId(30), true), Outcome::Show(2));
-        assert!(!g.pending);
-        assert_eq!(g.advance(), FileId(10), "wraps around");
-    }
-
-    #[test]
-    fn a_failed_background_is_skipped_then_all_failing_gives_up() {
-        let mut g = gallery(&[1, 2]);
-        assert_eq!(g.on_result(FileId(1), false), Outcome::Retry(FileId(2)));
-        assert_eq!(g.on_result(FileId(2), true), Outcome::Show(1));
-        g.advance();
-        assert_eq!(g.on_result(FileId(1), false), Outcome::Retry(FileId(2)));
-        assert_eq!(g.on_result(FileId(2), false), Outcome::Exhausted);
-        assert!(!g.pending);
-    }
-
-    #[test]
-    fn no_png_means_no_gallery() {
-        assert!(Gallery::new(Vec::new()).is_none());
+    fn scripts_read_loaded_files_and_refuse_missing_ones() {
+        let mut scripts = Scripts {
+            files: vec![Some(b"abc".to_vec()), None],
+            missing: 1,
+        };
+        let mut buf = b"x".to_vec();
+        scripts.read(ScriptId(0), &mut buf).unwrap();
+        assert_eq!(buf, b"xabc");
+        assert!(scripts.read(ScriptId(1), &mut buf).is_err());
+        assert!(scripts.read(ScriptId(7), &mut buf).is_err());
     }
 }

@@ -23,6 +23,8 @@ bytemuck = { version = "1.25", features = ["derive"] }
 font8x8 = { version = "0.3", default-features = false }
 impacto-assets = { path = "../impacto-assets" }
 impacto-io = { path = "../impacto-io" }
+impacto-vm = { path = "../impacto-vm" }
+thiserror.workspace = true
 tracing = "0.1"
 wgpu = { version = "31", default-features = false, features = ["std", "wgsl"] }
 

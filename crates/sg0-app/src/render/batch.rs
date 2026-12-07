@@ -26,6 +26,9 @@ pub enum Blend {
     Opaque,
     /// Premultiplied alpha blending.
     Alpha,
+    /// A coverage texture (the game font): the quad's colour where it is covered, a black
+    /// outline around, blended like [`Self::Alpha`].
+    Text,
 }
 
 /// Consecutive quads sharing one texture and blend mode: one draw call.

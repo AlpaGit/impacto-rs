@@ -13,6 +13,7 @@
 //!   Web Worker on the web (`platform::web`). The engine only calls [`Loader::request`] and
 //!   later receives the result; it never waits.
 
+mod dds;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod file;
 #[cfg(target_arch = "wasm32")]
@@ -28,6 +29,8 @@ use std::future::Future;
 
 use anyhow::Result;
 pub use impacto_assets::RgbaImage;
+
+use crate::font;
 pub use impacto_io::FileId;
 
 /// An archive of the game, named as its `.mpk` file without the extension.
@@ -36,9 +39,11 @@ pub struct Archive(pub &'static str);
 
 impl Archive {
     pub const BG: Self = Self("bg");
+    pub const SCRIPT: Self = Self("script");
+    pub const SYSTEM: Self = Self("system");
 
     /// Archives the engine knows; a source maps other names to nothing.
-    pub const KNOWN: [Self; 1] = [Self::BG];
+    pub const KNOWN: [Self; 3] = [Self::BG, Self::SCRIPT, Self::SYSTEM];
 
     pub fn from_name(name: &str) -> Option<Self> {
         Self::KNOWN.into_iter().find(|a| a.0 == name)
@@ -71,29 +76,57 @@ pub trait Source {
     ) -> impl Future<Output = Result<Vec<u8>>>;
 }
 
+/// A rectangle of pixels: x, y, width, height.
+pub type Rect = [u32; 4];
+
 /// What the engine asks a [`Loader`] for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Request {
     Index(Archive),
+    /// An entry as it is (scripts).
+    Bytes(Archive, FileId),
     /// A PNG entry, decoded.
-    Image(Archive, FileId),
+    Png(Archive, FileId),
+    /// The part `Rect` of a DDS entry (an interface sheet), decoded.
+    DdsCrop(Archive, FileId, Rect),
+    /// A sheet of the game font (a DDS entry) whose first pixel row is that row of the font's
+    /// grid of glyphs: its coverage and the ink bounds of its glyphs.
+    FontSheet(Archive, FileId, u32),
+}
+
+/// What a request gives.
+#[derive(Debug)]
+pub enum Asset {
+    Index(Vec<EntryInfo>),
+    Bytes(Vec<u8>),
+    Image(Image),
+    FontSheet(font::Sheet),
 }
 
 /// The answer to a [`Request`].
 #[derive(Debug)]
-pub enum Loaded {
-    Index(Archive, Result<Vec<EntryInfo>>),
-    Image(Archive, FileId, Result<Image>),
+pub struct Loaded {
+    pub request: Request,
+    pub result: Result<Asset>,
 }
 
-/// A decoded image, ready for the GPU.
+/// A decoded picture, ready for the GPU: the first `width * height * 4` bytes of `rgba`.
 #[derive(Debug)]
 pub struct Image {
     /// Premultiplied alpha: bilinear filtering then never bleeds the colour of transparent
-    /// pixels (white or dark in SG0's files) into the edges.
+    /// pixels (white or dark in SG0's files) into the edges. Its buffer may be larger than
+    /// the picture (a crop keeps the decoded sheet's buffer).
     pub rgba: RgbaImage,
-    /// Every pixel is opaque: the image can be drawn without blending.
+    pub width: u32,
+    pub height: u32,
+    /// Every pixel is opaque: the picture can be drawn without blending.
     pub opaque: bool,
+}
+
+impl Image {
+    pub fn pixels(&self) -> &[u8] {
+        &self.rgba.pixels()[..self.width as usize * self.height as usize * 4]
+    }
 }
 
 /// Runs requests off the render loop.
@@ -105,38 +138,64 @@ pub trait Loader {
     fn recycle(&mut self, image: RgbaImage);
 }
 
+/// How an entry is decoded.
+enum Decode {
+    Png,
+    DdsCrop(Rect),
+    FontSheet(u32),
+}
+
 /// Reads and decodes one request with `source`. `buf` (file bytes) and `image` (pixels) are
 /// buffers reused from one request to the next.
 pub async fn load<S: Source>(
     source: &S,
     request: Request,
     buf: &mut Vec<u8>,
-    mut image: RgbaImage,
+    image: RgbaImage,
 ) -> Loaded {
-    match request {
-        Request::Index(archive) => Loaded::Index(archive, source.index(archive).await),
-        Request::Image(archive, id) => {
-            let result = match source.read(archive, id, std::mem::take(buf)).await {
-                Ok(bytes) => {
-                    let decoded = impacto_assets::decode_png_into(&bytes, &mut image);
-                    *buf = bytes;
-                    decoded.map_err(anyhow::Error::from).map(|()| {
-                        let opaque = premultiply(image.pixels_mut());
-                        Image {
-                            rgba: image,
-                            opaque,
-                        }
-                    })
-                }
-                Err(error) => Err(error),
-            };
-            Loaded::Image(archive, id, result)
+    let (archive, id, decode) = match request {
+        Request::Index(archive) => {
+            let result = source.index(archive).await.map(Asset::Index);
+            return Loaded { request, result };
         }
-    }
+        Request::Bytes(archive, id) => {
+            // Kept by the engine: a buffer of its own.
+            let result = source.read(archive, id, Vec::new()).await.map(Asset::Bytes);
+            return Loaded { request, result };
+        }
+        Request::Png(archive, id) => (archive, id, Decode::Png),
+        Request::DdsCrop(archive, id, rect) => (archive, id, Decode::DdsCrop(rect)),
+        Request::FontSheet(archive, id, row) => (archive, id, Decode::FontSheet(row)),
+    };
+    let result = match source.read(archive, id, std::mem::take(buf)).await {
+        Ok(bytes) => {
+            let decoded = match decode {
+                Decode::Png => png(&bytes, image).map(Asset::Image),
+                Decode::DdsCrop(rect) => dds::crop(&bytes, rect, image).map(Asset::Image),
+                Decode::FontSheet(row) => dds::font_sheet(&bytes, row).map(Asset::FontSheet),
+            };
+            *buf = bytes;
+            decoded
+        }
+        Err(error) => Err(error),
+    };
+    Loaded { request, result }
+}
+
+fn png(bytes: &[u8], mut image: RgbaImage) -> Result<Image> {
+    impacto_assets::decode_png_into(bytes, &mut image)?;
+    let (width, height) = (image.width(), image.height());
+    let opaque = premultiply(image.pixels_mut());
+    Ok(Image {
+        rgba: image,
+        width,
+        height,
+        opaque,
+    })
 }
 
 /// Premultiplies straight-alpha RGBA pixels in place; returns whether all are opaque.
-fn premultiply(pixels: &mut [u8]) -> bool {
+pub(crate) fn premultiply(pixels: &mut [u8]) -> bool {
     let mut opaque = true;
     for pixel in pixels.chunks_exact_mut(4) {
         let a = pixel[3];
