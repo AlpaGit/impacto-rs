@@ -8,6 +8,15 @@ const loaded = init();
 let app = null;
 let size = null;
 let pumpQueued = false;
+let running = false;
+
+// Tells the page once that the startup files are in and the game runs (or has stopped on a
+// message, which it draws itself). Until then the engine draws the loading progress.
+function report() {
+  if (running || app.loading()) return;
+  running = true;
+  self.postMessage({ type: 'running' });
+}
 
 // Called by the engine when loading results are waiting: applies them once the current
 // call into the engine has returned.
@@ -16,7 +25,9 @@ function wake() {
   pumpQueued = true;
   setTimeout(() => {
     pumpQueued = false;
-    app?.pump();
+    if (!app) return;
+    app.pump();
+    report();
   });
 }
 
@@ -32,7 +43,10 @@ function step(now) {
   last = now;
   const frames = Math.floor(owed);
   owed -= frames;
-  if (frames > 0) app.tick(frames);
+  if (frames > 0) {
+    app.tick(frames);
+    report();
+  }
   nextFrame(step);
 }
 

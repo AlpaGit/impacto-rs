@@ -193,7 +193,7 @@ def make_handler(args, state):
             if path == "/__status":
                 return self.send_bytes(STATUS_PAGE, MIME[".html"])
             if path.startswith("/pack/"):
-                return self.send_file(args.pack, path[len("/pack/"):], immutable=True)
+                return self.send_file(args.pack, path[len("/pack/"):], immutable=True, gzip_copy=True)
             _, _, dist = state.snapshot()
             if dist is None:
                 return self.send_bytes(STATUS_PAGE, MIME[".html"])
@@ -215,8 +215,11 @@ def make_handler(args, state):
             except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
                 pass
 
-        def common_headers(self, mime, length, immutable):
+        def common_headers(self, mime, length, immutable, gzip=False):
             self.send_header("Content-Type", mime)
+            if gzip:
+                self.send_header("Content-Encoding", "gzip")
+                self.send_header("Vary", "Accept-Encoding")
             self.send_header("Content-Length", str(length))
             self.send_header("Cache-Control", "public, max-age=31536000, immutable" if immutable else "no-store")
             # Lets the page use SharedArrayBuffer and workers freely; every resource is same-origin.
@@ -229,7 +232,7 @@ def make_handler(args, state):
             self.common_headers(mime, len(body), immutable=False)
             self.wfile.write(body)
 
-        def send_file(self, root, rel, immutable=False):
+        def send_file(self, root, rel, immutable=False, gzip_copy=False):
             if root is None:
                 return self.send_error(404, "no pack configured (--pack)")
             root = root.resolve()
@@ -241,9 +244,14 @@ def make_handler(args, state):
                 body = target.read_bytes()
                 body = body.replace(b"</body>", LIVE_TAG + b"</body>", 1) if b"</body>" in body else body + LIVE_TAG
                 return self.send_bytes(body, mime)
+            # The pack tool writes a gzip copy of the files that compress well; the browser
+            # decodes it on the fly.
+            packed = target.with_name(target.name + ".gz")
+            gzip = gzip_copy and "gzip" in self.headers.get("Accept-Encoding", "") and packed.is_file()
+            source = packed if gzip else target
             self.send_response(200)
-            self.common_headers(mime, target.stat().st_size, immutable)
-            with open(target, "rb") as f:
+            self.common_headers(mime, source.stat().st_size, immutable, gzip)
+            with open(source, "rb") as f:
                 shutil.copyfileobj(f, self.wfile, 1 << 20)
 
     return Handler

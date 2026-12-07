@@ -23,6 +23,17 @@ commenté dans le code (« impacto fait X ; le jeu fait Y, vérifié sur … »)
 - **Textures DDS** : impacto les décompresse toujours sur le processeur. Ici, elles partent
   telles quelles au GPU quand il gère le BC : 4 fois moins de mémoire vidéo en BC3, 8 fois
   moins en BC1, et pas de décodage au chargement.
+- **Rendu (`sg0-app`)** : un quad est une instance de 44 octets (impacto écrit 4 sommets de
+  40 octets) ; les textures sont en alpha prémultiplié, sans liseré au filtrage ; les fonds
+  opaques et les tuiles opaques des personnages (droits, à l'échelle 1, pleinement visibles)
+  sont dessinés sans mélange ; le contour du texte est calculé par le shader en une passe.
+  Les effets reprennent les shaders du jeu (`shader.mpk`) : fondu par masque, monochrome,
+  inversion. Les personnages suivent `Game.exe` (8 emplacements, couches 0 à 100, ordre des
+  états du `.lay`, rotations et échelle de 0x43D920) et non impacto ; les masques de
+  `mask.mpk` se chargent au premier fondu qui les utilise.
+- **Paquet web** : les entrées qui se compressent bien (scripts, DDS) ont une copie gzip que
+  le serveur envoie telle quelle ; les fichiers de démarrage passent de 29 à 6 Mo, et le
+  démarrage à 40 ms et 50 Mbit/s de 6,5 à 3,3 s.
 - **Machine virtuelle SC3**, vérifiée contre `Game.exe` (chaque écart porte l'adresse qui le
   justifie dans le code) : 525 appels conditionnels (`FlagOnCall`) qu'impacto ignorait,
   l'ordre d'exécution des threads (priorité signée décroissante, pas un tri à bulles non

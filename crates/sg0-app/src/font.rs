@@ -257,21 +257,21 @@ impl Font {
             batch.push(
                 self.texture,
                 Blend::Text,
-                Quad {
-                    dst: [
+                Quad::rect(
+                    [
                         p.x + left * scale,
                         p.y + top * scale,
                         (right - left) * scale,
                         (bottom - top) * scale,
                     ],
-                    uv: [
+                    [
                         (cx + left) / w,
                         (cy + top) / h,
                         (right - left) / w,
                         (bottom - top) / h,
                     ],
                     color,
-                },
+                ),
             );
         }
     }

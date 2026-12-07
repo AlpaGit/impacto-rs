@@ -27,7 +27,8 @@ pub mod thread;
 
 use std::future::Future;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
+use impacto_assets::CharaLayout;
 pub use impacto_assets::RgbaImage;
 
 use crate::font;
@@ -39,11 +40,19 @@ pub struct Archive(pub &'static str);
 
 impl Archive {
     pub const BG: Self = Self("bg");
+    pub const CHARA: Self = Self("chara");
+    pub const MASK: Self = Self("mask");
     pub const SCRIPT: Self = Self("script");
     pub const SYSTEM: Self = Self("system");
 
     /// Archives the engine knows; a source maps other names to nothing.
-    pub const KNOWN: [Self; 3] = [Self::BG, Self::SCRIPT, Self::SYSTEM];
+    pub const KNOWN: [Self; 5] = [
+        Self::BG,
+        Self::CHARA,
+        Self::MASK,
+        Self::SCRIPT,
+        Self::SYSTEM,
+    ];
 
     pub fn from_name(name: &str) -> Option<Self> {
         Self::KNOWN.into_iter().find(|a| a.0 == name)
@@ -92,6 +101,9 @@ pub enum Request {
     /// A sheet of the game font (a DDS entry) whose first pixel row is that row of the font's
     /// grid of glyphs: its coverage and the ink bounds of its glyphs.
     FontSheet(Archive, FileId, u32),
+    /// Character sprite `FileId` of `chara.mpk`: its tile sheet (that PNG entry) and its
+    /// layout (the next entry, the `.lay`), as impacto's `Character2D::LoadSync` pairs them.
+    Chara(FileId),
 }
 
 /// What a request gives.
@@ -101,6 +113,14 @@ pub enum Asset {
     Bytes(Vec<u8>),
     Image(Image),
     FontSheet(font::Sheet),
+    Chara(Chara),
+}
+
+/// A character sprite: tiles of `sheet` placed by `layout`.
+#[derive(Debug)]
+pub struct Chara {
+    pub sheet: Image,
+    pub layout: CharaLayout,
 }
 
 /// The answer to a [`Request`].
@@ -166,6 +186,10 @@ pub async fn load<S: Source>(
         Request::Png(archive, id) => (archive, id, Decode::Png),
         Request::DdsCrop(archive, id, rect) => (archive, id, Decode::DdsCrop(rect)),
         Request::FontSheet(archive, id, row) => (archive, id, Decode::FontSheet(row)),
+        Request::Chara(id) => {
+            let result = chara(source, id, buf, image).await.map(Asset::Chara);
+            return Loaded { request, result };
+        }
     };
     let result = match source.read(archive, id, std::mem::take(buf)).await {
         Ok(bytes) => {
@@ -180,6 +204,27 @@ pub async fn load<S: Source>(
         Err(error) => Err(error),
     };
     Loaded { request, result }
+}
+
+async fn chara<S: Source>(
+    source: &S,
+    id: FileId,
+    buf: &mut Vec<u8>,
+    image: RgbaImage,
+) -> Result<Chara> {
+    let layout_id = FileId(id.0 + 1);
+    let bytes = source
+        .read(Archive::CHARA, layout_id, std::mem::take(buf))
+        .await?;
+    let layout =
+        CharaLayout::parse(&bytes).with_context(|| format!("chara.mpk, entry {}", layout_id.0))?;
+    let bytes = source.read(Archive::CHARA, id, bytes).await?;
+    let sheet = png(&bytes, image).with_context(|| format!("chara.mpk, entry {}", id.0));
+    *buf = bytes;
+    Ok(Chara {
+        sheet: sheet?,
+        layout,
+    })
 }
 
 fn png(bytes: &[u8], mut image: RgbaImage) -> Result<Image> {

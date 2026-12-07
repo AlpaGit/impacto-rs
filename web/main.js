@@ -26,6 +26,7 @@ function start(source) {
   const offscreen = canvas.transferControlToOffscreen();
   worker.postMessage({ type: 'start', canvas: offscreen, webgl, ...source, ...pixelSize() }, [offscreen]);
   started = true;
+  // Until the engine is up; then it draws the loading progress itself.
   status.textContent = 'Chargement…';
 }
 

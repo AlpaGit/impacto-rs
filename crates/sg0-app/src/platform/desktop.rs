@@ -18,7 +18,7 @@ use crate::assets::thread::ThreadLoader;
 use crate::render;
 
 const USAGE: &str = "usage:
-  sg0-app <USRDIR> [--capture <out.png> [--size <W>x<H>] [--next <N>]]
+  sg0-app <USRDIR> [--capture <out.png> [--size <W>x<H>] [--next <N>] [--frames <F>]]
   sg0-app pack <USRDIR> <OUT-DIR> [ARCHIVE...]   (web pack, see WEBPACK.md)";
 
 /// Ten minutes of game time.
@@ -30,6 +30,9 @@ struct Capture {
     height: u32,
     /// Lines read (clicked through) before the capture.
     next: usize,
+    /// Capture this many frames after the last click (or the start) instead of at the next
+    /// whole line: catches transitions halfway.
+    frames: Option<u32>,
 }
 
 /// Entry point of the PC binary.
@@ -59,6 +62,7 @@ pub fn main() -> Result<()> {
                     width: 1280,
                     height: 800,
                     next: 0,
+                    frames: None,
                 });
             }
             Some("--size") => {
@@ -75,6 +79,11 @@ pub fn main() -> Result<()> {
                 let n = value()?;
                 capture.as_mut().context(USAGE)?.next =
                     n.to_str().context(USAGE)?.parse().context(USAGE)?;
+            }
+            Some("--frames") => {
+                let n = value()?;
+                capture.as_mut().context(USAGE)?.frames =
+                    Some(n.to_str().context(USAGE)?.parse().context(USAGE)?);
             }
             _ => bail!(USAGE),
         }
@@ -110,7 +119,7 @@ fn init_logging() {
 }
 
 /// Plays the game without a window until it shows a whole line (after reading `next` lines),
-/// then renders that frame into a texture and saves it as PNG. Frames run as fast as
+/// or until `frames` frames after the last line read, then renders that frame into a texture and saves it as PNG. Frames run as fast as
 /// possible, each one after the files it asked for have loaded, so the result does not
 /// depend on the machine's speed.
 fn capture(usrdir: PathBuf, hint: String, capture: &Capture) -> Result<()> {
@@ -126,6 +135,7 @@ fn capture(usrdir: PathBuf, hint: String, capture: &Capture) -> Result<()> {
     let mut app = App::new(device, queue, format, loader, hint, 0);
     let mut lines = capture.next;
     let mut frames = 0u32;
+    let mut since_click = 0u32;
     loop {
         while app.is_loading() {
             app.on_loaded(loaded.recv()?);
@@ -134,15 +144,24 @@ fn capture(usrdir: PathBuf, hint: String, capture: &Capture) -> Result<()> {
             tracing::warn!("the game stopped: {message}");
             break;
         }
+        if lines == 0 && capture.frames.is_some_and(|n| since_click >= n) {
+            break;
+        }
         if app.line_ready() {
             if lines == 0 {
-                break;
+                if capture.frames.is_none() {
+                    break;
+                }
+            } else {
+                lines -= 1;
+                app.advance();
+                since_click = 0;
             }
-            lines -= 1;
-            app.advance();
         }
         app.tick(1);
         frames += 1;
+        since_click += 1;
+        tracing::trace!(frames, "frame");
         if frames > MAX_CAPTURE_FRAMES {
             bail!("no line after {MAX_CAPTURE_FRAMES} frames");
         }

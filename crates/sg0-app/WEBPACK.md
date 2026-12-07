@@ -24,6 +24,7 @@ qu'un paquet en cours de mise à jour reste cohérent.
   manifest.txt                              seul fichier modifiable
   <archive>/index-<hash>.txt                index de l'archive, immuable
   <archive>/<hash>.<ext>                    une entrée, immuable
+  <archive>/<hash>.<ext>.gz                 sa copie gzip, facultative
 ```
 
 - `<archive>` est le nom du `.mpk` sans extension, en minuscules (`bg`, `system`, `voice`...).
@@ -34,6 +35,11 @@ qu'un paquet en cours de mise à jour reste cohérent.
 - `<ext>` est l'extension de l'entrée en minuscules (`png`, `ogg`, `scx`...), ou `bin` si
   elle n'est pas courte et alphanumérique ; elle ne sert qu'aux types MIME et à la lecture
   humaine.
+- `<hash>.<ext>.gz` est la même entrée compressée en gzip, écrite seulement quand elle gagne
+  au moins un dixième (jamais pour PNG ni Ogg, déjà compressés). Le lecteur ne la demande
+  jamais : c'est le serveur qui l'envoie à la place de l'entrée, avec
+  `Content-Encoding: gzip`, et le navigateur la décode au passage. Les fichiers de démarrage
+  (scripts, police, fenêtre de texte) passent ainsi de 29 à 6 Mo.
 - Tous les noms de fichiers sont « simples » : minuscules, chiffres, `-`, `_` et `.`, sans
   point initial. Le lecteur refuse tout autre chemin, rien ne peut pointer hors du paquet.
 
@@ -93,3 +99,8 @@ python web/serve.py --pack <dossier-du-paquet>  # http://127.0.0.1:8080/
 
 `tools/live-server.py --pack <dossier-du-paquet>` sert de la même façon la dernière version
 construite de la branche suivie.
+
+Les deux envoient la copie `.gz` d'une entrée quand elle existe et que le navigateur accepte
+gzip. Un autre serveur fait de même avec sa fonction de fichiers précompressés :
+`gzip_static on;` pour nginx, `file_server { precompressed gzip }` pour Caddy. Sans elle, le
+jeu marche aussi, il télécharge seulement plus.

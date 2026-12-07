@@ -69,16 +69,17 @@ pub struct Font {
 }
 
 impl Font {
+    /// Texture coordinates of a solid white cell of [`Self::texture`].
+    pub fn white_uv(&self) -> [f32; 4] {
+        cell_uv(WHITE_CELL)
+    }
+
     /// A solid rectangle in design pixels.
     pub fn rect(&self, batch: &mut QuadBatch, dst: [f32; 4], color: [u8; 4]) {
         batch.push(
             self.texture,
             Blend::Alpha,
-            Quad {
-                dst,
-                uv: cell_uv(WHITE_CELL),
-                color,
-            },
+            Quad::rect(dst, cell_uv(WHITE_CELL), color),
         );
     }
 
@@ -103,11 +104,7 @@ impl Font {
                     batch.push(
                         self.texture,
                         Blend::Alpha,
-                        Quad {
-                            dst,
-                            uv: cell_uv(cell_of(c)),
-                            color,
-                        },
+                        Quad::rect(dst, cell_uv(cell_of(c)), color),
                     );
                 }
             }
@@ -196,7 +193,7 @@ mod tests {
         };
         let mut batch = QuadBatch::with_capacity(8);
         let bottom = font.text(&mut batch, (10.0, 20.0), 2.0, 80, [255; 4], "A B\nC");
-        let positions: Vec<[f32; 2]> = batch.quads().iter().map(|q| [q.dst[0], q.dst[1]]).collect();
+        let positions: Vec<[f32; 2]> = batch.quads().iter().map(|q| q.origin).collect();
         assert_eq!(positions, [[10.0, 20.0], [42.0, 20.0], [10.0, 44.0]]);
         assert_eq!(bottom, 68.0);
         assert_eq!(batch.draws().len(), 1);

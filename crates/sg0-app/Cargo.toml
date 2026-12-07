@@ -32,6 +32,8 @@ wgpu = { version = "31", default-features = false, features = ["std", "wgsl"] }
 pollster = "1"
 
 [target.'cfg(not(any(target_os = "android", target_arch = "wasm32")))'.dependencies]
+# Precompressed copies of the web pack's entries (`.gz`, see WEBPACK.md).
+flate2 = "1"
 # PNG output of --capture.
 png = "0.18"
 tracing-subscriber = { version = "0.3", default-features = false, features = ["ansi", "fmt", "std", "tracing-log"] }

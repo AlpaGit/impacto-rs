@@ -1,37 +1,131 @@
 //! Textured quads collected for one frame and grouped into as few draw calls as possible.
 
-/// One textured rectangle, as the vertex shader reads it (one instance per quad).
+/// One textured parallelogram, as the vertex shader reads it (one instance per quad): the
+/// source rectangle's top left lands on `origin`, its top edge along `x_axis` and its left
+/// edge along `y_axis`. A plain rectangle has axes (width, 0) and (0, height); rotated and
+/// scaled sprites (`Game.exe`'s characters, the menus' rotated sprites) only change the axes.
 ///
 /// Deviation from impacto, which writes four 40-byte vertices per sprite (float colour and
-/// mask coordinates in each): one 36-byte instance, a quarter of the upload per sprite.
+/// mask coordinates in each): one 44-byte instance, a quarter of the upload per sprite.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct Quad {
-    /// Destination in design pixels: x, y, width, height.
-    pub dst: [f32; 4],
+    /// In design pixels.
+    pub origin: [f32; 2],
+    pub x_axis: [f32; 2],
+    pub y_axis: [f32; 2],
     /// Source in texture coordinates (0 to 1): u, v, width, height.
     pub uv: [f32; 4],
     /// Multiplied with the texel: RGBA, straight alpha.
     pub color: [u8; 4],
 }
 
+impl Quad {
+    /// An upright rectangle: `dst` is x, y, width, height in design pixels.
+    pub const fn rect(dst: [f32; 4], uv: [f32; 4], color: [u8; 4]) -> Self {
+        let [x, y, w, h] = dst;
+        Self {
+            origin: [x, y],
+            x_axis: [w, 0.0],
+            y_axis: [0.0, h],
+            uv,
+            color,
+        }
+    }
+
+    /// `dst` mapped through the linear part `m` (row major: x' = m[0] x + m[1] y,
+    /// y' = m[2] x + m[3] y) then moved by `offset`.
+    pub fn transformed(
+        dst: [f32; 4],
+        m: [f32; 4],
+        offset: [f32; 2],
+        uv: [f32; 4],
+        color: [u8; 4],
+    ) -> Self {
+        let [x, y, w, h] = dst;
+        let apply = |x: f32, y: f32| [m[0] * x + m[1] * y, m[2] * x + m[3] * y];
+        let [ox, oy] = apply(x, y);
+        Self {
+            origin: [ox + offset[0], oy + offset[1]],
+            x_axis: apply(w, 0.0),
+            y_axis: apply(0.0, h),
+            uv,
+            color,
+        }
+    }
+}
+
+/// A quad drawn through a mask, as `Game.exe`'s "fade by an alpha surface" shaders
+/// (`sh002ttlv_ps.cg`, inverted `sh003ttlv_ps.cg`): the texel's alpha is multiplied by
+/// `saturate(mask.a * fade[0] + fade[1])`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct MaskedQuad {
+    pub quad: Quad,
+    /// Source in the mask texture (0 to 1): u, v, width, height.
+    pub mask_uv: [f32; 4],
+    /// See [`Fade`].
+    pub fade: [f32; 2],
+}
+
+/// The two constants of a mask fade, `Game.exe` 0x44C580: `base` runs from 0 (nothing
+/// shown) to `range + 256` (all shown); the mask's alpha decides where it shows first, over
+/// a soft edge of `range` steps (16 when the scripts give 0).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Fade {
+    pub scale: f32,
+    pub offset: f32,
+}
+
+impl Fade {
+    pub fn new(base: i32, range: i32, inverted: bool) -> Self {
+        let range = if range == 0 { 16 } else { range };
+        let base = base.clamp(0, range + 256);
+        // The shader's AlphaRange and ConstAlpha.
+        let scale = 256.0 / range as f32;
+        let offset = (255 - base) as f32 * scale / 255.0;
+        // The inverted shader reads `1 - mask`: (1 - m) * scale - offset.
+        if inverted {
+            Self {
+                scale: -scale,
+                offset: scale - offset,
+            }
+        } else {
+            Self {
+                scale,
+                offset: -offset,
+            }
+        }
+    }
+}
+
 /// A texture of the [`super::Renderer`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TextureId(pub(crate) u32);
 
-/// How a quad combines with what is under it.
+/// How a quad combines with what is under it, and what its fragment shader does. Each is one
+/// of `Game.exe`'s shaders (`shader.mpk`), in premultiplied alpha.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Blend {
     /// Replaces it: for fully opaque pictures, cheaper on mobile GPUs.
     Opaque,
-    /// Premultiplied alpha blending.
+    /// Premultiplied alpha blending (`sh001tlv_ps.cg`).
     Alpha,
     /// A coverage texture (the game font): the quad's colour where it is covered, a black
     /// outline around, blended like [`Self::Alpha`].
     Text,
+    /// Grey by luma, then tinted (`sh030tlv_ps.cg`).
+    Mono,
+    /// Grey by luma, the tint laid over it in overlay mode (`sh031tlv_ps.cg`).
+    MonoOverlay,
+    /// Tinted, then colours inverted (`sh032tlv_ps.cg`).
+    Invert,
+    /// Through a mask texture: the quads of [`QuadBatch::masked`].
+    Masked(TextureId),
 }
 
-/// Consecutive quads sharing one texture and blend mode: one draw call.
+/// Consecutive quads sharing one texture and blend mode: one draw call. `first` indexes
+/// [`QuadBatch::quads`], or [`QuadBatch::masked`] for [`Blend::Masked`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Draw {
     pub texture: TextureId,
@@ -40,10 +134,12 @@ pub struct Draw {
     pub count: u32,
 }
 
-/// Quads in drawing order. Both lists keep their capacity from frame to frame, so a frame
+/// Quads in drawing order. The lists keep their capacity from frame to frame, so a frame
 /// allocates nothing once the batch has grown to the largest scene seen.
 pub struct QuadBatch {
     quads: Vec<Quad>,
+    /// Kept apart: only fades use them, and their instances are larger.
+    masked: Vec<MaskedQuad>,
     draws: Vec<Draw>,
 }
 
@@ -51,6 +147,7 @@ impl QuadBatch {
     pub fn with_capacity(quads: usize) -> Self {
         Self {
             quads: Vec::with_capacity(quads),
+            masked: Vec::new(),
             // A new draw starts at each texture change: far fewer than quads in practice.
             draws: Vec::with_capacity(quads / 8 + 1),
         }
@@ -58,15 +155,46 @@ impl QuadBatch {
 
     pub fn clear(&mut self) {
         self.quads.clear();
+        self.masked.clear();
         self.draws.clear();
     }
 
     /// Adds a quad on top of the previous ones; it joins the last draw if it uses the same
     /// texture and blend mode.
+    ///
+    /// # Panics
+    /// With [`Blend::Masked`], which [`Self::push_masked`] takes.
     pub fn push(&mut self, texture: TextureId, blend: Blend, quad: Quad) {
+        assert!(
+            !matches!(blend, Blend::Masked(_)),
+            "masked quads go through push_masked"
+        );
         // INVARIANT: a frame never holds 4 billion quads, the GPU could not draw them anyway.
         let index = self.quads.len() as u32;
         self.quads.push(quad);
+        self.join(texture, blend, index);
+    }
+
+    /// Adds a quad drawn through `mask`, sampled at `mask_uv`, with `fade`.
+    pub fn push_masked(
+        &mut self,
+        texture: TextureId,
+        mask: TextureId,
+        quad: Quad,
+        mask_uv: [f32; 4],
+        fade: Fade,
+    ) {
+        // INVARIANT: as in `push`.
+        let index = self.masked.len() as u32;
+        self.masked.push(MaskedQuad {
+            quad,
+            mask_uv,
+            fade: [fade.scale, fade.offset],
+        });
+        self.join(texture, Blend::Masked(mask), index);
+    }
+
+    fn join(&mut self, texture: TextureId, blend: Blend, index: u32) {
         match self.draws.last_mut() {
             Some(draw) if draw.texture == texture && draw.blend == blend => draw.count += 1,
             _ => self.draws.push(Draw {
@@ -82,6 +210,10 @@ impl QuadBatch {
         &self.quads
     }
 
+    pub fn masked(&self) -> &[MaskedQuad] {
+        &self.masked
+    }
+
     pub fn draws(&self) -> &[Draw] {
         &self.draws
     }
@@ -92,11 +224,7 @@ mod tests {
     use super::*;
 
     fn quad(x: f32) -> Quad {
-        Quad {
-            dst: [x, 0.0, 1.0, 1.0],
-            uv: [0.0, 0.0, 1.0, 1.0],
-            color: [255; 4],
-        }
+        Quad::rect([x, 0.0, 1.0, 1.0], [0.0, 0.0, 1.0, 1.0], [255; 4])
     }
 
     #[test]
@@ -122,8 +250,33 @@ mod tests {
             draws,
             [(a, t, 0, 2), (b, t, 2, 1), (a, t, 3, 1), (a, o, 4, 1)]
         );
-        let xs: Vec<f32> = batch.quads().iter().map(|q| q.dst[0]).collect();
+        let xs: Vec<f32> = batch.quads().iter().map(|q| q.origin[0]).collect();
         assert_eq!(xs, [0.0, 1.0, 2.0, 3.0, 4.0]);
+    }
+
+    #[test]
+    fn masked_quads_index_their_own_list_between_plain_draws() {
+        let (a, m) = (TextureId(0), TextureId(1));
+        let fade = Fade::new(100, 16, false);
+        let mut batch = QuadBatch::with_capacity(4);
+        batch.push(a, Blend::Alpha, quad(0.0));
+        batch.push_masked(a, m, quad(1.0), [0.0; 4], fade);
+        batch.push_masked(a, m, quad(2.0), [0.0; 4], fade);
+        batch.push(a, Blend::Alpha, quad(3.0));
+        let draws: Vec<(Blend, u32, u32)> = batch
+            .draws()
+            .iter()
+            .map(|d| (d.blend, d.first, d.count))
+            .collect();
+        assert_eq!(
+            draws,
+            [
+                (Blend::Alpha, 0, 1),
+                (Blend::Masked(m), 0, 2),
+                (Blend::Alpha, 1, 1)
+            ]
+        );
+        assert_eq!(batch.masked()[1].quad, quad(2.0));
     }
 
     #[test]
@@ -134,5 +287,42 @@ mod tests {
         batch.push(TextureId(0), Blend::Alpha, quad(5.0));
         assert_eq!(batch.quads(), [quad(5.0)]);
         assert_eq!(batch.draws().len(), 1);
+    }
+
+    #[test]
+    fn a_quarter_turn_maps_the_rectangle_onto_its_rotated_place() {
+        // x' = -y, y' = x: (10, 20, 4 x 2) turns around the origin.
+        let q = Quad::transformed(
+            [10.0, 20.0, 4.0, 2.0],
+            [0.0, -1.0, 1.0, 0.0],
+            [100.0, 0.0],
+            [0.0; 4],
+            [255; 4],
+        );
+        assert_eq!(q.origin, [80.0, 10.0]);
+        assert_eq!(q.x_axis, [0.0, 4.0]);
+        assert_eq!(q.y_axis, [-2.0, 0.0]);
+    }
+
+    /// The mask fade's alpha for a mask value `m`, as the shader computes it.
+    fn alpha(fade: Fade, m: f32) -> f32 {
+        (m * fade.scale + fade.offset).clamp(0.0, 1.0)
+    }
+
+    #[test]
+    fn a_mask_fade_shows_nothing_at_zero_and_everything_at_the_end() {
+        for inverted in [false, true] {
+            let start = Fade::new(0, 16, inverted);
+            let end = Fade::new(16 + 256, 16, inverted);
+            for m in [0.0, 0.5, 1.0] {
+                assert_eq!(alpha(start, m), 0.0, "{inverted} {m}");
+                assert_eq!(alpha(end, m), 1.0, "{inverted} {m}");
+            }
+        }
+        // Halfway, light parts of the mask show first, dark ones with the inverted shader.
+        let half = Fade::new(136, 16, false);
+        assert!(alpha(half, 1.0) == 1.0 && alpha(half, 0.0) == 0.0);
+        let half = Fade::new(136, 16, true);
+        assert!(alpha(half, 0.0) == 1.0 && alpha(half, 1.0) == 0.0);
     }
 }

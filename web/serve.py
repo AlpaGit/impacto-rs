@@ -5,7 +5,8 @@
 The site is served at /, the pack (made by `sg0-app pack`) at /pack/, the default pack
 address of the page. Same headers as tools/live-server.py: cross-origin isolation, no caching
 of the app, and long caching of the pack files, whose names change with their content
-(except manifest.txt, revalidated every time).
+(except manifest.txt, revalidated every time). A pack file with a `.gz` copy beside it is
+sent compressed to browsers that accept gzip.
 """
 
 import argparse
@@ -16,6 +17,24 @@ from pathlib import Path
 
 class Handler(SimpleHTTPRequestHandler):
     pack = None
+
+    def send_head(self):
+        path = self.path.split("?", 1)[0]
+        accepts_gzip = "gzip" in self.headers.get("Accept-Encoding", "")
+        if self.pack is None or not path.startswith("/pack/") or not accepts_gzip:
+            return super().send_head()
+        target = Path(self.translate_path(self.path))
+        packed = target.with_name(target.name + ".gz")
+        if not target.is_file() or not packed.is_file():
+            return super().send_head()
+        f = open(packed, "rb")
+        self.send_response(200)
+        self.send_header("Content-Type", self.guess_type(str(target)))
+        self.send_header("Content-Encoding", "gzip")
+        self.send_header("Vary", "Accept-Encoding")
+        self.send_header("Content-Length", str(packed.stat().st_size))
+        self.end_headers()
+        return f
 
     def translate_path(self, path):
         if self.pack is not None and path.startswith("/pack/"):

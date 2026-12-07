@@ -6,9 +6,10 @@
 use impacto_vm::{Input, MoviePosition, Text, Vm, VmEvent, pad, vars};
 
 use crate::assets::{Archive, FileId, Loader, Request};
+use crate::chara::{self, Character, Loading, Params, Sprite};
 use crate::font::{Font, Placed, Style};
 use crate::layout::{DESIGN_HEIGHT, DESIGN_WIDTH};
-use crate::render::{Blend, Quad, QuadBatch, TextureId};
+use crate::render::{Blend, Fade, Quad, QuadBatch, TextureId};
 use crate::text;
 
 /// 1280x720 script units to design pixels.
@@ -36,6 +37,9 @@ const WINDOW_FADE: u16 = 20;
 const GLYPHS_PER_FRAME: usize = 2;
 /// Background layers the scripts use (`BGload` slots).
 const LAYERS: usize = 8;
+/// Draw layers `Game.exe`'s scene walks (0x43F790): backgrounds and characters whose
+/// `PRI` or `PRI2` is one of them are drawn, in this order.
+const DRAW_LAYERS: std::ops::RangeInclusive<i32> = 0..=100;
 const WHITE: [u8; 4] = [255; 4];
 const HIGHLIGHT: [u8; 4] = [255, 230, 120, 255];
 
@@ -43,13 +47,41 @@ const HIGHLIGHT: [u8; 4] = [255, 230, 120, 255];
 #[derive(Default)]
 struct Layer {
     picture: Picture,
-    /// What the scripts set this frame: `SF_BG1DISP`, `SW_BG1ALPHA` (of 256), `SW_BG1PRI`.
-    shown: bool,
-    alpha: i32,
-    priority: i32,
+    state: BgState,
 }
 
-#[derive(Default, PartialEq)]
+/// What the scripts set for a background this frame (`Game.exe` 0x436BF0).
+#[derive(Debug, Default, Clone, Copy, PartialEq)]
+struct BgState {
+    /// `SF_BG1DISP`, unless the layer's hiding flag is set.
+    shown: bool,
+    /// `SW_BG1PRI`, `SW_BG1PRI2`.
+    layers: [i32; 2],
+    /// `SW_BG1ALPHA` plus its offset, of 255.
+    alpha: i32,
+    fade_type: i32,
+    fade_count: i32,
+    mask: i32,
+    mask_range: i32,
+}
+
+/// A mask of `mask.mpk`, loaded the first time a fade uses it.
+#[derive(Default, Clone, Copy, PartialEq)]
+enum Mask {
+    #[default]
+    None,
+    Loading,
+    Ready(TextureId),
+}
+
+/// Something drawn on a draw layer.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Item {
+    Background(usize),
+    Character(usize),
+}
+
+#[derive(Default, Clone, Copy, PartialEq)]
 enum Picture {
     #[default]
     None,
@@ -78,6 +110,9 @@ pub struct Scene<L> {
     debug: text::Font,
     textbox: TextureId,
     layers: [Layer; LAYERS],
+    characters: [Character; chara::SLOTS],
+    /// By `mask.mpk` id; grows to the largest one used.
+    masks: Vec<Mask>,
     /// Frames of the window's fade done: 0 hidden, [`WINDOW_FADE`] fully shown.
     window: u16,
     window_open: bool,
@@ -108,6 +143,8 @@ impl<L: Loader> Scene<L> {
             debug,
             textbox,
             layers: Default::default(),
+            characters: Default::default(),
+            masks: Vec::new(),
             window: 0,
             window_open: false,
             // Sized once for the longest lines.
@@ -218,7 +255,37 @@ impl<L: Loader> Scene<L> {
                         std::mem::replace(&mut self.layers[b].picture, picture);
                 }
             }
-            // Characters, pictures, sound, saves and interface screens come later.
+            VmEvent::Character { slot, id, .. } => {
+                let Some(character) = self.characters.get_mut(usize::from(slot)) else {
+                    return;
+                };
+                match &character.sprite {
+                    // Already there: `Game.exe` reloads it, the picture is the same.
+                    Loading::Ready(sprite) if sprite.id == id => return,
+                    Loading::Pending(pending) if *pending == id => return,
+                    Loading::Ready(sprite) => self.freed.push(sprite.texture),
+                    _ => {}
+                }
+                character.sprite = Loading::Pending(id);
+                self.request(Request::Chara(FileId(id as u32)));
+            }
+            VmEvent::CharacterRelease { slot } => {
+                if let Some(character) = self.characters.get_mut(usize::from(slot)) {
+                    if let Loading::Ready(sprite) = &character.sprite {
+                        self.freed.push(sprite.texture);
+                    }
+                    character.sprite = Loading::None;
+                }
+            }
+            VmEvent::CharacterSwap { a, b } => {
+                let (a, b) = (usize::from(a), usize::from(b));
+                if a < chara::SLOTS && b < chara::SLOTS {
+                    let sprite = std::mem::take(&mut self.characters[a].sprite);
+                    self.characters[a].sprite =
+                        std::mem::replace(&mut self.characters[b].sprite, sprite);
+                }
+            }
+            // Pictures, sound, saves and interface screens come later.
             _ => {}
         }
     }
@@ -268,6 +335,50 @@ impl<L: Loader> Scene<L> {
         }
     }
 
+    /// A character sprite asked by a slot arrived.
+    pub fn chara(&mut self, sprite: Sprite) -> bool {
+        let id = sprite.id;
+        match self
+            .characters
+            .iter_mut()
+            .find(|c| matches!(c.sprite, Loading::Pending(p) if p == id))
+        {
+            Some(character) => {
+                character.sprite = Loading::Ready(Box::new(sprite));
+                true
+            }
+            None => {
+                // Released or replaced while it loaded.
+                self.freed.push(sprite.texture);
+                false
+            }
+        }
+    }
+
+    /// A character sprite failed to load: the slot stays empty.
+    pub fn chara_failed(&mut self, id: i32) {
+        for character in &mut self.characters {
+            if matches!(character.sprite, Loading::Pending(p) if p == id) {
+                character.sprite = Loading::None;
+            }
+        }
+    }
+
+    /// A mask arrived (or failed to, with `None`: fades through it then show nothing).
+    pub fn mask(&mut self, id: usize, texture: Option<TextureId>) -> bool {
+        match (self.masks.get_mut(id), texture) {
+            (Some(mask), Some(texture)) => {
+                *mask = Mask::Ready(texture);
+                true
+            }
+            (_, Some(texture)) => {
+                self.freed.push(texture);
+                false
+            }
+            (_, None) => false,
+        }
+    }
+
     /// A picture failed to load: the layer stays empty.
     pub fn picture_failed(&mut self, id: i32) {
         if let Some(layer) = self
@@ -283,19 +394,29 @@ impl<L: Loader> Scene<L> {
     /// whether the screen changed.
     pub fn follow(&mut self, vm: &Vm) -> bool {
         let mut changed = false;
-        for (slot, layer) in self.layers.iter_mut().enumerate() {
-            let base = slot * vars::BG_STRUCT;
-            let shown = vm.flag(SF_BG1DISP + slot).unwrap_or(false);
-            let alpha = vm
-                .global(vars::SW_BG1NO + SW_BG1ALPHA_OFFSET + base)
-                .unwrap_or(0);
-            let priority = vm
-                .global(vars::SW_BG1NO + SW_BG1PRI_OFFSET + base)
-                .unwrap_or(0);
-            if (shown, alpha, priority) != (layer.shown, layer.alpha, layer.priority) {
-                (layer.shown, layer.alpha, layer.priority) = (shown, alpha, priority);
-                changed = true;
+        for slot in 0..LAYERS {
+            let state = BgState::read(vm, slot);
+            if matches!(state.fade_type, MASK_FADE | MASK_FADE_INVERTED) {
+                self.want_mask(state.mask);
             }
+            let layer = &mut self.layers[slot];
+            if layer.state != state && state.shown {
+                tracing::debug!(slot, ?state, "background");
+            }
+            changed |= layer.state != state;
+            layer.state = state;
+        }
+        // `Game.exe` 0x43F790 skips every character while this flag and this bit are set.
+        let hidden = vm.flag(vars::SF_UIHIDDEN).unwrap_or(false)
+            && vm.global(vars::SW_GAMESTATE).unwrap_or(0) & 2 != 0;
+        for (slot, character) in self.characters.iter_mut().enumerate() {
+            let mut params = Params::read(vm, slot);
+            params.shown &= !hidden;
+            if character.params != params {
+                tracing::debug!(slot, ?params, "character");
+            }
+            changed |= character.params != params;
+            character.params = params;
         }
         let window = if self.window_open {
             (self.window + 1).min(WINDOW_FADE)
@@ -309,6 +430,21 @@ impl<L: Loader> Scene<L> {
             changed = true;
         }
         changed
+    }
+
+    /// Starts loading mask `id` unless it is there or on its way.
+    fn want_mask(&mut self, id: i32) {
+        let Ok(index) = usize::try_from(id) else {
+            return;
+        };
+        if index >= self.masks.len() {
+            // A handful of masks over a whole game.
+            self.masks.resize(index + 1, Mask::None);
+        }
+        if self.masks[index] == Mask::None {
+            self.masks[index] = Mask::Loading;
+            self.request(Request::Png(Archive::MASK, FileId(index as u32)));
+        }
     }
 
     /// The whole line is on screen, the window fully shown, and the VM waits for the player.
@@ -367,38 +503,34 @@ impl<L: Loader> Scene<L> {
     }
 
     pub fn compose(&self, batch: &mut QuadBatch) {
-        let full = [0.0, 0.0, DESIGN_WIDTH as f32, DESIGN_HEIGHT as f32];
-        // Background layers by priority, then slot; at most 8, sorted without allocating.
-        let mut order: [usize; LAYERS] = std::array::from_fn(|i| i);
-        order.sort_by_key(|&i| (self.layers[i].priority, i));
-        for &i in &order {
-            let layer = &self.layers[i];
-            if !layer.shown || layer.alpha <= 0 {
-                continue;
-            }
-            // Out of 256.
-            let alpha = (layer.alpha.min(256) * 255 / 256) as u8;
-            match layer.picture {
-                Picture::Texture {
-                    texture, opaque, ..
-                } => {
-                    let blend = if opaque && alpha == 255 {
-                        Blend::Opaque
-                    } else {
-                        Blend::Alpha
-                    };
-                    batch.push(
-                        texture,
-                        blend,
-                        Quad {
-                            dst: full,
-                            uv: [0.0, 0.0, 1.0, 1.0],
-                            color: [255, 255, 255, alpha],
-                        },
-                    );
+        // Backgrounds then characters, each slot at `PRI` then `PRI2`, layer by layer; at
+        // most 26 entries, sorted without allocating.
+        let mut items = [(i32::MAX, Item::Background(0), 0u8); 2 * (LAYERS + chara::SLOTS)];
+        let mut count = 0;
+        let mut add = |layers: [i32; 2], item: Item| {
+            for (which, layer) in (0u8..).zip(layers) {
+                if DRAW_LAYERS.contains(&layer) {
+                    items[count] = (layer, item, which);
+                    count += 1;
                 }
-                Picture::Color([r, g, b]) => self.debug.rect(batch, full, [r, g, b, alpha]),
-                Picture::None | Picture::Loading(_) => {}
+            }
+        };
+        for (slot, layer) in self.layers.iter().enumerate() {
+            if layer.state.shown {
+                add(layer.state.layers, Item::Background(slot));
+            }
+        }
+        for (slot, character) in self.characters.iter().enumerate() {
+            if character.params.shown {
+                add(character.params.layers, Item::Character(slot));
+            }
+        }
+        let items = &mut items[..count];
+        items.sort_unstable();
+        for &(_, item, _) in items.iter() {
+            match item {
+                Item::Background(slot) => self.draw_background(batch, &self.layers[slot]),
+                Item::Character(slot) => self.characters[slot].compose(batch),
             }
         }
         if self.window > 0 {
@@ -407,11 +539,11 @@ impl<L: Loader> Scene<L> {
             batch.push(
                 self.textbox,
                 Blend::Alpha,
-                Quad {
-                    dst: [0.0, (DESIGN_HEIGHT - h) as f32, w as f32, h as f32],
-                    uv: [0.0, 0.0, 1.0, 1.0],
-                    color: [255, 255, 255, alpha],
-                },
+                Quad::rect(
+                    [0.0, (DESIGN_HEIGHT - h) as f32, w as f32, h as f32],
+                    [0.0, 0.0, 1.0, 1.0],
+                    [255, 255, 255, alpha],
+                ),
             );
             let color = [255, 255, 255, alpha];
             self.font.draw(batch, &self.name, NAME.size, color);
@@ -426,11 +558,108 @@ impl<L: Loader> Scene<L> {
             }
         }
     }
+
+    /// A background by its fade type (`Game.exe`'s table at 0x5C7E90): through its mask for
+    /// types 15 and 16, nothing for 17 and 18 (empty in the PC build), plainly otherwise.
+    // TEMP: display modes (`SW_BG1DISPMODE`: position, scale, part of the picture) and the
+    // other fade types (wipes drawn into surface 100, effect shaders) (waits for: a pass over
+    // `Game.exe` 0x4377E0 and the cases of 0x5C7E90 with captures to compare).
+    fn draw_background(&self, batch: &mut QuadBatch, layer: &Layer) {
+        let state = &layer.state;
+        if state.alpha <= 0 {
+            return;
+        }
+        let full = [0.0, 0.0, DESIGN_WIDTH as f32, DESIGN_HEIGHT as f32];
+        let uv = [0.0, 0.0, 1.0, 1.0];
+        let alpha = state.alpha.min(255) as u8;
+        let masked = match state.fade_type {
+            MASK_FADE | MASK_FADE_INVERTED => {
+                let mask = usize::try_from(state.mask)
+                    .ok()
+                    .and_then(|i| self.masks.get(i).copied());
+                // Not loaded yet: the fade has just started and shows (almost) nothing.
+                let (Some(Mask::Ready(mask)), true) = (mask, state.fade_count != 0) else {
+                    return;
+                };
+                let inverted = state.fade_type == MASK_FADE_INVERTED;
+                Some((
+                    mask,
+                    Fade::new(state.fade_count, state.mask_range, inverted),
+                ))
+            }
+            17 | 18 => return,
+            _ => None,
+        };
+        match (layer.picture, masked) {
+            (Picture::Texture { texture, .. }, Some((mask, fade))) => {
+                // The mask covers the screen (`Game.exe` 0x44C580 maps the picture's part
+                // shown, here all of it, onto the whole mask).
+                let quad = Quad::rect(full, uv, [255, 255, 255, alpha]);
+                batch.push_masked(texture, mask, quad, uv, fade);
+            }
+            (Picture::Color([r, g, b]), Some((mask, fade))) => {
+                let quad = Quad::rect(full, self.debug.white_uv(), [r, g, b, alpha]);
+                batch.push_masked(self.debug.texture, mask, quad, uv, fade);
+            }
+            (
+                Picture::Texture {
+                    texture, opaque, ..
+                },
+                None,
+            ) => {
+                let blend = if opaque && alpha == 255 {
+                    Blend::Opaque
+                } else {
+                    Blend::Alpha
+                };
+                batch.push(texture, blend, Quad::rect(full, uv, [255, 255, 255, alpha]));
+            }
+            (Picture::Color([r, g, b]), None) => self.debug.rect(batch, full, [r, g, b, alpha]),
+            (Picture::None | Picture::Loading(_), _) => {}
+        }
+    }
 }
 
-/// Words of a background layer's record (impacto's `scriptvars.lua`, common to SG0's
-/// engine): `SW_BG1PRI` and `SW_BG1ALPHA` follow `SW_BG1NO` (4507).
+impl BgState {
+    fn read(vm: &Vm, slot: usize) -> Self {
+        // Every index here is a constant below `vars::GLOBALS`, so the reads always answer.
+        let w = |offset: usize| {
+            vm.global(vars::SW_BG1NO + offset + slot * vars::BG_STRUCT)
+                .unwrap_or(0)
+        };
+        let alpha_offset = vm
+            .global(SW_BG1ALPHA_OFS + SW_BG_OFS_STRUCT * slot)
+            .unwrap_or(0);
+        Self {
+            shown: vm.flag(SF_BG1DISP + slot).unwrap_or(false)
+                && !vm.flag(SF_BG1HIDE + slot).unwrap_or(false),
+            layers: [w(SW_BG1PRI_OFFSET), w(SW_BG1PRI2_OFFSET)],
+            alpha: w(SW_BG1ALPHA_OFFSET) + alpha_offset,
+            fade_type: w(SW_BG1FADETYPE_OFFSET),
+            fade_count: w(SW_BG1FADECT_OFFSET),
+            mask: w(SW_BG1MASKNO_OFFSET),
+            mask_range: w(SW_BG1MASKFADERANGE_OFFSET),
+        }
+    }
+}
+
+/// Words of a background layer's record after `SW_BG1NO` (4507), impacto's names, the
+/// places `Game.exe` 0x436BF0 reads.
 const SW_BG1PRI_OFFSET: usize = 1;
+const SW_BG1FADECT_OFFSET: usize = 3;
+const SW_BG1FADETYPE_OFFSET: usize = 4;
 const SW_BG1ALPHA_OFFSET: usize = 6;
+const SW_BG1MASKNO_OFFSET: usize = 7;
+const SW_BG1MASKFADERANGE_OFFSET: usize = 8;
+const SW_BG1PRI2_OFFSET: usize = 11;
+/// Offsets added to the record, 10 words per layer from 2400 (`Game.exe` 0x436BF0; impacto
+/// puts them at 2500, where SG0 keeps the characters'); the alpha's is the ninth.
+const SW_BG1ALPHA_OFS: usize = 2408;
+const SW_BG_OFS_STRUCT: usize = 10;
 /// Flag of layer 0's visibility, `SF_BG1DISP`.
 const SF_BG1DISP: usize = 2400;
+/// Hides layer 0 while set (`Game.exe` 0x43F790 skips the layer); our name.
+const SF_BG1HIDE: usize = 1270;
+/// Fade types that draw through a mask of `mask.mpk`, `sh002ttlv_ps.cg` and its inverse.
+const MASK_FADE: i32 = 15;
+const MASK_FADE_INVERTED: i32 = 16;

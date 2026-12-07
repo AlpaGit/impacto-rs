@@ -7,7 +7,8 @@
 
 use impacto_vm::{START_SCRIPT, ScriptId, ScriptSource, Vm};
 
-use crate::assets::{Archive, Asset, EntryInfo, FileId, Loaded, Loader, Request};
+use crate::assets::{Archive, Asset, Chara, EntryInfo, FileId, Loaded, Loader, Request};
+use crate::chara::Sprite;
 use crate::font::{self, Font, Sheet};
 use crate::layout;
 use crate::render::{Filter, QuadBatch, Renderer, TextureId};
@@ -30,6 +31,8 @@ const WINDOW_SHEET: &str = "meswin.dds";
 struct Scripts {
     /// By id; `None` until loaded.
     files: Vec<Option<Vec<u8>>>,
+    /// Entries of `script.mpk`, and how many of them have not arrived.
+    listed: usize,
     missing: usize,
 }
 
@@ -138,6 +141,30 @@ impl<L: Loader> App<L> {
         self.renderer.queue()
     }
 
+    /// Files loaded and files to load before the game starts, or `None` once it runs or has
+    /// stopped on a message. The total is 0 until the archives' indexes arrive.
+    pub fn startup(&self) -> Option<(u32, u32)> {
+        let Some(State::Loading(_, startup)) = &self.state else {
+            return None;
+        };
+        // Both font sheets, then the message window.
+        const OTHERS: usize = 3;
+        let scripts = self.scripts.listed;
+        let total = if startup.scripts_listed {
+            scripts + OTHERS
+        } else {
+            0
+        };
+        let sheets = match (&startup.sheet, &startup.font) {
+            (_, Some(_)) => 2,
+            (Some(_), None) => 1,
+            (None, None) => 0,
+        };
+        let done = scripts - self.scripts.missing + sheets + usize::from(startup.textbox.is_some());
+        // INVARIANT: SG0 has a few hundred files to load at startup.
+        Some((done as u32, total as u32))
+    }
+
     /// Requests are still loading (the offline capture waits for them before each frame).
     #[cfg(not(any(target_os = "android", target_arch = "wasm32")))]
     pub fn is_loading(&self) -> bool {
@@ -231,23 +258,45 @@ impl<L: Loader> App<L> {
         match self.state.take() {
             Some(State::Loading(loader, startup)) => {
                 self.state = Some(self.load_step(loader, startup, request, asset));
+                // The progress shown moves on.
+                self.dirty = true;
             }
             Some(State::Running(mut game)) => {
                 let scene = &mut game.scene;
                 scene.pending = scene.pending.saturating_sub(1);
-                if let (Request::Png(_, id), Asset::Image(image)) = (request, asset) {
-                    let texture = self.renderer.upload(
-                        None,
-                        image.width,
-                        image.height,
-                        image.pixels(),
-                        Filter::Linear,
-                    );
-                    // Deviation from impacto, which blends every sprite unless a call site
-                    // says otherwise: opaque pictures, found at load time, are drawn
-                    // without blending (less memory traffic on mobile GPUs).
-                    self.dirty |= scene.picture(id.0 as i32, texture, image.opaque);
-                    scene.loader.recycle(image.rgba);
+                match (request, asset) {
+                    (Request::Png(archive, id), Asset::Image(image)) => {
+                        let texture = self.renderer.upload(
+                            None,
+                            image.width,
+                            image.height,
+                            image.pixels(),
+                            Filter::Linear,
+                        );
+                        self.dirty |= if archive == Archive::MASK {
+                            scene.mask(id.0 as usize, Some(texture))
+                        } else {
+                            // Deviation from impacto, which blends every sprite unless a call
+                            // site says otherwise: opaque pictures, found at load time, are
+                            // drawn without blending (less memory traffic on mobile GPUs).
+                            scene.picture(id.0 as i32, texture, image.opaque)
+                        };
+                        scene.loader.recycle(image.rgba);
+                    }
+                    (Request::Chara(id), Asset::Chara(Chara { sheet, layout })) => {
+                        let texture = self.renderer.upload(
+                            None,
+                            sheet.width,
+                            sheet.height,
+                            sheet.pixels(),
+                            Filter::Linear,
+                        );
+                        let sprite =
+                            Sprite::new(id.0 as i32, texture, layout, sheet.width, sheet.height);
+                        self.dirty |= scene.chara(sprite);
+                        scene.loader.recycle(sheet.rgba);
+                    }
+                    (request, _) => tracing::warn!(?request, "unexpected answer"),
                 }
                 self.state = Some(State::Running(game));
             }
@@ -262,8 +311,13 @@ impl<L: Loader> App<L> {
             Some(State::Running(game)) => {
                 let scene = &mut game.scene;
                 scene.pending = scene.pending.saturating_sub(1);
-                if let Request::Png(_, id) = request {
-                    scene.picture_failed(id.0 as i32);
+                match request {
+                    Request::Png(Archive::MASK, id) => {
+                        scene.mask(id.0 as usize, None);
+                    }
+                    Request::Png(_, id) => scene.picture_failed(id.0 as i32),
+                    Request::Chara(id) => scene.chara_failed(id.0 as i32),
+                    _ => {}
                 }
             }
             Some(State::Loading(..)) => {
@@ -293,6 +347,7 @@ impl<L: Loader> App<L> {
                     .max()
                     .unwrap_or(0);
                 self.scripts.files = std::iter::repeat_with(|| None).take(count).collect();
+                self.scripts.listed = entries.len();
                 self.scripts.missing = entries.len();
                 for entry in &entries {
                     loader.request(Request::Bytes(Archive::SCRIPT, entry.id));
@@ -426,14 +481,13 @@ impl<L: Loader> App<L> {
         match &self.state {
             Some(State::Running(game)) => game.scene.compose(&mut self.batch),
             Some(State::Loading(..)) | None => {
-                self.debug.text(
-                    &mut self.batch,
-                    (120.0, 160.0),
-                    4.0,
-                    52,
-                    [255; 4],
-                    "Chargement...",
-                );
+                // A few hundred short strings over the whole startup.
+                let text = match self.startup() {
+                    Some((done, total)) if total > 0 => format!("Chargement... {done} / {total}"),
+                    _ => "Chargement...".to_owned(),
+                };
+                self.debug
+                    .text(&mut self.batch, (120.0, 160.0), 4.0, 52, [255; 4], &text);
             }
             Some(State::Message(message)) => {
                 self.debug
@@ -458,6 +512,7 @@ mod tests {
     fn scripts_read_loaded_files_and_refuse_missing_ones() {
         let mut scripts = Scripts {
             files: vec![Some(b"abc".to_vec()), None],
+            listed: 2,
             missing: 1,
         };
         let mut buf = b"x".to_vec();

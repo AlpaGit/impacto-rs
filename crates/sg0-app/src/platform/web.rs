@@ -185,6 +185,11 @@ impl WebApp {
         }
     }
 
+    /// The game is still loading its startup files (it shows how many on the canvas).
+    pub fn loading(&self) -> bool {
+        self.app.startup().is_some()
+    }
+
     /// Applies the loading results that arrived, and redraws if the screen changed.
     pub fn pump(&mut self) {
         let mut changed = false;

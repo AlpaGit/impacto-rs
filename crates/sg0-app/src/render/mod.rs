@@ -5,7 +5,7 @@ mod batch;
 use std::mem::size_of;
 
 use anyhow::{Context, Result};
-pub use batch::{Blend, Quad, QuadBatch, TextureId};
+pub use batch::{Blend, Fade, MaskedQuad, Quad, QuadBatch, TextureId};
 use wgpu::util::DeviceExt;
 
 use crate::layout::{self, DESIGN_HEIGHT, DESIGN_WIDTH};
@@ -13,6 +13,8 @@ use crate::layout::{self, DESIGN_HEIGHT, DESIGN_WIDTH};
 /// Quads the instance buffer holds before it has to grow: a busy visual novel frame
 /// (background, characters, a screen of text) stays well below.
 const INITIAL_QUADS: usize = 4096;
+/// Masked quads the second instance buffer holds before it grows: a fade draws a few.
+const INITIAL_MASKED: usize = 16;
 
 /// Texels of black outline [`Blend::Text`] draws around glyphs; their quads must reach that
 /// far beyond the ink.
@@ -80,10 +82,8 @@ struct Texture {
 pub struct Renderer {
     device: wgpu::Device,
     queue: wgpu::Queue,
-    /// One pipeline per [`Blend`] mode.
-    opaque: wgpu::RenderPipeline,
-    alpha: wgpu::RenderPipeline,
-    text: wgpu::RenderPipeline,
+    /// One pipeline per [`Blend`] mode, in [`Self::pipeline`]'s order.
+    pipelines: [wgpu::RenderPipeline; 7],
     bind_layout: wgpu::BindGroupLayout,
     linear: wgpu::Sampler,
     nearest: wgpu::Sampler,
@@ -92,8 +92,51 @@ pub struct Renderer {
     texture_format: wgpu::TextureFormat,
     /// Slots indexed by [`TextureId`]; a freed slot is reused by the next texture.
     textures: Vec<Option<Texture>>,
-    instances: wgpu::Buffer,
-    instance_capacity: usize,
+    instances: Instances,
+    masked: Instances,
+}
+
+/// A vertex buffer of quad instances that grows when a frame needs more.
+struct Instances {
+    buffer: wgpu::Buffer,
+    /// In instances.
+    capacity: usize,
+    stride: usize,
+}
+
+impl Instances {
+    fn new(device: &wgpu::Device, capacity: usize, stride: usize) -> Self {
+        let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("quads"),
+            size: (capacity * stride) as wgpu::BufferAddress,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        Self {
+            buffer,
+            capacity,
+            stride,
+        }
+    }
+
+    /// Uploads `data`, `count` instances, growing the buffer first if needed.
+    fn write(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, count: usize, data: &[u8]) {
+        if count > self.capacity {
+            // Rare: only when a scene has more quads than any before it.
+            *self = Self::new(device, count.next_power_of_two(), self.stride);
+        }
+        if !data.is_empty() {
+            queue.write_buffer(&self.buffer, 0, data);
+        }
+    }
+
+    /// Instances `first..first + count`. An offset into the buffer rather than a first
+    /// instance: WebGL 2 has no base instance.
+    fn slice(&self, first: u32, count: u32) -> wgpu::BufferSlice<'_> {
+        let stride = self.stride as u64;
+        let start = u64::from(first) * stride;
+        self.buffer.slice(start..start + u64::from(count) * stride)
+    }
 }
 
 impl Renderer {
@@ -125,6 +168,28 @@ impl Renderer {
             bind_group_layouts: &[Some(&bind_layout)],
             immediate_size: 0,
         });
+        // The mask is a texture like any other: its own bind group, as group 1.
+        let masked_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("masked quads"),
+            bind_group_layouts: &[Some(&bind_layout), Some(&bind_layout)],
+            immediate_size: 0,
+        });
+        let quad_attributes = wgpu::vertex_attr_array![
+            0 => Float32x2,
+            1 => Float32x2,
+            2 => Float32x2,
+            3 => Float32x4,
+            4 => Unorm8x4,
+        ];
+        let masked_attributes = wgpu::vertex_attr_array![
+            0 => Float32x2,
+            1 => Float32x2,
+            2 => Float32x2,
+            3 => Float32x4,
+            4 => Unorm8x4,
+            5 => Float32x4,
+            6 => Float32x2,
+        ];
         let constants = [
             ("design_width", f64::from(DESIGN_WIDTH)),
             ("design_height", f64::from(DESIGN_HEIGHT)),
@@ -134,22 +199,28 @@ impl Renderer {
             constants: &constants,
             ..Default::default()
         };
-        let pipeline = |blend, fragment| {
+        let pipeline = |blend, fragment, masked: bool| {
+            let (layout, vertex, stride, attributes): (_, _, usize, &[_]) = if masked {
+                (
+                    &masked_layout,
+                    "vs_masked",
+                    size_of::<MaskedQuad>(),
+                    &masked_attributes,
+                )
+            } else {
+                (&layout, "vs_main", size_of::<Quad>(), &quad_attributes)
+            };
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some("quads"),
-                layout: Some(&layout),
+                label: Some(fragment),
+                layout: Some(layout),
                 vertex: wgpu::VertexState {
                     module: &shader,
-                    entry_point: Some("vs_main"),
+                    entry_point: Some(vertex),
                     compilation_options: compilation_options.clone(),
                     buffers: &[Some(wgpu::VertexBufferLayout {
-                        array_stride: size_of::<Quad>() as wgpu::BufferAddress,
+                        array_stride: stride as wgpu::BufferAddress,
                         step_mode: wgpu::VertexStepMode::Instance,
-                        attributes: &wgpu::vertex_attr_array![
-                            0 => Float32x4,
-                            1 => Float32x4,
-                            2 => Unorm8x4,
-                        ],
+                        attributes,
                     })],
                 },
                 primitive: wgpu::PrimitiveState {
@@ -172,13 +243,19 @@ impl Renderer {
                 cache: None,
             })
         };
-        let opaque = pipeline(None, "fs_main");
-        // Deviation from impacto, which blends straight alpha (GL_SRC_ALPHA): textures are
+        // Deviation from impacto and Game.exe, which blend straight alpha: textures are
         // premultiplied at load, so bilinear filtering never bleeds the colour of
         // transparent pixels into edges.
         let premultiplied = Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING);
-        let alpha = pipeline(premultiplied, "fs_main");
-        let text = pipeline(premultiplied, "fs_text");
+        let pipelines = [
+            pipeline(None, "fs_main", false),
+            pipeline(premultiplied, "fs_main", false),
+            pipeline(premultiplied, "fs_text", false),
+            pipeline(premultiplied, "fs_mono", false),
+            pipeline(premultiplied, "fs_mono_overlay", false),
+            pipeline(premultiplied, "fs_invert", false),
+            pipeline(premultiplied, "fs_masked", true),
+        ];
         let sampler = |filter| {
             device.create_sampler(&wgpu::SamplerDescriptor {
                 mag_filter: filter,
@@ -188,7 +265,8 @@ impl Renderer {
         };
         let linear = sampler(wgpu::FilterMode::Linear);
         let nearest = sampler(wgpu::FilterMode::Nearest);
-        let instances = create_instance_buffer(&device, INITIAL_QUADS);
+        let instances = Instances::new(&device, INITIAL_QUADS, size_of::<Quad>());
+        let masked = Instances::new(&device, INITIAL_MASKED, size_of::<MaskedQuad>());
         let texture_format = if target.has_srgb_suffix() {
             wgpu::TextureFormat::Rgba8UnormSrgb
         } else {
@@ -197,16 +275,34 @@ impl Renderer {
         Self {
             device,
             queue,
-            opaque,
-            alpha,
-            text,
+            pipelines,
             bind_layout,
             linear,
             nearest,
             texture_format,
             textures: Vec::new(),
             instances,
-            instance_capacity: INITIAL_QUADS,
+            masked,
+        }
+    }
+
+    /// Index in [`Self::pipelines`].
+    fn pipeline(blend: Blend) -> usize {
+        match blend {
+            Blend::Opaque => 0,
+            Blend::Alpha => 1,
+            Blend::Text => 2,
+            Blend::Mono => 3,
+            Blend::MonoOverlay => 4,
+            Blend::Invert => 5,
+            Blend::Masked(_) => 6,
+        }
+    }
+
+    fn bind_group(&self, id: TextureId) -> &wgpu::BindGroup {
+        match &self.textures[id.0 as usize] {
+            Some(texture) => &texture.bind_group,
+            None => panic!("quad drawn with removed texture {id:?}"),
         }
     }
 
@@ -377,16 +473,19 @@ impl Renderer {
     /// # Panics
     /// If a quad uses a removed texture.
     pub fn draw(&mut self, batch: &QuadBatch, target: &wgpu::TextureView, width: u32, height: u32) {
-        let quads = batch.quads();
-        if quads.len() > self.instance_capacity {
-            // Rare: only when a scene has more quads than any before it.
-            self.instance_capacity = quads.len().next_power_of_two();
-            self.instances = create_instance_buffer(&self.device, self.instance_capacity);
-        }
-        if !quads.is_empty() {
-            self.queue
-                .write_buffer(&self.instances, 0, bytemuck::cast_slice(quads));
-        }
+        let (quads, masked) = (batch.quads(), batch.masked());
+        self.instances.write(
+            &self.device,
+            &self.queue,
+            quads.len(),
+            bytemuck::cast_slice(quads),
+        );
+        self.masked.write(
+            &self.device,
+            &self.queue,
+            masked.len(),
+            bytemuck::cast_slice(masked),
+        );
         let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
@@ -408,7 +507,7 @@ impl Renderer {
                 multiview_mask: None,
             });
             let view = layout::letterbox(width, height);
-            if !view.is_empty() && !quads.is_empty() {
+            if !view.is_empty() && !batch.draws().is_empty() {
                 // Whole pixels, far below f32's exact integer range.
                 pass.set_viewport(
                     view.x as f32,
@@ -418,39 +517,26 @@ impl Renderer {
                     0.0,
                     1.0,
                 );
-                let stride = size_of::<Quad>() as wgpu::BufferAddress;
                 let mut bound = None;
                 for draw in batch.draws() {
-                    if bound != Some(draw.blend) {
-                        pass.set_pipeline(match draw.blend {
-                            Blend::Opaque => &self.opaque,
-                            Blend::Alpha => &self.alpha,
-                            Blend::Text => &self.text,
-                        });
-                        bound = Some(draw.blend);
+                    let pipeline = Self::pipeline(draw.blend);
+                    if bound != Some(pipeline) {
+                        pass.set_pipeline(&self.pipelines[pipeline]);
+                        bound = Some(pipeline);
                     }
-                    let Some(texture) = &self.textures[draw.texture.0 as usize] else {
-                        panic!("quad drawn with removed texture {:?}", draw.texture);
+                    pass.set_bind_group(0, self.bind_group(draw.texture), &[]);
+                    let instances = match draw.blend {
+                        Blend::Masked(mask) => {
+                            pass.set_bind_group(1, self.bind_group(mask), &[]);
+                            &self.masked
+                        }
+                        _ => &self.instances,
                     };
-                    pass.set_bind_group(0, &texture.bind_group, &[]);
-                    // An offset into the buffer rather than a first instance: WebGL 2 has no
-                    // base instance.
-                    let start = u64::from(draw.first) * stride;
-                    let end = start + u64::from(draw.count) * stride;
-                    pass.set_vertex_buffer(0, self.instances.slice(start..end));
+                    pass.set_vertex_buffer(0, instances.slice(draw.first, draw.count));
                     pass.draw(0..4, 0..draw.count);
                 }
             }
         }
         self.queue.submit([encoder.finish()]);
     }
-}
-
-fn create_instance_buffer(device: &wgpu::Device, quads: usize) -> wgpu::Buffer {
-    device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("quads"),
-        size: (quads * size_of::<Quad>()) as wgpu::BufferAddress,
-        usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-        mapped_at_creation: false,
-    })
 }
