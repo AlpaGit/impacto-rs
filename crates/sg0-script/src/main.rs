@@ -3,7 +3,6 @@
 mod archive;
 mod check;
 mod disasm;
-mod movies;
 mod run;
 
 use std::path::Path;

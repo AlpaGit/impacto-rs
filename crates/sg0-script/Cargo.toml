@@ -10,5 +10,6 @@ description = "Run and disassemble the SC3 scripts of STEINS;GATE 0 without a wi
 anyhow.workspace = true
 impacto-io = { path = "../impacto-io" }
 impacto-vm = { path = "../impacto-vm" }
+sg0-movies = { path = "../sg0-movies" }
 tracing = { version = "0.1", default-features = false, features = ["std"] }
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "std", "ansi"] }

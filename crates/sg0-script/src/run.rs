@@ -10,9 +10,9 @@ use std::path::Path;
 use anyhow::{Context, Result, bail};
 use impacto_vm::vars::{TITLE_MAIN, TITLE_PRESS_TO_START};
 use impacto_vm::{Input, MoviePosition, START_SCRIPT, Text, Vm, VmError, VmEvent, pad};
+use sg0_movies::MovieId;
 
 use crate::archive::Scripts;
-use crate::movies::Movies;
 
 /// Game time without a new line after which the run counts as stuck: 30 minutes.
 const STALL_FRAMES: u64 = 60 * 60 * 30;
@@ -28,7 +28,6 @@ pub fn run(usrdir: &Path, options: &Options) -> Result<()> {
         Vm::new(&mut scripts, START_SCRIPT, options.seed).context("cannot start the VM")?;
     let mut player = Player {
         out: io::stdout().lock(),
-        movies: Movies::open(usrdir)?,
         next: Input::default(),
         text: String::new(),
         lines: 0,
@@ -74,7 +73,6 @@ pub fn run(usrdir: &Path, options: &Options) -> Result<()> {
 
 struct Player<W> {
     out: W,
-    movies: Movies,
     /// Input for the next frame, built from this frame's events.
     next: Input,
     /// Reused for every line: one allocation for the whole run.
@@ -135,11 +133,19 @@ impl<W: Write> Player<W> {
                 tracing::info!(mode, "title menu");
             }
             VmEvent::Movie { id, .. } => {
-                let frames = self.movies.frames(id)?;
-                tracing::info!(id, frames, "movie");
+                // The VM sends no event for an empty slot, so the id names a movie.
+                let info = MovieId::new(id)
+                    .with_context(|| format!("no movie {id}"))?
+                    .info();
+                // The last position the game reports, two frames before the end: the next
+                // frame reports none, which ends the movie.
+                let last = info
+                    .position(info.frames.saturating_sub(3), false)
+                    .with_context(|| format!("movie {id} has no frame to show"))?;
+                tracing::info!(id, frames = last.frames, "movie");
                 self.next.movie = Some(MoviePosition {
-                    frame: frames,
-                    frames,
+                    frame: last.frame,
+                    frames: last.frames,
                 });
             }
             other => tracing::debug!(event = ?other),

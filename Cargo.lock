@@ -1868,6 +1868,7 @@ dependencies = [
  "anyhow",
  "impacto-io",
  "impacto-vm",
+ "sg0-movies",
  "tracing",
  "tracing-subscriber",
 ]
