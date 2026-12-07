@@ -8,7 +8,8 @@
 //! - scripts come from a [`ScriptSource`] when an instruction loads one;
 //! - time advances one [`Vm::frame`] (1/60 s) at a time;
 //! - graphics, sound and video instructions become [`VmEvent`]s;
-//! - what the player does arrives as the frame's [`Input`].
+//! - what the player does arrives as the frame's [`Input`];
+//! - saves are byte slices the host stores where its platform keeps data ([`save`]).
 //!
 //! ```text
 //! let mut vm = Vm::new(&mut scripts, START_SCRIPT, seed)?;
@@ -25,6 +26,7 @@ mod event;
 mod exec;
 pub mod expr;
 mod msinit;
+pub mod save;
 pub mod script;
 pub mod text;
 pub mod vars;

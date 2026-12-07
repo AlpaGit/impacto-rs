@@ -5,6 +5,8 @@ use crate::expr::tests::{expr, imm, op};
 use crate::script::tests::build;
 use crate::{Input, MoviePosition, ScriptId, ScriptSource, Vm, VmError, VmEvent, pad, vars};
 
+mod save;
+
 const START: ScriptId = ScriptId(6);
 
 /// Scripts by id, as `script.mpk` would give them.
@@ -202,24 +204,35 @@ fn a_line_waits_for_the_player() {
 }
 
 #[test]
-fn choices_wait_for_an_answer() {
+fn choices_fade_in_save_wait_for_an_answer_and_fade_out() {
     let mut a = Asm::default();
     a.label();
+    // No save point before the choices ($W[4300] = 0xFFFF).
+    a.set_global(4300, 0xFFFF);
     a.ins(0x01, 0x12, &[&[0], &w(0), &e(0)]) // Sel init
         .ins(0x01, 0x12, &[&[1], &w(0)])
         .ins(0x01, 0x12, &[&[1], &w(1)])
-        .ins(0x01, 0x13, &[&[0]]) // Select: show
+        .ins(0x01, 0x13, &[&[0]]) // Select: show, fade in, quick save
         .ins(0x01, 0x13, &[&[1]]) // wait
-        .ins(0x01, 0x13, &[&[2], &e(20)]) // $W[20] = picked
+        .ins(0x01, 0x13, &[&[2], &e(20)]) // fade out, $W[20] = picked
         .ins(0x00, 0x00, &[]);
     let one = [MAYURI, &[0xFF]].concat();
     let two = [OKARIN, &[0xFF]].concat();
     let mut run = Run::new(vec![(6, a.script(&[&one, &two]))]);
     assert_eq!(run.frame(Input::default()), ["choices Mayuri / Okarin"]);
-    run.frame(Input {
+    let answer = Input {
         answer: Some(1),
         ..Input::default()
-    });
+    };
+    let mut events = Vec::new();
+    for _ in 1..33 {
+        events.extend(run.frame(answer));
+    }
+    // 16 frames of fade in, the save "at events" of the default settings, the answer, then
+    // 16 frames of fade out.
+    assert_eq!(events, ["SlotWritten { kind: Quick, slot: 0, icon: true }"]);
+    assert_eq!(run.global(20), 0);
+    run.frame(answer);
     assert_eq!(run.global(20), 1);
 }
 

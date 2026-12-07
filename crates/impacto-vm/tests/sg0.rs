@@ -7,8 +7,9 @@ use std::path::PathBuf;
 
 use impacto_io::{FileId, MpkArchive};
 use impacto_vm::analysis::{self, BlockKind};
+use impacto_vm::save::{SaveKind, SlotStatus};
 use impacto_vm::text::Token;
-use impacto_vm::vars::{TITLE_MAIN, TITLE_PRESS_TO_START};
+use impacto_vm::vars::{self, TITLE_MAIN, TITLE_PRESS_TO_START};
 use impacto_vm::{Input, START_SCRIPT, Script, ScriptId, ScriptSource, Vm, VmEvent, charset, pad};
 
 struct Archive(MpkArchive<BufReader<File>>);
@@ -109,6 +110,8 @@ fn boots_through_the_title_into_the_prologue() {
     let mut vm = Vm::new(&mut archive, START_SCRIPT, 1).unwrap();
     let mut input = Input::default();
     let mut speakers: Vec<String> = Vec::new();
+    let mut lines = Vec::new();
+    let mut slots = Vec::new();
     let mut title_modes = Vec::new();
     while speakers.len() < 20 {
         assert!(vm.frame_count() < 10_000, "no prologue after 10 000 frames");
@@ -118,8 +121,10 @@ fn boots_through_the_title_into_the_prologue() {
                 let (name, text) = line.text.split_name().unwrap();
                 assert!(!text.display().to_string().trim().is_empty());
                 speakers.push(name.map(|n| n.display().to_string()).unwrap_or_default());
+                lines.push((line.script, line.line, line.read));
                 next.advance = true;
             }
+            VmEvent::SlotWritten { kind, slot, .. } => slots.push((kind, slot)),
             VmEvent::TitleMenu { mode } => {
                 title_modes.push(mode);
                 if mode == TITLE_PRESS_TO_START {
@@ -140,4 +145,17 @@ fn boots_through_the_title_into_the_prologue() {
         "Itaru", "Suzuha",
     ];
     assert_eq!(speakers, expected);
+    // A new game reads nothing twice; every line advanced past is read now.
+    assert!(lines.iter().all(|&(_, _, read)| !read));
+    let (last, done) = lines.split_last().unwrap();
+    assert!(done.iter().all(|&(s, l, _)| vm.line_read(s, l)));
+    assert!(!vm.line_read(last.0, last.1));
+    // The prologue takes save points (AutoSave 5, then each line) but saves no slot: its
+    // first automatic save is in the next scene.
+    assert_eq!(vm.flag(vars::SF_SAVEMEMORY), Some(true));
+    assert!(slots.is_empty());
+    assert_eq!(
+        vm.slot(SaveKind::Quick, 0).unwrap().status,
+        SlotStatus::Empty
+    );
 }

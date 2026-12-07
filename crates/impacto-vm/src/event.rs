@@ -5,6 +5,7 @@
 //! choice, the title menu) read the frame's [`Input`].
 
 use crate::decode::Op;
+use crate::save::{SaveKind, StorageRequest};
 use crate::script::ScriptId;
 use crate::text::Text;
 
@@ -127,6 +128,8 @@ pub struct Line<'a> {
     pub script: ScriptId,
     /// String number of the line in its script, which identifies it (read marks, backlog).
     pub line: u16,
+    /// The line was read before (`Game.exe` 0x46A2B0): skipping read text goes past it.
+    pub read: bool,
     /// Character id, which picks the name plate and the lip-sync sprite.
     pub character: i32,
     /// Voice file in `voice.mpk`.
@@ -230,10 +233,20 @@ pub enum VmEvent<'a> {
         cancelable: bool,
     },
     MovieStop,
-    /// A save system request (impacto's `Save` types: 0 save system data, 4 load it,
-    /// 30-31 write the save file...).
-    Save {
-        kind: u8,
+    /// The scripts wait for storage (with [`crate::Vm::set_host_storage`] on): do what the
+    /// request says, then answer with [`crate::Vm::storage_done`].
+    Storage(StorageRequest),
+    /// A slot was written: capture its thumbnail from the screen shown (`Game.exe` 0x44B230,
+    /// 240x135). With `icon`, the game shows its save icon for 150 frames (0x2EE56E4).
+    SlotWritten {
+        kind: SaveKind,
+        slot: u8,
+        icon: bool,
+    },
+    /// A TIP was unlocked and the settings ask to announce it (`Game.exe` 0x451260); its
+    /// name is in the table of [`crate::Vm::tips_table`].
+    TipUnlocked {
+        tip: u16,
     },
     /// A screen of the game interface the presentation layer draws (system menu, save
     /// menu, backlog, phone, tips...): the instruction and its first operand.

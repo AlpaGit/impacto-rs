@@ -5,7 +5,7 @@
 //! Control flow, memory and threads behave as in the game. Graphics, sound and video
 //! instructions only become [`VmEvent`]s; the instructions that wait for the presentation
 //! layer wait for the frame's [`Input`](crate::Input) instead. Instructions whose effect only
-//! matters to a renderer or a save system that does not exist yet are traced and skipped.
+//! matters to a renderer are traced and skipped. The save system's are in `save::ops`.
 
 use crate::decode::{Instruction, Op, Operand};
 use crate::event::{Line, VmEvent, pad};
@@ -347,12 +347,15 @@ impl Vm {
                 let kind = o.byte()? & 0x7F;
                 let page = match kind {
                     0 => {
-                        o.word()?;
+                        let savepoint = o.word()?;
+                        self.mes_set_savepoint(0, savepoint);
                         0
                     }
                     1 => {
-                        o.word()?;
-                        self.eval(id, o.expr()?)?
+                        let savepoint = o.word()?;
+                        let page = self.eval(id, o.expr()?)?;
+                        self.mes_set_savepoint(page, savepoint);
+                        page
                     }
                     _ => self.eval(id, o.expr()?)?,
                 };
@@ -385,9 +388,11 @@ impl Vm {
                 let page = page_index(self.threads[id].words[word::PAGE])?;
                 let script_id = self.script_id_of(id)?;
                 let p = usize::from(page);
+                self.mes_save_point(p);
                 self.globals[vars::SW_LINEID + 2 * p] = i32::from(line);
                 self.globals[vars::SW_SCRIPTID + 2 * p] = script_id.0 as i32;
                 self.pages[p].waiting = true;
+                let read = self.line_read(script_id, line);
                 let script = self.thread_script(id)?;
                 let at = script.string(line).ok_or(Fault::BadString(line))?;
                 let text = Text::new(&script.bytes()[at as usize..]);
@@ -395,11 +400,13 @@ impl Vm {
                     page,
                     script: script_id,
                     line,
+                    read,
                     character,
                     voice,
                     animation,
                     text,
                 }));
+                self.unlock_line_tips(self.threads[id].buffer(), at, ctx)?;
             }
             MesMain => {
                 o.byte()?;
@@ -410,6 +417,7 @@ impl Vm {
                     }
                     self.pages[page].waiting = false;
                     self.set_engine_flag(vars::SF_SHOWWAITICON + page, false);
+                    self.line_done(page);
                 }
             }
             MessWindow => {
@@ -449,9 +457,15 @@ impl Vm {
             // Choices.
             Sel => match o.byte()? {
                 0 => {
-                    o.word()?;
-                    self.eval(id, o.expr()?)?;
+                    let savepoint = o.word()?;
+                    let page = page_index(self.threads[id].words[word::PAGE])?;
+                    let saved = self.sel_save_point(usize::from(page), savepoint);
+                    self.globals[vars::SW_SELECTARG] = self.eval(id, o.expr()?)?;
+                    self.globals[vars::SW_SELECTALPHA] = 0;
                     self.selection.choices.len = 0;
+                    if saved {
+                        return Ok(Flow::Block);
+                    }
                 }
                 kind @ (1 | 2) => {
                     let string = o.string()?;
@@ -463,11 +477,30 @@ impl Vm {
                 }
                 kind => return Err(Fault::Unsupported(kind)),
             },
+            // `Game.exe` 0x47D310. Type 0 fades the choices in by 0x10 a frame, then takes the
+            // quick save "at events"; without it the game steps over the 12 bytes after the
+            // instruction, the system data saves the scripts put there (0x47D727).
             Select => match o.byte()? {
                 0 => {
-                    let mut texts = [Text::new(&[]); MAX_CHOICES];
-                    let n = self.texts(self.selection.choices.as_slice(), &mut texts)?;
-                    (ctx.events)(VmEvent::Choices(&texts[..n]));
+                    let alpha = self.globals[vars::SW_SELECTALPHA];
+                    if alpha == 0 {
+                        let mut texts = [Text::new(&[]); MAX_CHOICES];
+                        let n = self.texts(self.selection.choices.as_slice(), &mut texts)?;
+                        (ctx.events)(VmEvent::Choices(&texts[..n]));
+                    }
+                    if alpha < 0x100 {
+                        self.globals[vars::SW_SELECTALPHA] = alpha + 0x10;
+                        self.set_engine_flag(vars::SF_SELECTFADE, true);
+                        return Ok(Flow::Retry);
+                    }
+                    let page = usize::from(page_index(self.threads[id].words[word::PAGE])?);
+                    // Flag 1213 + page (0x47D68D), which impacto names SF_CHAANIME.
+                    self.set_engine_flag(vars::SF_CHAANIME + page, false);
+                    if !self.choice_save(ctx) {
+                        self.threads[id].set_ip(ins.end + 12);
+                    }
+                    self.set_engine_flag(vars::SF_SELECTFADE, false);
+                    return Ok(Flow::Block);
                 }
                 1 => {
                     let count = self.selection.choices.len as i32;
@@ -476,7 +509,17 @@ impl Vm {
                         _ => return Ok(Flow::Retry),
                     }
                 }
+                // The choices fade out, then the next line takes a save point (0x47D481).
                 2 => {
+                    let alpha = self.globals[vars::SW_SELECTALPHA];
+                    if alpha != 0 {
+                        self.globals[vars::SW_SELECTALPHA] = alpha - 0x10;
+                        self.set_engine_flag(vars::SF_SELECTFADE, true);
+                        return Ok(Flow::Retry);
+                    }
+                    self.set_engine_flag(vars::SF_SELECTFADE, false);
+                    let page = usize::from(page_index(self.threads[id].words[word::PAGE])?);
+                    self.set_engine_flag(vars::SF_LINEDONE0 + page, true);
                     let dest = self.eval(id, o.expr()?)?;
                     self.set_global(dest, self.selection.picked)?;
                 }
@@ -662,6 +705,10 @@ impl Vm {
                 if o.has_more() {
                     self.eval(id, o.expr()?)?;
                 }
+                // `Game.exe` 0x480A94: a new track below 10000 counts as heard.
+                if track <= 9999 && track != self.globals[vars::SW_BGMREQNO] {
+                    self.hear_track(track)?;
+                }
                 self.globals[vars::SW_BGMREQNO] = track;
                 (ctx.events)(VmEvent::Bgm { track, looped });
             }
@@ -764,41 +811,35 @@ impl Vm {
             }
 
             // Saves and system screens.
-            // `Game.exe` 0x4814A0, a table of 82 kinds (0x481860).
-            Save => match o.byte()? {
-                // Nothing on PC (0x4817E4), among them Save(5) and Save(255), the commonest.
-                5
-                | 13..=15
-                | 17
-                | 18
-                | 20..=29
-                | 32..=39
-                | 42..=44
-                | 48
-                | 49
-                | 54..=59
-                | 62..=69
-                | 72..=79
-                | 82.. => {}
-                // Clear the error code (0x4814F2).
-                41 | 47 => self.globals[vars::SW_SAVEERRORCODE] = 0,
-                // Raise flags 1371 and 1372 (0x4815A4, 0x4815B7).
-                45 => self.set_engine_flag(vars::SF_SAVE45, true),
-                46 => self.set_engine_flag(vars::SF_SAVE46, true),
-                kind => {
-                    // The rest drive the game's save system, asynchronous there (state at
-                    // 0x198A394): 0 and 40 write the system data, 40 then raises flag 1370.
-                    if kind == 40 {
-                        self.set_engine_flag(vars::SF_SAVE40, true);
-                    }
-                    // TEMP: answer from real save data once there is one (waits for: the save
-                    // system); until then storage always reports success.
-                    if matches!(kind, 1 | 3 | 4) {
-                        self.globals[vars::SW_SAVEERRORCODE] = 0;
-                    }
-                    (ctx.events)(VmEvent::Save { kind });
+            Save => return self.op_save(&mut o, ctx),
+            AutoSave => return self.op_auto_save(id, &mut o, ins.end, ctx),
+            LoadData => return self.op_load_data(id, &mut o),
+            SetEVflag => self.op_set_ev_flag(id, &mut o)?,
+            SetDic => self.op_set_dic(id, &mut o, ctx)?,
+            SystemDataReset => self.op_system_data_reset(&mut o)?,
+            BGMflag => {
+                let track = self.eval(id, o.expr()?)?;
+                self.hear_track(track)?;
+            }
+            // Type 0 plays two tracks, both heard (0x481FCB).
+            BGMduelPlay => {
+                if o.byte()? == 0 {
+                    let (a, b) = self.eval2(id, &mut o)?;
+                    self.hear_track(a)?;
+                    self.hear_track(b)?;
+                } else {
+                    self.eval_all(id, ins)?;
                 }
-            },
+            }
+            // Type 0 registers the TIPS table; the others drive the TIPS screen.
+            Tips => {
+                let kind = o.byte()?;
+                if kind == 0 {
+                    self.register_tips(id, o.label()?)?;
+                } else {
+                    (ctx.events)(VmEvent::Screen { op: ins.op, kind });
+                }
+            }
             GetSystemStatus => {
                 let kind = self.eval(id, o.expr()?)?;
                 // `Game.exe` 0x482830. Kinds 1 to 4 and 15 tell whether a sound channel is
@@ -826,7 +867,7 @@ impl Vm {
                 }
             }
             SystemMenu | SaveMenu | Option | Album | SoundMenu | MovieMode | ClistInit | Help
-            | Tips | MesRev | LoadData | Phone => {
+            | MesRev | Phone => {
                 let kind = o.byte()?;
                 self.eval_all(id, ins)?;
                 (ctx.events)(VmEvent::Screen { op: ins.op, kind });
@@ -836,10 +877,9 @@ impl Vm {
             // what the scripts do next.
             BGsetLink | BGeffectWave | CharaLayerLoad | CreateSurf | SetMesModeFormat
             | SetNGmoji | SetTextTable | SetRevMes | SysSel | LoadMovie | PlayMovieMemory
-            | SFDpause | VoiceTableLoad | BGMflag | BGMduelPlay | SNDpause | ResetSoundAll
-            | SNDloadStop | SysSeload | AutoSave | SetDic | SetEVflag | SetCutin | SetPlayMode
-            | Presence | SetAchievement | SetPlayer | SignIn | UPLmenuUI | PadAct
-            | SetPadCustom | SystemDataReset | PackFileAddBind | SetX360SysMesPos
+            | SFDpause | VoiceTableLoad | SNDpause | ResetSoundAll | SNDloadStop | SysSeload
+            | SetCutin | SetPlayMode | Presence | SetAchievement | SetPlayer | SignIn
+            | UPLmenuUI | PadAct | SetPadCustom | PackFileAddBind | SetX360SysMesPos
             | GlobalSystemMessage | AchChkTitle | DebugPrint | ScreenChange | ExitGame => {
                 self.eval_all(id, ins)?;
                 tracing::trace!(op = %ins.op, "skipped");

@@ -60,6 +60,13 @@ pub(crate) fn thread_pointer(id: usize) -> i32 {
     (id as u32 | 0x8000_0000) as i32
 }
 
+/// The thread a script's thread pointer names, if any (the game's 0x48C440 on a non-zero
+/// pointer).
+pub(crate) fn thread_index(pointer: i32, threads: usize) -> Option<usize> {
+    let t = (pointer & 0x7FFF_FFFF) as usize;
+    (pointer != 0 && t < threads).then_some(t)
+}
+
 /// The word `index` words after the start of record `thread`, if it is in a record.
 fn record_word(threads: &[Thread], thread: usize, index: i32) -> Option<(usize, usize)> {
     let flat = i64::try_from(thread).ok()? * word::COUNT as i64 + i64::from(index);
@@ -92,7 +99,6 @@ impl Default for MessageInput {
 /// The game's rate words: none (the counter holds), fast forward, default auto speed.
 pub(crate) const NO_RATE: u32 = 0xFFFF_1000;
 const FAST_RATE: u32 = 0x3FFF_0000;
-const DEFAULT_AUTO_SPEED: u32 = 0x300;
 
 /// Thread and group state flags (impacto's `ThreadStateFlag`).
 pub(crate) const TF_DESTROY: u32 = 0x0800_0000;
@@ -174,6 +180,8 @@ pub enum Fault {
     NoFreeThread,
     #[error("more than {MAX_CHOICES} choices or messages")]
     TooManyItems,
+    #[error("{what} {index} does not exist")]
+    OutOfRange { what: &'static str, index: i32 },
     #[error("type {0} is decoded but not implemented: STEINS;GATE 0 on Windows does not run it")]
     Unsupported(u8),
     #[error("operand {0} has an unexpected kind (decoder and VM disagree)")]
@@ -343,8 +351,8 @@ pub struct Vm {
     pub(crate) key_wait: i32,
     /// The frame's message input as the game derives it from the pad.
     pub(crate) message: MessageInput,
-    /// What auto mode takes off a `KeyWait` counter each frame (the game's option, 0x2EE7688).
-    auto_speed: u32,
+    /// The save system, with the settings (auto mode speed...) and the unlocks.
+    pub(crate) saves: Box<crate::save::Saves>,
     pub(crate) switch_value: i32,
     /// State of the C runtime's `rand()`, which the game's `$Rand` calls.
     pub(crate) rng: u32,
@@ -391,7 +399,7 @@ impl Vm {
             loading: None,
             key_wait: 0,
             message: MessageInput::default(),
-            auto_speed: DEFAULT_AUTO_SPEED,
+            saves: Box::default(),
             switch_value: 0,
             rng: seed,
             frame: 0,
@@ -433,9 +441,10 @@ impl Vm {
     }
 
     /// Sets the auto mode speed of the options, in the game's units: 0x300 by default
-    /// (`Game.exe` 0x4527F8), a `KeyWait` of 180 frames then lasting 60.
+    /// (`Game.exe` 0x4527F8), a `KeyWait` of 180 frames then lasting 60. It is part of the
+    /// settings ([`Vm::config`]).
     pub fn set_auto_speed(&mut self, speed: u16) {
-        self.auto_speed = u32::from(speed);
+        self.saves.system.config.set_auto_speed(speed);
     }
 
     /// The game's per-frame message input (`Game.exe` 0x489E10), for the waits that read it:
@@ -450,7 +459,7 @@ impl Vm {
             return m;
         }
         if self.input.auto_mode {
-            m.rate = self.auto_speed;
+            m.rate = u32::from(self.saves.system.config.auto_speed());
         }
         // Fast forward (0x48A3FC) and the advance button or a click (0x48A507) both end
         // waits at once.
@@ -518,6 +527,7 @@ impl Vm {
     {
         self.input = *input;
         self.message = self.message_input();
+        self.tick_play_time();
         self.follow_movie();
         let mut ctx = Ctx { scripts, events };
         let mut len = 0;

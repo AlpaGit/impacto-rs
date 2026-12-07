@@ -16,12 +16,54 @@ pub const SW_TITLECUR: usize = 2139;
 pub const SW_SYSSEL: usize = 2128;
 pub const SW_LINEID: usize = 2345;
 pub const SW_SCRIPTID: usize = 2346;
+/// The answer of the save system's storage requests: 1 while busy, then 0 or an error.
 pub const SW_SAVEERRORCODE: usize = 3333;
 /// Flags `Save(40)`, `Save(45)` and `Save(46)` raise (`Game.exe` 0x48150C, 0x4815A6,
 /// 0x4815B9); our names.
 pub const SF_SAVE40: usize = 1370;
 pub const SF_SAVE45: usize = 1371;
 pub const SF_SAVE46: usize = 1372;
+
+/// Save system words and flags of SG0 (`Game.exe` 0x479920 to 0x47A730, 0x485BC0), our
+/// names. The chapter a save is named after; 0xFFFF while no save is possible.
+pub const SW_CHAPTER: usize = 4300;
+/// Seconds played in this save, shown by the save screens.
+pub const SW_PLAYTIME: usize = 4304;
+/// Seconds played in the whole game (system data) and in this session (0x48A9EB).
+pub const SW_TOTALPLAYTIME: usize = 2001;
+pub const SW_SESSIONTIME: usize = 2187;
+/// Lines of the story scripts read at least once (0x46A28A).
+pub const SW_READLINES: usize = 2003;
+/// The scene's main thread, whose position the saves keep (0x4799E3).
+pub const SW_MAINTHREAD: usize = 3304;
+/// What wrote the slot loaded last ([`crate::save::SlotInfo::origin`]); an automatic save
+/// of the same kind is skipped once, then it is cleared.
+pub const SW_SAVEORIGIN: usize = 2112;
+/// The slot the save screen picked: number and kind (1 normal, 2 quick).
+pub const SW_SAVEMENUSLOT: usize = 3723;
+pub const SW_SAVEMENUKIND: usize = 3724;
+/// The TIP `SetDic` unlocked last (0x486090).
+pub const SW_TIPID: usize = 2316;
+/// Per page, 10 words apart: bit 2 of the first keeps `Mes` from taking save points.
+pub const SW_MESWINDOWCONF0: usize = 4362;
+/// Opacity of the choices, 0 to 0x100 by 0x10 a frame (`Select`, 0x47D678).
+pub const SW_SELECTALPHA: usize = 2108;
+/// The value `Sel(0)` passes to the choice menu (0x47D27F).
+pub const SW_SELECTARG: usize = 2132;
+/// A save point was reached (`Mes`, `Sel`, `AutoSave`).
+pub const SF_SAVEPOINT: usize = 1206;
+/// The working copy holds a save point to quick save; the quick save clears it.
+pub const SF_SAVEMEMORY: usize = 1285;
+/// No quick save: the system menu refuses it, automatic saves are off.
+pub const SF_NOQUICKSAVE: usize = 1282;
+/// The save icon of storage requests, cleared when the host answers (0x4817D7).
+pub const SF_SAVING: usize = 1226;
+/// Set while the choices fade (0x47D49F).
+pub const SF_SELECTFADE: usize = 1286;
+/// Per page: its line ended (`MesMain`, `Select(2)`), so the next `Mes` takes a save point.
+pub const SF_LINEDONE0: usize = 1905;
+/// Per page: skip the next save point (`Mes`, `Sel`) and keep `MesSetID`'s.
+pub const SF_NOSAVEPOINT0: usize = 1288;
 /// Bit 0: the game's messages may advance; bit 2: a menu is up (scripts set it).
 pub const SW_GAMESTATE: usize = 2113;
 /// The global system message shown, 0xFF for none (`Game.exe` 0x47F3EB); impacto calls it

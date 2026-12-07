@@ -650,8 +650,9 @@ fn operands(r: &mut Reader, op: Op) -> Result<()> {
             }
             Ok(())
         }
+        // `Game.exe` 0x485F90: only type 0 has operands (impacto: also type 10).
         LoadData => {
-            if matches!(r.byte()?, 0 | 10) {
+            if r.byte()? == 0 {
                 r.exprs(2)?;
             }
             Ok(())

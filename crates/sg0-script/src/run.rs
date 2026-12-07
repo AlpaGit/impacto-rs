@@ -32,6 +32,7 @@ pub fn run(usrdir: &Path, options: &Options) -> Result<()> {
         next: Input::default(),
         text: String::new(),
         lines: 0,
+        saves: 0,
         error: None,
     };
     let mut input = Input::default();
@@ -62,7 +63,12 @@ pub fn run(usrdir: &Path, options: &Options) -> Result<()> {
         }
         input = player.next;
     }
-    tracing::info!(frames = vm.frame_count(), lines = player.lines, "stopped");
+    tracing::info!(
+        frames = vm.frame_count(),
+        lines = player.lines,
+        saves = player.saves,
+        "stopped"
+    );
     Ok(())
 }
 
@@ -74,6 +80,8 @@ struct Player<W> {
     /// Reused for every line: one allocation for the whole run.
     text: String,
     lines: usize,
+    /// Slots written by the automatic and quick saves.
+    saves: usize,
     /// First error met in the event callback, which cannot return one.
     error: Option<anyhow::Error>,
 }
@@ -101,6 +109,7 @@ impl<W: Write> Player<W> {
                 self.lines += 1;
                 self.next.advance = true;
             }
+            VmEvent::SlotWritten { .. } => self.saves += 1,
             VmEvent::Choices(choices) => {
                 write_items(&mut self.out, "choice", choices)?;
                 self.next.answer = Some(0);
