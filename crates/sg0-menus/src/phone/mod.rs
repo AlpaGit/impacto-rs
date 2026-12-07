@@ -16,9 +16,11 @@ pub mod contacts;
 pub mod home;
 pub mod rine;
 pub mod settings;
+pub mod special;
 
 pub use settings::PhoneSound;
 
+use crate::Language;
 use crate::draw::{Alpha, DrawCmd, DrawList, HitRect, Rect, Surface};
 use crate::input::MenuInput;
 use crate::script::ScriptVars;
@@ -47,10 +49,14 @@ pub(crate) mod sw {
     pub const CALLEE: usize = 6609;
     /// The handset: 0 red, 1 WOXIA.
     pub const HANDSET: usize = 6611;
+    /// The caller of an incoming call, in the contacts table.
+    pub const CALLER: usize = 6613;
+    /// The incoming call's answer.
     pub const SPECIAL: usize = 6614;
     pub const LOGO_TICK: usize = 6643;
     pub const LOGO_FRAME: usize = 6644;
-    pub const CALL_C: usize = 6645;
+    /// The answer chosen on Amadeus's call.
+    pub const AMADEUS_ANSWER: usize = 6645;
     /// A conversation waits for a reply (`Phone(10)`).
     pub const CONVERSATION: usize = 6656;
     pub const CAPTURE_A: usize = 6660;
@@ -72,6 +78,10 @@ const SF_NEW_MESSAGE: usize = 2741;
 const SF_HOME_A: usize = 2740;
 const SF_HOME_B: usize = 2743;
 const SF_HOME_C: usize = 2749;
+/// The script holds a call: cancel and the close keys do nothing.
+const SF_HELD: usize = 2747;
+/// Hit layer of the dialogs' answers.
+const LAYER_DIALOG: u8 = 0x19;
 /// Hit layer of the handset, which keeps clicks from the scene behind.
 const LAYER_BODY: u8 = 0x14;
 /// Frames of the red phone turning in (`Game.exe` 0x5CB668): sheet `phone3` source x, y
@@ -112,10 +122,16 @@ pub struct PhoneScreen {
     /// The RINE messages measured so far, as the VM holds them.
     laid: Vec<rine::Laid>,
     settings: settings::Settings,
+    /// The incoming call's answers move 32 pixels left in Chinese (`Game.exe` 0x198A374).
+    shift: i32,
 }
 
-impl Default for PhoneScreen {
-    fn default() -> Self {
+impl PhoneScreen {
+    pub fn new(language: Language) -> Self {
+        let chinese = matches!(
+            language,
+            Language::SimplifiedChinese | Language::TraditionalChinese
+        );
         Self {
             offset: [0.0; 2],
             alpha: 256,
@@ -123,11 +139,10 @@ impl Default for PhoneScreen {
             // Built once, as long as the VM's message array.
             laid: Vec::with_capacity(impacto_vm::phone::MAX_MESSAGES),
             settings: settings::Settings::default(),
+            shift: if chinese { -32 } else { 0 },
         }
     }
-}
 
-impl PhoneScreen {
     /// `Phone(1)`'s part on this side (`Game.exe` 0x4705D0): the handset back in place.
     pub fn reset(&mut self) {
         self.offset = [0.0; 2];
@@ -158,7 +173,10 @@ impl PhoneScreen {
     ) {
         let tables = &phone.tables;
         match vars.work(sw::MODE) {
-            1 if !special_home(vars) => home::update(self, vars, &phone.tables, input, hits),
+            1 if vars.flag(SF_HOME_A) => special::update_call(vars, input, hits),
+            1 if vars.flag(SF_HOME_C) => special::update_question(vars, input, hits),
+            1 if vars.flag(SF_HOME_B) => special::update_amadeus(vars, input),
+            1 => home::update(self, vars, &phone.tables, input, hits),
             9 => contacts::update(self, vars, &phone.tables, input, hits),
             10 => contacts::update_call(self, vars, input, hits),
             7 => rine::update_view(vars, input, true),
@@ -248,8 +266,26 @@ impl PhoneScreen {
         }
         let mode = vars.work(sw::MODE);
         let tables = &phone.tables;
+        let shift = self.shift;
         match mode {
-            1 if !special_home(vars) => home::draw(vars, tables, [x, y], a, out),
+            // Only the glass.
+            0 => {
+                draw_glass([x, y], a, out);
+                return;
+            }
+            1 if vars.flag(SF_HOME_A) => {
+                special::draw_call(vars, tables, strings, shift, [x, y], a, out);
+            }
+            1 if vars.flag(SF_HOME_C) => {
+                special::draw_question(vars, tables, strings, [x, y], a, out);
+            }
+            1 if vars.flag(SF_HOME_B) => {
+                special::draw_amadeus(vars, tables, strings, [x, y], a, out);
+            }
+            1 => home::draw(vars, tables, [x, y], a, out),
+            13 => special::draw_call(vars, tables, strings, shift, [x, y], a, out),
+            17 => special::draw_amadeus(vars, tables, strings, [x, y], a, out),
+            18 => special::draw_question(vars, tables, strings, [x, y], a, out),
             9 => contacts::draw(self, vars, tables, strings, [x, y], a, out),
             10 => contacts::draw_call(self, vars, tables, strings, [x, y], a, out),
             7 => rine::draw(self, vars, phone, strings, [x, y], a, out),
@@ -339,6 +375,12 @@ fn close_keys(vars: &mut impl ScriptVars, input: &mut MenuInput) -> bool {
     true
 }
 
+/// Asks the script to put the phone away.
+fn put_away(vars: &mut impl ScriptVars) {
+    vars.set_flag(SF_CLOSE_KEEP, true);
+    vars.set_flag(SF_CLOSE, true);
+}
+
 /// Puts the phone away for the script to act on `request` (`$W[6608]`): 1 calls a contact,
 /// 3 opens RINE in the script, 4 Amadeus in the script, 5 calls Amadeus.
 fn leave(vars: &mut impl ScriptVars, request: i32) {
@@ -392,13 +434,13 @@ fn reset_special(vars: &mut impl ScriptVars) {
         vars.set_work(sw::LOGO_FRAME, 0x25);
         vars.set_work(sw::SPECIAL, 0);
         if vars.flag(2745) {
-            vars.set_work(sw::CALL_C, 0xFF);
+            vars.set_work(sw::AMADEUS_ANSWER, 0xFF);
         }
     }
     if vars.flag(SF_HOME_C) {
         vars.set_work(sw::LOGO_TICK, 0);
         vars.set_work(sw::LOGO_FRAME, 0x25);
-        vars.set_work(sw::CALL_C, 0xFF);
+        vars.set_work(sw::AMADEUS_ANSWER, 0xFF);
     }
 }
 

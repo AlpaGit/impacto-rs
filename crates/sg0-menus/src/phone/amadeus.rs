@@ -1,15 +1,15 @@
 //! Amadeus, the third home app (`Game.exe` mode 19: update 0x470E10, draw 0x46C530): its
 //! logo plays once, then accept calls Amadeus.
 
-use super::{close_keys, leave, phone_text, sw};
+use super::{SF_HELD, close_keys, leave, phone_text, sw};
 use crate::draw::{Alpha, DrawList, Rect, Surface};
 use crate::input::{ACCEPT, CANCEL, MenuInput};
 use crate::script::ScriptVars;
 use crate::text::{self, Font, Strings, Wrap};
 use impacto_vm::phone::PhoneTables;
 
-/// The script holds the call: neither cancel nor the close keys leave.
-const SF_HELD: usize = 2747;
+/// The colour of Amadeus's lines.
+pub(super) const GOLD: u32 = 0xDC_C95A;
 /// The line under the logo.
 const PROMPT: u16 = 0x1B;
 /// The logo's frames (`phone`, seven 246-pixel cells a row from x 1356), each held two
@@ -46,7 +46,7 @@ pub(super) fn draw(
     draw_logo(vars, [x, y], a, out);
     let (lx, ly) = (x as i32, y as i32);
     let prompt = phone_text(tables, PROMPT);
-    for (d, color) in [(1, 0), (0, 0xDC_C95A)] {
+    for (d, color) in [(1, 0), (0, GOLD)] {
         let run = Wrap {
             x: (lx * 2 + 0xB10) / 3 + d,
             y: (ly * 2 + 0x3E4) / 3 + d,

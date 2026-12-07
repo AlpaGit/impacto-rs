@@ -510,6 +510,7 @@ pub(super) fn draw_ringtone(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Language;
     use crate::script::testing::Vars;
 
     fn key(pressed: u32, repeated: u32) -> MenuInput {
@@ -527,7 +528,7 @@ mod tests {
             table5: vec![[0, 0, 0], [1, 900, 1], [2, 0, 2]],
             ..PhoneTables::default()
         };
-        let mut screen = PhoneScreen::default();
+        let mut screen = PhoneScreen::new(Language::English);
         let mut vars = Vars::new();
         vars.set_work(sw::MODE, 3);
         update(

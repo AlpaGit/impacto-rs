@@ -494,7 +494,7 @@ fn main() -> Result<()> {
         });
         at += 9;
     }
-    let mut screen = PhoneScreen::default();
+    let mut screen = PhoneScreen::new(sg0_menus::Language::English);
     for (handset, slide, name) in [
         (1, 15, "phone-woxia-sliding"),
         (1, 29, "phone-woxia-home"),
@@ -682,6 +682,26 @@ fn main() -> Result<()> {
         frame(&mut vars, &mut screen, &mut list);
     }
     shots.save("phone-amadeus", &list)?;
+
+    // The screens in place of the home screen: a call from contact 1 with both answers,
+    // Amadeus calling with two answers, then asking a question.
+    vars.set_work(6602, 1);
+    vars.set_work(6613, 1);
+    vars.set_work(6614, 0);
+    vars.set_flag(2740, true);
+    vars.set_flag(2744, true);
+    frame(&mut vars, &mut screen, &mut list);
+    shots.save("phone-incoming", &list)?;
+    vars.set_flag(2740, false);
+    vars.set_flag(2743, true);
+    vars.set_flag(2745, true);
+    vars.set_work(6645, 1);
+    frame(&mut vars, &mut screen, &mut list);
+    shots.save("phone-amadeus-calls", &list)?;
+    vars.set_flag(2749, true);
+    vars.set_work(6606, 0);
+    frame(&mut vars, &mut screen, &mut list);
+    shots.save("phone-amadeus-question", &list)?;
     Ok(())
 }
 

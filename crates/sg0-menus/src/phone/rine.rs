@@ -537,6 +537,7 @@ impl Drawn<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Language;
     use crate::script::testing::Vars;
     use crate::text::testing::Glyphs;
     use impacto_vm::phone::Member;
@@ -556,7 +557,7 @@ mod tests {
     fn new_messages_grow_the_scroll_and_the_list_follows_them() {
         let mut phone = Phone::default();
         let strings = Glyphs::of(&[]);
-        let mut screen = PhoneScreen::default();
+        let mut screen = PhoneScreen::new(Language::English);
         let mut vars = Vars::new();
         vars.set_flag(SF_FOLLOW, true);
         phone.state.messages.extend((0..20).map(|_| gap(9)));

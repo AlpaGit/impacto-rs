@@ -2,7 +2,7 @@
 //! confirmation over them (mode 10: update 0x470C50, draw 0x46C430 with the phone's dialog
 //! box 0x473090).
 
-use super::{PHONE_B, PhoneScreen, close_keys, label, phone_text, sw};
+use super::{LAYER_DIALOG, PHONE_B, PhoneScreen, close_keys, label, phone_text, sw};
 use crate::draw::{Alpha, DrawCmd, DrawList, HitRect, Rect, Surface};
 use crate::input::{ACCEPT, CANCEL, LEFT, MenuInput, RIGHT};
 use crate::script::ScriptVars;
@@ -11,7 +11,6 @@ use impacto_vm::pad;
 use impacto_vm::phone::PhoneTables;
 
 const LAYER_ROWS: u8 = 0x16;
-const LAYER_DIALOG: u8 = 0x19;
 const ROW_HEIGHT: f32 = 66.0;
 /// Strings of the phone script (`_phone.scx`, from its base word): the contacts' title, the
 /// call question and its two answers.

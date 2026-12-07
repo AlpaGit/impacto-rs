@@ -81,15 +81,13 @@ pub(super) fn update(
         if cursor & NONE == 0 {
             vars.set_work(sw::HOME, cursor | NONE);
         } else {
-            vars.set_flag(super::SF_CLOSE_KEEP, true);
-            vars.set_flag(super::SF_CLOSE, true);
+            super::put_away(vars);
         }
         return;
     }
     if input.right_click {
         vars.set_work(sw::HOME, vars.work(sw::HOME) | NONE);
-        vars.set_flag(super::SF_CLOSE_KEEP, true);
-        vars.set_flag(super::SF_CLOSE, true);
+        super::put_away(vars);
     }
     if input.click {
         let Some(i) = hovered else { return };
@@ -228,6 +226,7 @@ fn draw_icons(vars: &impl ScriptVars, [x, y]: [f32; 2], a: i32, out: &mut DrawLi
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Language;
     use crate::script::testing::Vars;
 
     fn press(bits: u32) -> MenuInput {
@@ -241,7 +240,13 @@ mod tests {
     fn step(vars: &mut Vars, input: MenuInput) {
         let mut input = input;
         let tables = PhoneTables::default();
-        update(&mut PhoneScreen::default(), vars, &tables, &mut input, &[]);
+        update(
+            &mut PhoneScreen::new(Language::English),
+            vars,
+            &tables,
+            &mut input,
+            &[],
+        );
     }
 
     #[test]

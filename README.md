@@ -141,7 +141,7 @@ sg0 verify  <USRDIR>                           # décompresse tout et vérifie l
    Menus (`sg0-menus`) : écran titre, menu système, boîtes de message, sauvegarde,
    chargement, options, historique, TIPS, liste des fins et bonus (galerie CG, musiques,
    vidéos) faits ;
-   téléphone en cours (combinés, accueil, contacts, messages RINE, options : fonds d'écran et sonneries, Amadeus). Branchés dans `sg0-app` (le jeu démarre sur le
+   téléphone en cours (combinés, accueil, contacts, messages RINE, options : fonds d'écran et sonneries, Amadeus, appels entrants). Branchés dans `sg0-app` (le jeu démarre sur le
    vrai écran titre, au clavier, à la souris ou au doigt) : écran titre ; les autres suivent un
    par un. `cargo run --release -p sg0-menus
    --example shots -- <USRDIR> <dossier>` les dessine en PNG sans fenêtre.
