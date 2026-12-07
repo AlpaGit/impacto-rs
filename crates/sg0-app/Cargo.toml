@@ -1,0 +1,56 @@
+[package]
+name = "sg0-app"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+# wgpu 31 needs 1.87; let chains need 1.88.
+rust-version = "1.88"
+description = "STEINS;GATE 0 on PC, Android and the web: windowing, input and 2D rendering"
+
+# The library is the engine core plus the Android and web entry points. Android and the web
+# load it as a `cdylib`, which their build scripts ask for with `cargo rustc --crate-type
+# cdylib`: declaring it here would link a useless DLL on every PC build.
+[lib]
+name = "sg0_app"
+
+[[bin]]
+name = "sg0-app"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+bytemuck = { version = "1.25", features = ["derive"] }
+font8x8 = { version = "0.3", default-features = false }
+impacto-io = { path = "../impacto-io" }
+png = "0.18"
+tracing = "0.1"
+wgpu = { version = "31", default-features = false, features = ["std", "wgsl"] }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+pollster = "1"
+
+[target.'cfg(not(any(target_os = "android", target_arch = "wasm32")))'.dependencies]
+tracing-subscriber = { version = "0.3", default-features = false, features = ["ansi", "fmt", "std", "tracing-log"] }
+wgpu = { version = "31", default-features = false, features = ["dx12", "metal", "vulkan"] }
+winit = { version = "0.30", default-features = false, features = ["rwh_06", "x11", "wayland", "wayland-dlopen"] }
+
+[target.'cfg(target_os = "android")'.dependencies]
+# 0.6.1 moved to jni 0.22, which aborts in its own startup code under the emulator's ARM
+# translation (find_class: "Expected an exception after ExceptionCheck"); 0.6.0 uses jni 0.21.
+android-activity = "=0.6.0"
+android_logger = { version = "0.15", default-features = false }
+log = "0.4"
+# Without a subscriber, tracing events are forwarded to `log`, hence to logcat.
+tracing = { version = "0.1", features = ["log"] }
+wgpu = { version = "31", default-features = false, features = ["vulkan"] }
+winit = { version = "0.30", default-features = false, features = ["rwh_06", "android-native-activity"] }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+console_log = "1"
+js-sys = "0.3"
+log = "0.4"
+tracing = { version = "0.1", features = ["log"] }
+wasm-bindgen = "=0.2.130"
+wasm-bindgen-futures = "0.4"
+web-sys = { version = "0.3", features = ["Blob", "DedicatedWorkerGlobalScope", "FileReaderSync", "OffscreenCanvas", "console"] }
+wgpu = { version = "31", default-features = false, features = ["webgpu", "webgl"] }

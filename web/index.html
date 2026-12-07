@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>STEINS;GATE 0</title>
+<link rel="icon" href="data:,">
+<style>
+  html, body { margin: 0; height: 100%; background: #000; color: #ddd; font: 16px system-ui, sans-serif; }
+  canvas { display: block; width: 100vw; height: 100vh; touch-action: none; }
+  #intro {
+    position: fixed; inset: 0; margin: auto; width: min(36rem, 90vw); height: fit-content;
+    padding: 1.5rem; background: #111; border: 1px solid #333; border-radius: 8px;
+  }
+  #intro p { line-height: 1.5; }
+  #status { margin-top: 1rem; color: #f88; white-space: pre-wrap; }
+  body[data-state="ready"] #intro { display: none; }
+</style>
+</head>
+<body>
+<canvas id="screen"></canvas>
+<div id="intro">
+  <h1>STEINS;GATE 0</h1>
+  <p>Choisissez le dossier <code>USRDIR</code> de votre copie Steam du jeu
+     (<code>steamapps/common/STEINS;GATE 0/USRDIR</code>).</p>
+  <p>Les fichiers restent dans votre navigateur : ils sont lus sur place, par morceaux,
+     et rien n'est envoyé nulle part.</p>
+  <input id="usrdir" type="file" webkitdirectory>
+  <div id="status"></div>
+</div>
+<script type="module" src="main.js"></script>
+</body>
+</html>

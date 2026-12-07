@@ -1,0 +1,34 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- A NativeActivity without Java code: android-activity runs `android_main` from libsg0_app.so. -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="org.impacto.sg0">
+
+    <!-- wgpu's Android backend is Vulkan. -->
+    <uses-feature
+        android:name="android.hardware.vulkan.version"
+        android:version="0x401000"
+        android:required="true" />
+
+    <!-- extractNativeLibs="false": the library stays stored (uncompressed, 16 KiB-aligned) in
+         the APK and is mapped from there, instead of being copied out at install. -->
+    <application
+        android:label="STEINS;GATE 0"
+        android:hasCode="false"
+        android:extractNativeLibs="false"
+        android:appCategory="game">
+        <activity
+            android:name="android.app.NativeActivity"
+            android:exported="true"
+            android:screenOrientation="sensorLandscape"
+            android:theme="@android:style/Theme.NoTitleBar.Fullscreen"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboard|keyboardHidden|navigation|uiMode|density">
+            <meta-data
+                android:name="android.app.lib_name"
+                android:value="sg0_app" />
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+    </application>
+</manifest>
