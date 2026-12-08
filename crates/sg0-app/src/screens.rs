@@ -9,6 +9,7 @@ use std::cell::RefCell;
 
 use impacto_vm::save::{SaveKind as VmKind, SlotStatus as VmStatus};
 use impacto_vm::{Native, NativeCall, NativeHost, Op, Vm};
+use sg0_menus::options::{Config, OptionsMenu};
 use sg0_menus::save::{SaveData, SaveKind, SaveMenu, SaveMode, SlotInfo, SlotStatus};
 use sg0_menus::script::{SW_SCREENCT, SW_SYSMENUCT, SW_SYSMENUSHOW, SW_TITLEMODE};
 use sg0_menus::sysmenu::{SaveState, SystemMenu};
@@ -16,6 +17,8 @@ use sg0_menus::sysmes::{Step, SysMes, SysMesOp};
 use sg0_menus::text::{StrRef, Strings};
 use sg0_menus::title::TitleMenu;
 use sg0_menus::{DrawList, GameRand, MenuInput, ScriptVars};
+
+use crate::scene::{Display, HostRequest};
 
 /// The title screen is up (`Game.exe` 0x4579E0 draws it rather than the system menu); our
 /// name.
@@ -41,6 +44,14 @@ pub struct Screens {
     system: SystemMenu,
     sysmes: SysMes,
     save: SaveMenu,
+    options: OptionsMenu,
+    /// The settings while the options screen is open; written back to the VM after each
+    /// step.
+    config: Config,
+    /// What the display is now, which the options start from.
+    display: Display,
+    /// The display the options asked for, for the platform.
+    request: Option<HostRequest>,
     /// The system menu was drawn this frame: it shows the frame under it in its monitor.
     shows_scene: bool,
     /// This frame's input for the menus; the steps clear what they act on.
@@ -62,6 +73,13 @@ impl Default for Screens {
             system: SystemMenu::default(),
             sysmes: SysMes::default(),
             save: SaveMenu::default(),
+            options: OptionsMenu::default(),
+            config: Config::default(),
+            display: Display {
+                full_screen: false,
+                resolution: 1,
+            },
+            request: None,
             shows_scene: false,
             input: MenuInput::default(),
             menus: DrawList::with_capacity(LIST_CAPACITY),
@@ -77,6 +95,16 @@ impl Screens {
     /// The input the next frame's steps read.
     pub fn set_input(&mut self, input: MenuInput) {
         self.input = input;
+    }
+
+    /// What the display is now.
+    pub fn set_display(&mut self, display: Display) {
+        self.display = display;
+    }
+
+    /// The display the options asked for since the last call.
+    pub fn take_request(&mut self) -> Option<HostRequest> {
+        self.request.take()
     }
 
     /// Draws the menus of this frame from the scripts' state (`Game.exe` 0x4579E0, run by
@@ -122,8 +150,9 @@ impl Screens {
         };
         match read_word(vm, SW_SCREEN) {
             0 | 3 | 4 => self.save.draw(&vars, &saves, &Texts(vm), &mut self.menus),
-            // TEMP: the backlog (1), TIPS (2), options (5), the clear list (7) and the
-            // extras (9 to 12) (waits for: each of those screens wired in, in turn)
+            5 => self.options.draw(&vars, &self.config, &mut self.menus),
+            // TEMP: the backlog (1), TIPS (2), the clear list (7) and the extras (9 to 12)
+            // (waits for: each of those screens wired in, in turn)
             _ => {}
         }
     }
@@ -160,7 +189,7 @@ impl NativeHost for Screens {
         // TEMP: the other screens (waits for: each one wired in, in turn)
         matches!(
             op,
-            Op::TitleMenuNew | Op::SystemMenu | Op::SystemMes | Op::SaveMenu
+            Op::TitleMenuNew | Op::SystemMenu | Op::SystemMes | Op::SaveMenu | Op::Option
         )
     }
 
@@ -174,6 +203,9 @@ impl NativeHost for Screens {
             menus,
             message_box,
             save,
+            options,
+            config,
+            display,
             writes,
             locks,
             ..
@@ -225,9 +257,45 @@ impl NativeHost for Screens {
                 save.update(&mut vars, &mut saves, input, menus.hits());
                 Native::Done
             }
-            // `Game.exe` 0x482DA0, 0x457B40 and 0x485F10 do nothing for the other types.
+            // `Game.exe` 0x4858C0.
+            (Op::Option, 0) => {
+                *config = Config::from_bytes(vm.config());
+                config.full_screen_applied = i32::from(display.full_screen);
+                config.resolution_applied = i32::from(display.resolution);
+                options.init(&mut vars, config);
+                Native::Done
+            }
+            (Op::Option, 1) => {
+                options.update(&mut vars, config, input, menus.hits());
+                Native::Done
+            }
+            (Op::Option, 2 | 3) => {
+                OptionsMenu::apply_voice_volume(config);
+                Native::Done
+            }
+            (Op::Option, 4) => {
+                options.reset_page(config);
+                Native::Done
+            }
+            // `Game.exe` 0x482DA0, 0x457B40, 0x485F10 and 0x4858C0 do nothing for the
+            // other types.
             _ => Native::Done,
         };
+        if call.op == Op::Option {
+            // The settings live in the VM's system data, which the scripts save on leaving,
+            // and which the sound and the text read every frame.
+            let mut bytes = *vm.config();
+            self.config.write_bytes(&mut bytes);
+            vm.set_config(bytes);
+            let applied = Display {
+                full_screen: self.config.full_screen_applied != 0,
+                resolution: u8::try_from(self.config.resolution_applied.clamp(0, 2)).unwrap_or(1),
+            };
+            if applied != self.display {
+                self.display = applied;
+                self.request = Some(HostRequest::Display(applied));
+            }
+        }
         for lock in self.locks.drain(..) {
             vm.set_slot_locked(vm_kind(lock.kind), lock.slot, lock.locked);
         }

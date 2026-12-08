@@ -132,6 +132,9 @@ addEventListener('keydown', (event) => {
 });
 addEventListener('keyup', (event) => key(event, false));
 addEventListener('blur', () => worker.postMessage({ type: 'blur' }));
+document.addEventListener('fullscreenchange', () => {
+  worker.postMessage({ type: 'fullscreen', on: Boolean(document.fullscreenElement) });
+});
 new ResizeObserver(() => {
   if (started) worker.postMessage({ type: 'resize', ...pixelSize() });
 }).observe(canvas);
@@ -143,11 +146,13 @@ worker.addEventListener('message', ({ data }) => {
       worker.terminate();
       document.body.dataset.state = 'exited';
       status.textContent = 'Partie quittée. Rechargez la page pour rejouer.';
-    } else if (data.request === 'fullscreen') {
-      const done = document.fullscreenElement
-        ? document.exitFullscreen()
-        : document.documentElement.requestFullscreen();
-      done.catch((error) => console.warn('full screen:', error));
+    } else if (data.request.startsWith('fullscreen')) {
+      const on = data.request === 'fullscreen' ? !document.fullscreenElement
+        : data.request === 'fullscreen-on';
+      if (on !== Boolean(document.fullscreenElement)) {
+        const done = on ? document.documentElement.requestFullscreen() : document.exitFullscreen();
+        done.catch((error) => console.warn('full screen:', error));
+      }
     }
     return;
   }

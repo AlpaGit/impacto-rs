@@ -22,7 +22,7 @@ use crate::assets::range::{RangeRead, RangeSource};
 use crate::assets::{Archive, EntryInfo, FileId, Loaded, Loader, Request, RgbaImage, Source};
 use crate::controls::Button;
 use crate::render;
-use crate::scene::HostRequest;
+use crate::scene::{Display, HostRequest};
 
 use super::idb_store::IdbStore;
 
@@ -179,12 +179,26 @@ impl WebApp {
         }
     }
 
-    /// What the scripts asked of the page since the last call: "exit" or "fullscreen".
+    /// The page went in or out of full screen.
+    #[wasm_bindgen(js_name = setFullScreen)]
+    pub fn set_full_screen(&mut self, full_screen: bool) {
+        // The page has no window size of its own: the options show the largest.
+        self.app.set_display(Display {
+            full_screen,
+            resolution: 2,
+        });
+    }
+
+    /// What the scripts asked of the page since the last call: "exit", "fullscreen",
+    /// "fullscreen-on" or "fullscreen-off".
     #[wasm_bindgen(js_name = takeRequest)]
     pub fn take_request(&mut self) -> Option<String> {
         let request = match self.app.take_request()? {
             HostRequest::Exit => "exit",
             HostRequest::ToggleFullScreen => "fullscreen",
+            // The page has no window size; only full screen applies.
+            HostRequest::Display(display) if display.full_screen => "fullscreen-on",
+            HostRequest::Display(_) => "fullscreen-off",
         };
         Some(request.to_owned())
     }

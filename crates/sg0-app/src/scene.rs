@@ -778,6 +778,16 @@ pub enum HostRequest {
     Exit,
     /// `ScreenChange` (0x483200): swap full screen and window.
     ToggleFullScreen,
+    /// The options' display settings took effect (0x454BF2, then 0x4906F0 resizes).
+    Display(Display),
+}
+
+/// Full screen or a window, and the window's size: the options' display settings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Display {
+    pub full_screen: bool,
+    /// 0 1024x576, 1 1280x720, 2 1920x1080, as the options number them.
+    pub resolution: u8,
 }
 
 /// Draw types of the threads (`Game.exe` 0x48BE50): the message window, the scene's

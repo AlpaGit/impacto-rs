@@ -87,6 +87,9 @@ self.addEventListener('message', async ({ data }) => {
     case 'blur':
       app?.releaseAll();
       break;
+    case 'fullscreen':
+      app?.setFullScreen(data.on);
+      break;
     case 'audio':
       // The page's AudioWorklet asks for sound through this port; silence until the engine
       // runs, so that its count of frames asked for stays right.

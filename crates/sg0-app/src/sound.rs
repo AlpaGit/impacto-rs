@@ -8,6 +8,7 @@
 
 use std::sync::Arc;
 
+use impacto_vm::save::config;
 use impacto_vm::{Vm, VmEvent, vars};
 use sg0_audio::{Channel, ConfigVolumes, Controller, Levels, LipSyncTable, ScriptVolumes};
 
@@ -69,7 +70,13 @@ pub struct Sound {
     table: Option<LipSyncTable>,
     /// The request each slot of [`Wait::slot`] waits for, with its file.
     waiting: [Option<(Wait, u32)>; 7],
+    /// The character speaking on each voice channel, then on the backlog's; [`NO_SPEAKER`]
+    /// before any line.
+    speakers: [i32; 4],
 }
+
+/// A voice channel nobody spoke on (`Game.exe` 0x487A50 leaves it silent).
+const NO_SPEAKER: i32 = 0x20;
 
 impl Sound {
     pub fn new(controller: Controller) -> Self {
@@ -77,6 +84,7 @@ impl Sound {
             controller,
             table: None,
             waiting: [None; 7],
+            speakers: [NO_SPEAKER; 4],
         }
     }
 
@@ -150,6 +158,7 @@ impl Sound {
             // The voice of a line plays on the voice channel of its page.
             VmEvent::Line(line) => {
                 if let (Some(file), true) = (line.voice, line.page < 3) {
+                    self.speakers[usize::from(line.page)] = line.character;
                     let wait = Wait::Voice {
                         n: line.page,
                         looped: false,
@@ -228,17 +237,44 @@ impl Sound {
     pub fn follow(&mut self, vm: &Vm) {
         // Every index here is a constant below `vars::GLOBALS`, so the reads always answer.
         let volume = |i: usize| vm.global(i).unwrap_or(100).clamp(0, 100) as u8;
+        // The player's settings, read live as `Game.exe` 0x487A50 reads their globals.
+        let bytes = &vm.config().0;
+        let [v, o] = [config::VOLUMES, config::OPTIONS];
+        let state = vm.global(vars::SW_GAMESTATE).unwrap_or(0);
+        // A speaker's own volume, through the scripts' map of characters to settings
+        // ($W[2068 + character]), 0 while their voice is off in the game.
+        let speaker = |character: i32| {
+            if character == NO_SPEAKER {
+                return 0;
+            }
+            let entry = vm.global(vars::SW_VOICEMAP + character.clamp(0, 31) as usize);
+            let Some(entry) = entry
+                .and_then(|e| usize::try_from(e).ok())
+                .filter(|&e| e < 33)
+            else {
+                return 0;
+            };
+            let on = bytes[config::VOICE_ON + entry] != 0;
+            if state != 0 && !on {
+                0
+            } else {
+                bytes[config::VOICE_VOLUME + entry]
+            }
+        };
         let levels = Levels {
-            // TEMP: the player's volumes and each character's voice volume from the config
-            // menu (waits for: the sg0-menus config wired into sg0-app).
-            config: ConfigVolumes::default(),
+            config: ConfigVolumes {
+                voice: bytes[v + 1],
+                bgm: bytes[v + 2],
+                se: bytes[v + 3],
+                duck_bgm: bytes[o + 5] != 0,
+            },
             script: ScriptVolumes {
                 bgm: volume(SW_BGMVOL),
                 se: std::array::from_fn(|n| volume(SW_SEVOL + n)),
                 voice: std::array::from_fn(|n| volume(SW_VOICEVOL + n)),
             },
-            character: [128; 4],
-            in_game: vm.global(vars::SW_GAMESTATE).unwrap_or(0) != 0,
+            character: self.speakers.map(speaker),
+            in_game: state != 0,
         };
         self.controller.set_levels(levels);
         self.controller.maintain();

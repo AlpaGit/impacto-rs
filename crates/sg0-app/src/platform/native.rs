@@ -24,7 +24,7 @@ use crate::assets::file::FileSource;
 use crate::assets::thread::ThreadLoader;
 use crate::controls::Button;
 use crate::render;
-use crate::scene::HostRequest;
+use crate::scene::{Display, HostRequest};
 
 use super::dir_store::DirStore;
 
@@ -242,18 +242,32 @@ impl Shell {
             if app.tick(frames) {
                 window.request_redraw();
             }
+            // Android is always full screen, in the device's size.
+            let windowed = !cfg!(target_os = "android");
             match app.take_request() {
                 Some(HostRequest::Exit) => event_loop.exit(),
-                // Android is always full screen.
-                Some(HostRequest::ToggleFullScreen) if !cfg!(target_os = "android") => {
+                Some(HostRequest::ToggleFullScreen) if windowed => {
                     let full = window
                         .fullscreen()
                         .is_none()
                         .then_some(Fullscreen::Borderless(None));
                     window.set_fullscreen(full);
                 }
+                Some(HostRequest::Display(display)) if windowed => {
+                    let full = display.full_screen.then_some(Fullscreen::Borderless(None));
+                    window.set_fullscreen(full);
+                    if !display.full_screen {
+                        let (width, height) = window_size(display.resolution);
+                        let _ =
+                            window.request_inner_size(winit::dpi::LogicalSize::new(width, height));
+                    }
+                }
                 _ => {}
             }
+            app.set_display(Display {
+                full_screen: !windowed || window.fullscreen().is_some(),
+                resolution: resolution_of(window.inner_size().width),
+            });
         }
         // FRAME is 16.7 ms: the product stays far below u32::MAX frames.
         let next = *start + FRAME * (*done + 1) as u32;
@@ -458,4 +472,22 @@ fn code_name(code: KeyCode) -> Option<&'static str> {
         F11 => "F11",
         _ => return None,
     })
+}
+
+/// The window's size for the options' resolution.
+fn window_size(resolution: u8) -> (u32, u32) {
+    match resolution {
+        0 => (1024, 576),
+        1 => (1280, 720),
+        _ => (1920, 1080),
+    }
+}
+
+/// The options' resolution nearest a window `width` pixels wide.
+fn resolution_of(width: u32) -> u8 {
+    match width {
+        ..1152 => 0,
+        1152..1600 => 1,
+        _ => 2,
+    }
 }

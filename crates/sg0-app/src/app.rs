@@ -14,7 +14,7 @@ use crate::font::{self, Font, Sheet};
 use crate::layout;
 use crate::menu;
 use crate::render::{Filter, QuadBatch, Renderer};
-use crate::scene::{HostRequest, Scene};
+use crate::scene::{Display, HostRequest, Scene};
 use crate::screens::Screens;
 use crate::sound::Sound;
 use crate::storage::{self, Job, Key, SaveStore};
@@ -359,8 +359,19 @@ impl<L: Loader> App<L> {
     /// screen and window.
     pub fn take_request(&mut self) -> Option<HostRequest> {
         match &mut self.state {
-            Some(State::Running(game)) => game.scene.request.take(),
+            Some(State::Running(game)) => game
+                .scene
+                .request
+                .take()
+                .or_else(|| game.screens.take_request()),
             _ => None,
+        }
+    }
+
+    /// What the display is now (full screen, the window's size), which the options show.
+    pub fn set_display(&mut self, display: Display) {
+        if let Some(State::Running(game)) = &mut self.state {
+            game.screens.set_display(display);
         }
     }
 
