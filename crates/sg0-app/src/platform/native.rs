@@ -5,7 +5,7 @@
 //! the screen is redrawn only when a frame changed it (a fade, text appearing, a new
 //! background). While a line waits to be read, the GPU does nothing.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -59,8 +59,12 @@ impl DataSource {
     }
 }
 
+/// File inside the saves folder storing the player's chosen language overlay code.
+const LANGUAGE_FILE: &str = "language.txt";
+
 /// Runs the app on `source` until its window closes, keeping the save data in `saves`. `hint`
-/// is shown if the game files are missing; `seed` drives the scripts' random numbers.
+/// is shown if the game files are missing; `seed` drives the scripts' random numbers;
+/// `language` overrides the saved language preference when given.
 ///
 /// # Errors
 /// The event loop fails, the source cannot be set up, or the GPU cannot be set up.
@@ -70,6 +74,7 @@ pub fn run(
     saves: PathBuf,
     hint: String,
     seed: u32,
+    language: Option<String>,
 ) -> Result<()> {
     event_loop.set_control_flow(ControlFlow::Wait);
     let proxy = event_loop.create_proxy();
@@ -91,12 +96,14 @@ pub fn run(
         ),
         output,
         sound_paused: false,
+        saves: saves.clone(),
         pending: Some(Pending {
             loader,
             hint,
             seed,
             sound,
             saves,
+            language,
         }),
         window: None,
         clock: None,
@@ -116,6 +123,7 @@ struct Pending {
     seed: u32,
     sound: Option<sg0_audio::Controller>,
     saves: PathBuf,
+    language: Option<String>,
 }
 
 struct Shell {
@@ -125,6 +133,8 @@ struct Shell {
     /// The output was paused in the background; it plays from the start, so only a resume
     /// after a suspend restarts it.
     sound_paused: bool,
+    /// Directory storing save files and host preferences (`language.txt`).
+    saves: PathBuf,
     /// Handed to the app when the first window gives us a GPU.
     pending: Option<Pending>,
     /// When the game's frame 0 was, and how many frames ran since; `None` while in the
@@ -165,6 +175,7 @@ impl Shell {
                     render::pick_surface_format(&surface.get_capabilities(&adapter).formats)
                         .context("the GPU cannot draw to this window")?;
                 let p = self.pending.take().context("the app was started twice")?;
+                let language = p.language.or_else(|| read_language(&p.saves));
                 let store = Box::new(DirStore::new(p.saves));
                 let app = App::new(
                     device,
@@ -175,6 +186,7 @@ impl Shell {
                     p.seed,
                     p.sound,
                     Some(store),
+                    language,
                 );
                 (&*self.app.insert(app), *self.format.insert(format))
             }
@@ -289,6 +301,7 @@ impl Shell {
                             window.request_inner_size(winit::dpi::LogicalSize::new(width, height));
                     }
                 }
+                Some(HostRequest::Language(code)) => write_language(&self.saves, &code),
                 _ => {}
             }
             app.set_display(Display {
@@ -321,6 +334,24 @@ impl Shell {
             let changed = app.button(button, down);
             self.changed(changed);
         }
+    }
+}
+
+fn read_language(saves: &Path) -> Option<String> {
+    let text = std::fs::read_to_string(saves.join(LANGUAGE_FILE)).ok()?;
+    let code = text.lines().next()?.trim();
+    if code.is_empty() {
+        None
+    } else {
+        Some(code.to_owned())
+    }
+}
+
+fn write_language(saves: &Path, code: &str) {
+    if let Err(error) = std::fs::create_dir_all(saves)
+        .and_then(|()| std::fs::write(saves.join(LANGUAGE_FILE), format!("{code}\n")))
+    {
+        tracing::warn!(%error, "cannot save language preference");
     }
 }
 

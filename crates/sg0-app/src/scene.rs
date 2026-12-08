@@ -187,6 +187,18 @@ impl<L: Loader> Scene<L> {
         self.loader.request(request);
     }
 
+    /// Replaces the dialogue font (after switching language) and returns the old texture to free.
+    pub fn set_font(&mut self, font: Font) -> TextureId {
+        std::mem::replace(&mut self.font, font).texture()
+    }
+
+    /// Drops cached `system.mpk` and `manual.mpk` menu sheets so they reload from the newly
+    /// selected language overlay on next draw.
+    pub fn reload_language_surfaces(&mut self) {
+        self.surfaces
+            .reload_archives(&[Archive::SYSTEM, Archive::MANUAL], &mut self.freed);
+    }
+
     /// Reacts to an event of the VM.
     pub fn handle(&mut self, event: VmEvent<'_>) {
         if let Some(sound) = &mut self.sound {
@@ -919,7 +931,7 @@ const SW_BG_OFS_STRUCT: usize = 10;
 /// Flag of layer 0's visibility, `SF_BG1DISP`.
 const SF_BG1DISP: usize = 2400;
 /// What the scripts ask of the platform.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 pub enum HostRequest {
     /// `ExitGame` (`Game.exe` 0x483220): close the game.
     Exit,
@@ -927,6 +939,8 @@ pub enum HostRequest {
     ToggleFullScreen,
     /// The options' display settings took effect (0x454BF2, then 0x4906F0 resizes).
     Display(Display),
+    /// The player picked a different language in Options; persist this code in host settings.
+    Language(String),
 }
 
 /// Full screen or a window, and the window's size: the options' display settings.

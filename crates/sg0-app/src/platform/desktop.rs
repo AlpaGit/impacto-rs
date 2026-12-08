@@ -19,11 +19,10 @@ use crate::render;
 use crate::storage::SaveStore;
 
 const USAGE: &str = "usage:
-  sg0-app <USRDIR|PACK-URL> [--capture <out.png> [--size <W>x<H>] [--next <N>] [--frames <F>]
-                            [--keys [+]<FRAME>:<CODE>,...] [--pointer <X>,<Y>] [--flags <N>,...]
-                            [--saves <DIR>]
-                            [--wav <out.wav>]]
-  sg0-app pack <USRDIR> <OUT-DIR> [ARCHIVE...]   (web pack, see WEBPACK.md)";
+  sg0-app <USRDIR|PACK-URL> [--lang <CODE>] [--capture <out.png> [--size <W>x<H>] [--next <N>]
+                            [--frames <F>] [--keys [+]<FRAME>:<CODE>,...] [--pointer <X>,<Y>]
+                            [--flags <N>,...] [--saves <DIR>] [--wav <out.wav>]]
+  sg0-app pack [--lang <CODE> [--label <NAME>]] <USRDIR> <OUT-DIR> [ARCHIVE...]";
 
 /// Ten minutes of game time.
 const MAX_CAPTURE_FRAMES: u32 = 60 * 60 * 10;
@@ -71,12 +70,44 @@ pub fn main() -> Result<()> {
     let mut args = std::env::args_os().skip(1).peekable();
     if args.peek().is_some_and(|a| a == "pack") {
         args.next();
-        let usrdir = PathBuf::from(args.next().context(USAGE)?);
-        let out = PathBuf::from(args.next().context(USAGE)?);
-        let archives = args
+        let mut lang_code: Option<String> = None;
+        let mut lang_label: Option<String> = None;
+        let mut positional = Vec::new();
+        while let Some(arg) = args.next() {
+            match arg.to_str() {
+                Some("--lang") => {
+                    let code = args
+                        .next()
+                        .context(USAGE)?
+                        .into_string()
+                        .map_err(|_| anyhow::anyhow!(USAGE))?;
+                    lang_code = Some(code.to_ascii_lowercase());
+                }
+                Some("--label") => {
+                    let label = args
+                        .next()
+                        .context(USAGE)?
+                        .into_string()
+                        .map_err(|_| anyhow::anyhow!(USAGE))?;
+                    lang_label = Some(label);
+                }
+                _ => positional.push(arg),
+            }
+        }
+        if lang_label.is_some() && lang_code.is_none() {
+            bail!(USAGE);
+        }
+        let mut pos = positional.into_iter();
+        let usrdir = PathBuf::from(pos.next().context(USAGE)?);
+        let out = PathBuf::from(pos.next().context(USAGE)?);
+        let archives = pos
             .map(|a| a.into_string().map_err(|_| anyhow::anyhow!(USAGE)))
             .collect::<Result<Vec<_>>>()?;
-        return pack::write(&usrdir, &out, &archives);
+        let overlay = lang_code.map(|code| pack::LangOverlay {
+            code,
+            label: lang_label,
+        });
+        return pack::write(&usrdir, &out, &archives, overlay.as_ref());
     }
     let target = args.next().context(USAGE)?;
     let (source, hint) = match target.to_str() {
@@ -103,9 +134,14 @@ pub fn main() -> Result<()> {
         }
     };
     let mut capture: Option<Capture> = None;
+    let mut language: Option<String> = None;
     while let Some(flag) = args.next() {
         let mut value = || args.next().context(USAGE);
         match flag.to_str() {
+            Some("--lang") => {
+                let code = value()?.into_string().map_err(|_| anyhow::anyhow!(USAGE))?;
+                language = Some(code.to_ascii_lowercase());
+            }
             Some("--capture") => {
                 capture = Some(Capture {
                     out: PathBuf::from(value()?),
@@ -175,7 +211,7 @@ pub fn main() -> Result<()> {
         }
     }
     match capture {
-        Some(capture) => self::capture(source, hint, &capture),
+        Some(capture) => self::capture(source, hint, &capture, language),
         None => {
             // Any varying number will do: the scripts' dice.
             let seed = std::time::SystemTime::now()
@@ -189,6 +225,7 @@ pub fn main() -> Result<()> {
                 saves,
                 hint,
                 seed,
+                language,
             )
         }
     }
@@ -244,7 +281,12 @@ fn init_logging() {
 /// and saves it as PNG. Frames run as fast as possible, each one after the files it asked for
 /// have loaded, so the result does not depend on the machine's speed; with `wav`, the sound
 /// of each frame is mixed after it, 1/60 s at a time, and saved too.
-fn capture(source: DataSource, hint: String, capture: &Capture) -> Result<()> {
+fn capture(
+    source: DataSource,
+    hint: String,
+    capture: &Capture,
+    language: Option<String>,
+) -> Result<()> {
     let instance =
         wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
     let (_adapter, device, queue) = pollster::block_on(render::request_device(&instance, None))?;
@@ -271,7 +313,9 @@ fn capture(source: DataSource, hint: String, capture: &Capture) -> Result<()> {
         .saves
         .clone()
         .map(|dir| Box::new(DirStore::new(dir)) as Box<dyn SaveStore>);
-    let mut app = App::new(device, queue, format, loader, hint, 0, sound, store);
+    let mut app = App::new(
+        device, queue, format, loader, hint, 0, sound, store, language,
+    );
     let mut lines = capture.next;
     let mut frames = 0u32;
     let mut since_click = 0u32;

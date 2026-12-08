@@ -20,27 +20,60 @@ use impacto_io::MpkArchive;
 use xxhash_rust::xxh3::xxh3_128;
 
 use crate::assets::pack::{
-    ArchiveIndex, Format, MANIFEST, PackEntry, format_index, format_manifest, is_plain_name,
-    parse_manifest,
+    ArchiveIndex, Format, LanguageOverlay, MANIFEST, Manifest, PackEntry, default_language_label,
+    format_index, format_manifest, is_plain_name, parse_manifest,
 };
 
-/// Packs `archives` (names without `.mpk`; all the archives of `usrdir` if empty) into `out`,
-/// keeping the other archives already listed in its manifest.
+/// Archives defaulted by `--lang` when no archive names are passed on the command line: only
+/// the text/UI archives differ between translations, sharing 99.5% of the pack.
+const DEFAULT_OVERLAY_ARCHIVES: &[&str] = &["script", "system", "manual"];
+
+/// Language overlay target for `sg0-app pack --lang <code> [--label <name>]`.
+pub struct LangOverlay {
+    pub code: String,
+    pub label: Option<String>,
+}
+
+/// Packs `archives` (names without `.mpk`; all the archives of `usrdir` if empty, or the
+/// existing subset of `script`/`system`/`manual` when `lang` is set) into `out`, keeping the
+/// other archives and language overlays already listed in its manifest.
 ///
 /// # Errors
-/// An archive is missing or invalid, or the pack cannot be written.
-pub fn write(usrdir: &Path, out: &Path, archives: &[String]) -> Result<()> {
-    let names = if archives.is_empty() {
-        all_archives(usrdir)?
-    } else {
+/// An archive is missing or invalid, a language code/label is malformed, or the pack cannot
+/// be written.
+pub fn write(
+    usrdir: &Path,
+    out: &Path,
+    archives: &[String],
+    lang: Option<&LangOverlay>,
+) -> Result<()> {
+    if let Some(overlay) = lang {
+        ensure!(
+            is_plain_name(&overlay.code),
+            "language code {:?} is not a plain lowercase name",
+            overlay.code
+        );
+        if let Some(label) = &overlay.label {
+            let trimmed = label.trim();
+            ensure!(
+                !trimmed.is_empty() && !trimmed.contains(['\t', '\r', '\n']),
+                "invalid language label {label:?}"
+            );
+        }
+    }
+    let names = if !archives.is_empty() {
         archives.to_vec()
+    } else if lang.is_some() {
+        overlay_archives(usrdir)?
+    } else {
+        all_archives(usrdir)?
     };
     fs::create_dir_all(out).with_context(|| format!("cannot create {}", out.display()))?;
     let manifest_path = out.join(MANIFEST);
     let mut manifest = match fs::read_to_string(&manifest_path) {
         Ok(text) => parse_manifest(&text)
             .with_context(|| format!("existing {}", manifest_path.display()))?,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Vec::new(),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Manifest::default(),
         Err(error) => {
             return Err(error).context(format!("cannot read {}", manifest_path.display()));
         }
@@ -48,19 +81,85 @@ pub fn write(usrdir: &Path, out: &Path, archives: &[String]) -> Result<()> {
     // The largest entry's bytes and its compressed copy, reused for every entry.
     let mut buf = Vec::new();
     let mut gz = Vec::new();
+    let mut packed = Vec::with_capacity(names.len());
     for name in &names {
         let index = pack_archive(usrdir, out, name, &mut buf, &mut gz)?;
-        manifest.retain(|a| a.archive != *name);
-        manifest.push(ArchiveIndex {
+        packed.push(ArchiveIndex {
             archive: name.clone(),
             index,
         });
     }
-    manifest.sort_unstable_by(|a, b| a.archive.cmp(&b.archive));
+    if let Some(overlay) = lang {
+        let entry = match manifest
+            .languages
+            .iter_mut()
+            .find(|l| l.code == overlay.code)
+        {
+            Some(existing) => {
+                if let Some(label) = &overlay.label {
+                    existing.label = label.trim().to_owned();
+                }
+                existing
+            }
+            None => {
+                manifest.languages.push(LanguageOverlay {
+                    code: overlay.code.clone(),
+                    label: overlay
+                        .label
+                        .as_deref()
+                        .map(|s| s.trim().to_owned())
+                        .unwrap_or_else(|| default_language_label(&overlay.code)),
+                    overrides: Vec::new(),
+                });
+                // INVARIANT: just pushed above.
+                manifest.languages.last_mut().expect("overlay just pushed")
+            }
+        };
+        for item in packed {
+            entry.overrides.retain(|a| a.archive != item.archive);
+            entry.overrides.push(item);
+        }
+        entry
+            .overrides
+            .sort_unstable_by(|a, b| a.archive.cmp(&b.archive));
+        manifest
+            .languages
+            .sort_unstable_by(|a, b| a.code.cmp(&b.code));
+    } else {
+        for item in packed {
+            manifest.archives.retain(|a| a.archive != item.archive);
+            manifest.archives.push(item);
+        }
+        manifest
+            .archives
+            .sort_unstable_by(|a, b| a.archive.cmp(&b.archive));
+    }
     // Written last: until then the pack still serves its previous, complete state.
     write_atomic(&manifest_path, format_manifest(&manifest).as_bytes())?;
-    tracing::info!(pack = %out.display(), archives = manifest.len(), "pack written");
+    tracing::info!(
+        pack = %out.display(),
+        archives = manifest.archives.len(),
+        languages = manifest.languages.len(),
+        "pack written"
+    );
     Ok(())
+}
+
+/// Default archives to pack for `--lang`: whichever of `script`, `system`, `manual` exist as
+/// `.mpk` files in `usrdir`.
+fn overlay_archives(usrdir: &Path) -> Result<Vec<String>> {
+    let mut names = Vec::new();
+    for &name in DEFAULT_OVERLAY_ARCHIVES {
+        if usrdir.join(format!("{name}.mpk")).is_file() {
+            names.push(name.to_owned());
+        }
+    }
+    ensure!(
+        !names.is_empty(),
+        "no script.mpk, system.mpk or manual.mpk in {}",
+        usrdir.display()
+    );
+    Ok(names)
 }
 
 /// The names of the `.mpk` files of `usrdir`, sorted.

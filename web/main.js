@@ -3,9 +3,11 @@
 //
 // Parameters of the page address:
 //   ?pack=<url>  base address of the web pack (default: ./pack/ on this server)
+//   ?lang=<code> language overlay code (default: saved choice or pack default)
 //   ?folder      read a USRDIR folder picked on this computer instead
 //   ?webgl       skip WebGPU
 
+const LANG_KEY = 'sg0-lang';
 const params = new URLSearchParams(location.search);
 const canvas = document.getElementById('screen');
 const picker = document.getElementById('usrdir');
@@ -13,6 +15,16 @@ const status = document.getElementById('status');
 const worker = new Worker(new URL('./worker.js', import.meta.url), { type: 'module' });
 const webgl = params.has('webgl');
 let started = false;
+
+function preferredLanguage() {
+  const fromUrl = params.get('lang')?.trim().toLowerCase();
+  if (fromUrl) return fromUrl;
+  try {
+    return localStorage.getItem(LANG_KEY) || undefined;
+  } catch {
+    return undefined;
+  }
+}
 
 function pixelSize() {
   const box = canvas.getBoundingClientRect();
@@ -24,7 +36,8 @@ function pixelSize() {
 
 function start(source) {
   const offscreen = canvas.transferControlToOffscreen();
-  worker.postMessage({ type: 'start', canvas: offscreen, webgl, ...source, ...pixelSize() }, [offscreen]);
+  const lang = preferredLanguage();
+  worker.postMessage({ type: 'start', canvas: offscreen, webgl, lang, ...source, ...pixelSize() }, [offscreen]);
   started = true;
   // Until the engine is up; then it draws the loading progress itself.
   status.textContent = 'Chargement…';
@@ -323,6 +336,9 @@ worker.addEventListener('message', ({ data }) => {
       worker.terminate();
       document.body.dataset.state = 'exited';
       status.textContent = 'Partie quittée. Rechargez la page pour rejouer.';
+    } else if (data.request.startsWith('lang:')) {
+      const code = data.request.slice('lang:'.length);
+      try { localStorage.setItem(LANG_KEY, code); } catch {}
     } else if (data.request.startsWith('fullscreen')) {
       const on = data.request === 'fullscreen' ? !document.fullscreenElement
         : data.request === 'fullscreen-on';

@@ -9,11 +9,21 @@ use super::{Loaded, Loader, Request, RgbaImage, Source, load};
 /// Cap on recycled pixel buffers kept in the pool so memory stays bounded under parallel loads.
 const MAX_RECYCLED_PER_WORKER: usize = 2;
 
+type LanguageHook = Box<dyn Fn(Option<&str>) + Send>;
+
+enum Job {
+    Request(Request),
+    SetLanguage(Option<String>),
+}
+
 /// Sends requests to one or more worker threads, which hand each result to `deliver`
 /// (typically a winit event loop proxy, which wakes the event loop). Workers stop when this is
 /// dropped.
 pub struct ThreadLoader {
-    jobs: mpsc::Sender<Request>,
+    jobs: mpsc::Sender<Job>,
+    /// For multi-worker pools sharing one `Sync` source, updates the language synchronously
+    /// before subsequent requests are queued; `None` for single-thread sources (sent via `Job`).
+    on_language: Option<LanguageHook>,
     /// Recycled RGBA buffers shared with workers to avoid reallocating 8 MB full-screen images.
     recycled: Arc<Mutex<Vec<RgbaImage>>>,
     max_recycled: usize,
@@ -28,7 +38,7 @@ impl ThreadLoader {
     where
         S: Source + Send + 'static,
     {
-        let (jobs, queue) = mpsc::channel::<Request>();
+        let (jobs, queue) = mpsc::channel::<Job>();
         let recycled: Arc<Mutex<Vec<RgbaImage>>> = Arc::new(Mutex::new(Vec::new()));
         let recycled_bg = Arc::clone(&recycled);
         std::thread::Builder::new()
@@ -36,14 +46,20 @@ impl ThreadLoader {
             .spawn(move || {
                 // Reused from one file to the next: file bytes.
                 let mut buf = Vec::new();
-                for request in queue {
-                    let image = pop_recycled(&recycled_bg);
-                    // Local file futures are ready at once: no executor needed.
-                    deliver(pollster::block_on(load(&source, request, &mut buf, image)));
+                for job in queue {
+                    match job {
+                        Job::Request(request) => {
+                            let image = pop_recycled(&recycled_bg);
+                            // Local file futures are ready at once: no executor needed.
+                            deliver(pollster::block_on(load(&source, request, &mut buf, image)));
+                        }
+                        Job::SetLanguage(code) => source.set_language(code.as_deref()),
+                    }
                 }
             })?;
         Ok(Self {
             jobs,
+            on_language: None,
             recycled,
             max_recycled: MAX_RECYCLED_PER_WORKER,
         })
@@ -63,10 +79,11 @@ impl ThreadLoader {
         S: Source + Send + Sync + 'static,
     {
         let workers = workers.max(1);
-        let (jobs, queue) = mpsc::channel::<Request>();
+        let (jobs, queue) = mpsc::channel::<Job>();
         // Arc: shared across the worker pool so each worker pulls the next job without holding
         // the lock during I/O or decoding.
         let source = Arc::new(source);
+        let source_lang = Arc::clone(&source);
         let queue = Arc::new(Mutex::new(queue));
         let deliver = Arc::new(deliver);
         let recycled: Arc<Mutex<Vec<RgbaImage>>> = Arc::new(Mutex::new(Vec::new()));
@@ -80,22 +97,31 @@ impl ThreadLoader {
                 .spawn(move || {
                     let mut buf = Vec::new();
                     loop {
-                        let request = {
+                        let job = {
                             let guard = queue
                                 .lock()
                                 .unwrap_or_else(|poisoned| poisoned.into_inner());
                             match guard.recv() {
-                                Ok(req) => req,
+                                Ok(job) => job,
                                 Err(_) => break,
                             }
                         };
-                        let image = pop_recycled(&recycled);
-                        deliver(pollster::block_on(load(&*source, request, &mut buf, image)));
+                        match job {
+                            Job::Request(request) => {
+                                let image = pop_recycled(&recycled);
+                                deliver(pollster::block_on(load(
+                                    &*source, request, &mut buf, image,
+                                )));
+                            }
+                            Job::SetLanguage(code) => source.set_language(code.as_deref()),
+                        }
                     }
                 })?;
         }
         Ok(Self {
             jobs,
+            // Box: erases `S` so ThreadLoader stays non-generic.
+            on_language: Some(Box::new(move |code| source_lang.set_language(code))),
             recycled,
             max_recycled: workers * MAX_RECYCLED_PER_WORKER,
         })
@@ -112,8 +138,16 @@ fn pop_recycled(recycled: &Mutex<Vec<RgbaImage>>) -> RgbaImage {
 
 impl Loader for ThreadLoader {
     fn request(&mut self, request: Request) {
-        if self.jobs.send(request).is_err() {
+        if self.jobs.send(Job::Request(request)).is_err() {
             tracing::error!(?request, "the loading thread is gone");
+        }
+    }
+
+    fn set_language(&mut self, code: Option<String>) {
+        if let Some(on_language) = &self.on_language {
+            on_language(code.as_deref());
+        } else if self.jobs.send(Job::SetLanguage(code)).is_err() {
+            tracing::error!("the loading thread is gone");
         }
     }
 

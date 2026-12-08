@@ -999,6 +999,36 @@ impl Vm {
         Ok(())
     }
 
+    /// Reloads every currently loaded script buffer in place from `scripts` (used when
+    /// switching between language overlays whose bytecode matches while string tables differ),
+    /// keeping all threads, globals, flags, and save state intact.
+    ///
+    /// # Errors
+    /// A script cannot be read from `scripts` or is not valid SC3 bytecode.
+    pub fn reload_scripts<S: ScriptSource>(&mut self, scripts: &mut S) -> Result<(), VmError> {
+        for slot in &mut self.buffers {
+            let Some(id) = slot.id else {
+                continue;
+            };
+            let mut bytes = slot
+                .script
+                .take()
+                .map(Script::into_bytes)
+                .unwrap_or_default();
+            bytes.clear();
+            scripts.read(id, &mut bytes).map_err(|e| VmError::Load {
+                script: id,
+                source: Box::new(e),
+            })?;
+            let script = Script::new(bytes).map_err(|e| VmError::Load {
+                script: id,
+                source: Box::new(e),
+            })?;
+            slot.script = Some(script);
+        }
+        Ok(())
+    }
+
     /// The script in the buffer of thread `id`.
     pub(crate) fn thread_script(&self, id: usize) -> Result<&Script, Fault> {
         let buffer = self.threads[id].buffer();

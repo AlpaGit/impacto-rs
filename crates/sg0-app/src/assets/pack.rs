@@ -7,7 +7,7 @@ use std::fmt::Write as _;
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
 
-use super::{Archive, EntryInfo, FileId};
+use super::{Archive, EntryInfo, FileId, LanguageInfo};
 
 /// The only mutable file of a pack: it names the index of each archive.
 pub const MANIFEST: &str = "manifest.txt";
@@ -59,6 +59,84 @@ pub struct ArchiveIndex {
     pub index: String,
 }
 
+/// One language overlay in a pack manifest: overrides a subset of archives (typically `script`
+/// and `system`, optionally `manual`) while sharing the rest of the pack.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LanguageOverlay {
+    pub code: String,
+    pub label: String,
+    pub overrides: Vec<ArchiveIndex>,
+}
+
+/// Parsed `manifest.txt`: base archives plus optional language overlays.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Manifest {
+    pub archives: Vec<ArchiveIndex>,
+    pub languages: Vec<LanguageOverlay>,
+}
+
+impl Manifest {
+    /// Looks up `archive`'s index path, checking `lang`'s overlay first when active, then
+    /// falling back to the base archives.
+    pub fn lookup_index(&self, lang: Option<&str>, archive: Archive) -> Result<&str> {
+        if let Some(code) = lang
+            && let Some(overlay) = self.languages.iter().find(|l| l.code == code)
+            && let Some(found) = overlay.overrides.iter().find(|a| a.archive == archive.0)
+        {
+            return Ok(found.index.as_str());
+        }
+        lookup_index(&self.archives, archive)
+    }
+
+    /// Languages offered by this pack, with the one matching the base `script` archive first
+    /// (so a first-time player starts in the pack's primary language), then the rest by code.
+    pub fn language_infos(&self) -> Vec<LanguageInfo> {
+        let base_script = self
+            .archives
+            .iter()
+            .find(|a| a.archive == Archive::SCRIPT.0)
+            .map(|a| a.index.as_str());
+        // Built once at startup when the manifest loads.
+        let mut infos: Vec<LanguageInfo> = self
+            .languages
+            .iter()
+            .map(|l| LanguageInfo {
+                code: l.code.clone(),
+                label: l.label.clone(),
+            })
+            .collect();
+        if let Some(base_idx) = base_script
+            && let Some(pos) = self.languages.iter().position(|l| {
+                l.overrides
+                    .iter()
+                    .any(|a| a.archive == Archive::SCRIPT.0 && a.index == base_idx)
+            })
+            && pos > 0
+        {
+            let primary = infos.remove(pos);
+            infos.insert(0, primary);
+        }
+        infos
+    }
+}
+
+/// Default ASCII display label for a language code when no explicit label is provided.
+/// Uses ASCII letters so every label renders cleanly on both patched and unpatched game fonts.
+pub fn default_language_label(code: &str) -> String {
+    match code {
+        "en" => "ENGLISH".to_owned(),
+        "fr" => "FRANCAIS".to_owned(),
+        "ja" | "jp" => "JAPANESE".to_owned(),
+        "es" => "ESPANOL".to_owned(),
+        "de" => "DEUTSCH".to_owned(),
+        "it" => "ITALIANO".to_owned(),
+        "pt" => "PORTUGUES".to_owned(),
+        "ru" => "RUSSIAN".to_owned(),
+        "zh" => "CHINESE".to_owned(),
+        other => other.to_ascii_uppercase(),
+    }
+}
+
 /// Pack file names are plain: lowercase letters, digits, `-`, `_` and `.`, with no leading
 /// dot. Nothing in a pack can point outside it.
 pub fn is_plain_name(name: &str) -> bool {
@@ -77,28 +155,70 @@ fn is_plain_path(path: &str) -> bool {
 
 /// # Errors
 /// Not a manifest of this version, or a malformed line.
-pub fn parse_manifest(text: &str) -> Result<Vec<ArchiveIndex>> {
+pub fn parse_manifest(text: &str) -> Result<Manifest> {
     let mut lines = text.lines();
     ensure!(
         lines.next() == Some(MANIFEST_HEADER),
         "not a pack manifest (expected \"{MANIFEST_HEADER}\" on the first line)"
     );
-    lines
-        .filter(|line| !line.is_empty())
-        .map(|line| {
-            let (archive, index) = line
-                .split_once(' ')
-                .with_context(|| format!("malformed manifest line {line:?}"))?;
+    let mut archives = Vec::new();
+    let mut languages: Vec<LanguageOverlay> = Vec::new();
+    let find_or_add = |languages: &mut Vec<LanguageOverlay>, code: &str| -> usize {
+        if let Some(i) = languages.iter().position(|l| l.code == code) {
+            return i;
+        }
+        languages.push(LanguageOverlay {
+            code: code.to_owned(),
+            label: default_language_label(code),
+            overrides: Vec::new(),
+        });
+        languages.len() - 1
+    };
+    for line in lines.filter(|line| !line.is_empty()) {
+        let (key, value) = line
+            .split_once(' ')
+            .with_context(|| format!("malformed manifest line {line:?}"))?;
+        if let Some(rest) = key.strip_prefix("lang.") {
+            if let Some((code, archive)) = rest.split_once('.') {
+                ensure!(
+                    is_plain_name(code) && is_plain_name(archive) && is_plain_path(value),
+                    "malformed manifest line {line:?}"
+                );
+                let i = find_or_add(&mut languages, code);
+                languages[i].overrides.retain(|a| a.archive != archive);
+                languages[i].overrides.push(ArchiveIndex {
+                    archive: archive.to_owned(),
+                    index: value.to_owned(),
+                });
+            } else {
+                let label = value.trim();
+                ensure!(
+                    is_plain_name(rest) && !label.is_empty() && !label.contains(['\t', '\r', '\n']),
+                    "malformed manifest line {line:?}"
+                );
+                let i = find_or_add(&mut languages, rest);
+                languages[i].label = label.to_owned();
+            }
+        } else {
             ensure!(
-                is_plain_name(archive) && is_plain_path(index),
+                is_plain_name(key) && is_plain_path(value),
                 "malformed manifest line {line:?}"
             );
-            Ok(ArchiveIndex {
-                archive: archive.to_owned(),
-                index: index.to_owned(),
-            })
-        })
-        .collect()
+            archives.push(ArchiveIndex {
+                archive: key.to_owned(),
+                index: value.to_owned(),
+            });
+        }
+    }
+    languages.sort_unstable_by(|a, b| a.code.cmp(&b.code));
+    for l in &mut languages {
+        l.overrides
+            .sort_unstable_by(|a, b| a.archive.cmp(&b.archive));
+    }
+    Ok(Manifest {
+        archives,
+        languages,
+    })
 }
 
 /// Looks up `archive`'s index path in a parsed manifest.
@@ -141,11 +261,17 @@ pub fn entry_infos(index: &[PackEntry]) -> Vec<EntryInfo> {
 }
 
 #[cfg(any(not(any(target_os = "android", target_arch = "wasm32")), test))]
-pub fn format_manifest(archives: &[ArchiveIndex]) -> String {
+pub fn format_manifest(manifest: &Manifest) -> String {
     let mut text = format!("{MANIFEST_HEADER}\n");
-    for a in archives {
+    for a in &manifest.archives {
         // Writing to a String cannot fail.
         let _ = writeln!(text, "{} {}", a.archive, a.index);
+    }
+    for l in &manifest.languages {
+        let _ = writeln!(text, "lang.{} {}", l.code, l.label);
+        for a in &l.overrides {
+            let _ = writeln!(text, "lang.{}.{} {}", l.code, a.archive, a.index);
+        }
     }
     text
 }
@@ -253,16 +379,54 @@ mod tests {
 
     #[test]
     fn manifest_round_trips_and_rejects_paths_out_of_the_pack() {
-        let archives = [ArchiveIndex {
-            archive: "bg".into(),
-            index: "bg/index-0123abcd.txt".into(),
-        }];
+        let manifest = Manifest {
+            archives: vec![
+                ArchiveIndex {
+                    archive: "bg".into(),
+                    index: "bg/index-0123abcd.txt".into(),
+                },
+                ArchiveIndex {
+                    archive: "script".into(),
+                    index: "script/index-base.txt".into(),
+                },
+            ],
+            languages: vec![
+                LanguageOverlay {
+                    code: "en".into(),
+                    label: "ENGLISH".into(),
+                    overrides: vec![ArchiveIndex {
+                        archive: "script".into(),
+                        index: "script/index-en.txt".into(),
+                    }],
+                },
+                LanguageOverlay {
+                    code: "fr".into(),
+                    label: "FRANÇAIS".into(),
+                    overrides: vec![ArchiveIndex {
+                        archive: "script".into(),
+                        index: "script/index-fr.txt".into(),
+                    }],
+                },
+            ],
+        };
+        let parsed = parse_manifest(&format_manifest(&manifest)).unwrap();
+        assert_eq!(parsed, manifest);
         assert_eq!(
-            parse_manifest(&format_manifest(&archives)).unwrap(),
-            archives
+            parsed.lookup_index(Some("en"), Archive::SCRIPT).unwrap(),
+            "script/index-en.txt"
+        );
+        assert_eq!(
+            parsed.lookup_index(Some("en"), Archive::BG).unwrap(),
+            "bg/index-0123abcd.txt",
+            "non-overridden archive falls back to base"
+        );
+        assert_eq!(
+            parsed.lookup_index(None, Archive::SCRIPT).unwrap(),
+            "script/index-base.txt"
         );
         assert!(parse_manifest("sg0-pack 1\nbg ../index.txt\n").is_err());
         assert!(parse_manifest("sg0-pack 1\nbg /etc/passwd\n").is_err());
+        assert!(parse_manifest("sg0-pack 1\nlang.en.script ../evil.txt\n").is_err());
         assert!(parse_manifest("hello\n").is_err());
     }
 }

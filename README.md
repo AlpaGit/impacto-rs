@@ -125,7 +125,14 @@ Headless offline capture (for testing without opening a window):
 
    ```sh
    ./x.sh run --release -p sg0-app -- pack "<USRDIR>" ./sg0-webpack
+   # Optional: add multi-language overlays (only script/system/manual differ, sharing 99.5% of files)
+   ./x.sh run --release -p sg0-app -- pack --lang fr "<USRDIR>" ./sg0-webpack
+   ./x.sh run --release -p sg0-app -- pack --lang en "<EN-USRDIR>" ./sg0-webpack
    ```
+
+   For local PC/Android installs without a web pack, place additional language `.mpk` archives
+   under `USRDIR/lang/<code>/` (e.g. `USRDIR/lang/en/script.mpk` and `system.mpk`) to enable
+   in-game language switching in Options.
 
    See [crates/sg0-app/WEBPACK.md](crates/sg0-app/WEBPACK.md) for the pack format and static server
    headers (`COOP`/`COEP`, `gzip_static`, `Range`).

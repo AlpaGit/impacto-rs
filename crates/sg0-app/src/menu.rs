@@ -51,6 +51,8 @@ enum Slot {
         texture: TextureId,
         width: u32,
         height: u32,
+        /// Archive entry this texture came from, or `None` for render targets and thumbnails.
+        origin: Option<(Archive, FileId)>,
     },
 }
 
@@ -124,6 +126,7 @@ impl Surfaces {
             texture,
             width,
             height,
+            origin: None,
         };
         old
     }
@@ -153,6 +156,7 @@ impl Surfaces {
                 texture,
                 width,
                 height,
+                ..
             } => Some((texture, width, height)),
             Slot::Assigned(archive, file) => {
                 *slot = Slot::Loading(archive, file);
@@ -181,10 +185,33 @@ impl Surfaces {
                     texture,
                     width,
                     height,
+                    origin: Some((archive, file)),
                 };
                 true
             }
             None => false,
+        }
+    }
+
+    /// Resets every slot loaded from (or loading from) one of `archives` back to
+    /// [`Slot::Assigned`] so it reloads from the active language overlay on next draw.
+    /// Render targets, save thumbnails, and other archives stay untouched.
+    pub fn reload_archives(&mut self, archives: &[Archive], freed: &mut Vec<TextureId>) {
+        for slot in self.slots.iter_mut() {
+            match *slot {
+                Slot::Ready {
+                    texture,
+                    origin: Some((archive, file)),
+                    ..
+                } if archives.contains(&archive) => {
+                    freed.push(texture);
+                    *slot = Slot::Assigned(archive, file);
+                }
+                Slot::Loading(archive, file) if archives.contains(&archive) => {
+                    *slot = Slot::Assigned(archive, file);
+                }
+                _ => {}
+            }
         }
     }
 
@@ -509,5 +536,59 @@ mod tests {
         assert!(close(q.origin, [105.0, 90.0]), "{:?}", q.origin);
         assert!(close(q.x_axis, [0.0, 20.0]), "{:?}", q.x_axis);
         assert_eq!(q.uv, [0.0, 0.0, 1.0, 1.0]);
+    }
+
+    #[test]
+    fn reload_archives_resets_only_matching_sheets_and_keeps_targets_and_masks() {
+        let mut surfaces = Surfaces::default();
+        surfaces.assign(10, SYSTEM_ARCHIVE, 1);
+        surfaces.assign(11, MANUAL_ARCHIVE, 2);
+        surfaces.assign(100, MASK_ARCHIVE, 3);
+        surfaces.set_target(Surface(200), TextureId(50));
+
+        let mut asked = Vec::new();
+        assert!(
+            surfaces
+                .get(Surface(10), false, &mut |r| asked.push(r))
+                .is_none()
+        );
+        assert!(surfaces.loaded(Archive::SYSTEM, FileId(1), TextureId(10), 64, 64));
+        assert!(
+            surfaces
+                .get(Surface(11), false, &mut |r| asked.push(r))
+                .is_none()
+        );
+        assert!(
+            surfaces
+                .get(Surface(100), false, &mut |r| asked.push(r))
+                .is_none()
+        );
+        assert!(surfaces.loaded(Archive::MASK, FileId(3), TextureId(100), 64, 64));
+
+        let mut freed = Vec::new();
+        surfaces.reload_archives(&[Archive::SYSTEM, Archive::MANUAL], &mut freed);
+        assert_eq!(freed, [TextureId(10)]);
+        // Mask and render target stay intact.
+        assert_eq!(surfaces.texture(Surface(100)), Some(TextureId(100)));
+        assert_eq!(surfaces.texture(Surface(200)), Some(TextureId(50)));
+        // System and Manual slots re-request on next draw.
+        asked.clear();
+        assert!(
+            surfaces
+                .get(Surface(10), false, &mut |r| asked.push(r))
+                .is_none()
+        );
+        assert!(
+            surfaces
+                .get(Surface(11), false, &mut |r| asked.push(r))
+                .is_none()
+        );
+        assert_eq!(
+            asked,
+            [
+                Request::Sheet(Archive::SYSTEM, FileId(1), false),
+                Request::Sheet(Archive::MANUAL, FileId(2), false),
+            ]
+        );
     }
 }

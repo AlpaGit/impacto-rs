@@ -7,7 +7,9 @@
 
 use impacto_vm::{START_SCRIPT, ScriptId, ScriptSource, Vm, vars};
 
-use crate::assets::{Archive, Asset, Chara, EntryInfo, FileId, Loaded, Loader, Request};
+use crate::assets::{
+    Archive, Asset, Chara, EntryInfo, FileId, LanguageInfo, Loaded, Loader, Request,
+};
 use crate::chara::Sprite;
 use crate::controls::{Action, Button, Controls, TouchPhase};
 use crate::font::{self, Font, Sheet};
@@ -72,6 +74,16 @@ struct Startup {
     wavtable: Option<FileId>,
 }
 
+/// Hot-reload state while switching languages in Options.
+#[derive(Default)]
+struct LangReload {
+    scripts_listed: bool,
+    /// First font sheet to arrive while reloading.
+    sheet: Option<Sheet>,
+    /// Ready once both font sheets are on the GPU.
+    font: Option<Font>,
+}
+
 struct Running<L> {
     scene: Scene<L>,
     vm: Vm,
@@ -101,6 +113,17 @@ pub struct App<L> {
     /// Where the save data is kept; `None` keeps it in memory (offline capture).
     store: Option<Box<dyn SaveStore>>,
     thumbnails: Thumbnails,
+    /// Preferred language code from host settings (or CLI `--lang`), applied once the source
+    /// reports its available languages.
+    preferred_language: Option<String>,
+    /// Languages offered by the active source.
+    languages: Vec<LanguageInfo>,
+    /// Index of the active language in `languages`.
+    language_index: usize,
+    /// Pending `HostRequest::Language` to persist on the host.
+    language_request: Option<String>,
+    /// Active while hot-reloading scripts and font sheets after a language switch in Options.
+    lang_reload: Option<LangReload>,
     /// The platform plays the movies ([`Self::set_movie_player`]).
     movie_player: bool,
     dirty: bool,
@@ -110,7 +133,8 @@ impl<L: Loader> App<L> {
     /// `target` is the format of the surfaces [`Self::render`] will draw to; `hint` tells the
     /// user where the game data should be if it is missing; `seed` drives the scripts'
     /// random numbers; `sound` plays the game's sound (`None`: silent); `store` keeps the
-    /// save data (`None`: in memory only).
+    /// save data (`None`: in memory only); `preferred_language` picks a saved language code
+    /// when the source offers overlays.
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         device: wgpu::Device,
@@ -121,6 +145,7 @@ impl<L: Loader> App<L> {
         seed: u32,
         sound: Option<sg0_audio::Controller>,
         store: Option<Box<dyn SaveStore>>,
+        preferred_language: Option<String>,
     ) -> Self {
         let mut renderer = Renderer::new(device, queue, target);
         let debug = text::Font {
@@ -132,8 +157,9 @@ impl<L: Loader> App<L> {
                 Filter::Nearest,
             ),
         };
-        loader.request(Request::Index(Archive::SCRIPT));
-        loader.request(Request::Index(Archive::SYSTEM));
+        // Ask for available language overlays first so we apply `preferred_language` before
+        // fetching `script` and `system` (zero wasted downloads on remote packs).
+        loader.request(Request::Languages);
         let startup = Startup {
             scripts_listed: false,
             sheet: None,
@@ -152,6 +178,11 @@ impl<L: Loader> App<L> {
             controls: Controls::default(),
             store,
             thumbnails: Thumbnails::default(),
+            preferred_language,
+            languages: Vec::new(),
+            language_index: 0,
+            language_request: None,
+            lang_reload: None,
             movie_player: false,
             dirty: true,
         };
@@ -196,7 +227,7 @@ impl<L: Loader> App<L> {
     pub fn is_loading(&self) -> bool {
         match &self.state {
             Some(State::Loading(..)) => true,
-            Some(State::Running(game)) => game.scene.pending > 0,
+            Some(State::Running(game)) => game.scene.pending > 0 || self.lang_reload.is_some(),
             _ => false,
         }
     }
@@ -228,6 +259,9 @@ impl<L: Loader> App<L> {
     /// Runs `frames` frames of the game (the platform's clock counts them at 60 per second).
     /// Returns whether the screen changed.
     pub fn tick(&mut self, frames: u32) -> bool {
+        if self.lang_reload.is_some() {
+            return self.redraw_needed();
+        }
         if let Some(State::Running(game)) = &mut self.state {
             let Running { scene, vm, screens } = &mut **game;
             if let Some(store) = &mut self.store {
@@ -273,6 +307,26 @@ impl<L: Loader> App<L> {
                 if let Err(error) = result {
                     self.stop(format!("Erreur de script : {error}"));
                     return true;
+                }
+                if let Some(new_index) = screens.take_language_change()
+                    && new_index < self.languages.len()
+                    && new_index != self.language_index
+                {
+                    self.language_index = new_index;
+                    let code = self.languages[new_index].code.clone();
+                    tracing::info!(%code, "switching language");
+                    self.language_request = Some(code.clone());
+                    scene.loader.set_language(Some(code));
+                    scene.reload_language_surfaces();
+                    for texture in scene.freed.drain(..) {
+                        self.renderer.remove(texture);
+                    }
+                    self.scripts = Scripts::default();
+                    self.lang_reload = Some(LangReload::default());
+                    scene.loader.request(Request::Index(Archive::SCRIPT));
+                    scene.loader.request(Request::Index(Archive::SYSTEM));
+                    scene.pending += 2;
+                    break;
                 }
                 if let Some(request) = screens.take_music() {
                     scene.music(request);
@@ -464,9 +518,12 @@ impl<L: Loader> App<L> {
         }
     }
 
-    /// What the scripts asked of the platform since the last call: quit, or swap full
-    /// screen and window.
+    /// What the scripts asked of the platform since the last call: quit, swap full screen
+    /// and window, or persist the chosen language.
     pub fn take_request(&mut self) -> Option<HostRequest> {
+        if let Some(code) = self.language_request.take() {
+            return Some(HostRequest::Language(code));
+        }
         match &mut self.state {
             Some(State::Running(game)) => game
                 .scene
@@ -583,6 +640,89 @@ impl<L: Loader> App<L> {
                         }
                         scene.loader.recycle(image.rgba);
                     }
+                    (Request::Index(Archive::SCRIPT), Asset::Index(entries))
+                        if self.lang_reload.is_some() =>
+                    {
+                        let count = entries
+                            .iter()
+                            .map(|e| e.id.0 as usize + 1)
+                            .max()
+                            .unwrap_or(0);
+                        self.scripts.files = std::iter::repeat_with(|| None).take(count).collect();
+                        self.scripts.listed = entries.len();
+                        self.scripts.missing = entries.len();
+                        for entry in &entries {
+                            scene
+                                .loader
+                                .request(Request::Bytes(Archive::SCRIPT, entry.id));
+                        }
+                        scene.pending += entries.len();
+                        if let Some(reload) = &mut self.lang_reload {
+                            reload.scripts_listed = true;
+                        }
+                    }
+                    (Request::Index(Archive::SYSTEM), Asset::Index(entries))
+                        if self.lang_reload.is_some() =>
+                    {
+                        match (
+                            find(&entries, FONT_SHEETS[0]),
+                            find(&entries, FONT_SHEETS[1]),
+                        ) {
+                            (Some(a), Some(b)) => {
+                                scene
+                                    .loader
+                                    .request(Request::FontSheet(Archive::SYSTEM, a, 0));
+                                scene.loader.request(Request::FontSheet(
+                                    Archive::SYSTEM,
+                                    b,
+                                    FONT_A_HEIGHT,
+                                ));
+                                scene.pending += 2;
+                            }
+                            _ => {
+                                self.lang_reload = None;
+                                self.stop(format!(
+                                    "system.mpk ne contient pas la police du jeu.\n\n{}",
+                                    self.hint
+                                ));
+                                return self.redraw_needed();
+                            }
+                        }
+                    }
+                    (Request::Bytes(Archive::SCRIPT, id), Asset::Bytes(bytes))
+                        if self.lang_reload.is_some() =>
+                    {
+                        if let Some(slot) = self.scripts.files.get_mut(id.0 as usize)
+                            && slot.replace(bytes).is_none()
+                        {
+                            self.scripts.missing -= 1;
+                        }
+                    }
+                    (Request::FontSheet(..), Asset::FontSheet(sheet))
+                        if self.lang_reload.is_some() =>
+                    {
+                        // INVARIANT: guard checked `self.lang_reload.is_some()`.
+                        let prev = self.lang_reload.as_mut().and_then(|r| r.sheet.take());
+                        match prev {
+                            None => {
+                                if let Some(reload) = &mut self.lang_reload {
+                                    reload.sheet = Some(sheet);
+                                }
+                            }
+                            Some(other) => match self.upload_font(other, sheet) {
+                                Ok(font) => {
+                                    if let Some(reload) = &mut self.lang_reload {
+                                        reload.font = Some(font);
+                                    }
+                                }
+                                Err(message) => {
+                                    self.lang_reload = None;
+                                    self.stop(message);
+                                    return self.redraw_needed();
+                                }
+                            },
+                        }
+                    }
                     (Request::Bytes(Archive::SYSTEM, _), Asset::Bytes(bytes)) => {
                         if let Some(sound) = &mut scene.sound {
                             sound.set_table(bytes);
@@ -594,6 +734,33 @@ impl<L: Loader> App<L> {
                         }
                     }
                     (request, _) => tracing::warn!(?request, "unexpected answer"),
+                }
+                if let Some(reload) = &mut self.lang_reload
+                    && reload.scripts_listed
+                    && self.scripts.missing == 0
+                    && reload.font.is_some()
+                {
+                    // INVARIANT: checked `reload.font.is_some()` above.
+                    let font = reload.font.take().expect("font checked above");
+                    self.lang_reload = None;
+                    let old_font = game.scene.set_font(font);
+                    self.renderer.remove(old_font);
+                    if let Err(error) = game.vm.reload_scripts(&mut self.scripts) {
+                        self.stop(format!("Erreur de script : {error}"));
+                        return self.redraw_needed();
+                    }
+                    game.screens.on_language_reloaded(&mut game.vm);
+                    if game.scene.draws_menus() {
+                        game.screens.draw_menus(&mut game.vm);
+                    }
+                    if game.scene.draws_message_box() {
+                        game.screens.draw_message_box(&game.vm);
+                    }
+                    self.dirty = true;
+                    tracing::info!(
+                        code = %self.languages[self.language_index].code,
+                        "language reloaded"
+                    );
                 }
                 self.state = Some(State::Running(game));
             }
@@ -608,6 +775,21 @@ impl<L: Loader> App<L> {
             Some(State::Running(game)) => {
                 let scene = &mut game.scene;
                 scene.pending = scene.pending.saturating_sub(1);
+                if self.lang_reload.is_some()
+                    && matches!(
+                        request,
+                        Request::Index(..)
+                            | Request::Bytes(Archive::SCRIPT, _)
+                            | Request::FontSheet(..)
+                    )
+                {
+                    self.lang_reload = None;
+                    self.stop(format!(
+                        "Impossible de charger la langue choisie.\n\n{}\n\n({error:#})",
+                        self.hint
+                    ));
+                    return;
+                }
                 match request {
                     Request::Png(Archive::MASK, id) => {
                         scene.mask(id.0 as usize, None);
@@ -643,6 +825,21 @@ impl<L: Loader> App<L> {
         asset: Asset,
     ) -> State<L> {
         match (request, asset) {
+            (Request::Languages, Asset::Languages(langs)) => {
+                let index = self
+                    .preferred_language
+                    .as_deref()
+                    .and_then(|pref| langs.iter().position(|l| l.code == pref))
+                    .unwrap_or(0);
+                if let Some(chosen) = langs.get(index) {
+                    tracing::info!(code = %chosen.code, label = %chosen.label, "selected language");
+                    loader.set_language(Some(chosen.code.clone()));
+                }
+                self.languages = langs;
+                self.language_index = index;
+                loader.request(Request::Index(Archive::SCRIPT));
+                loader.request(Request::Index(Archive::SYSTEM));
+            }
             (Request::Index(archive), Asset::Index(entries)) if archive == Archive::SCRIPT => {
                 let count = entries
                     .iter()
@@ -710,11 +907,9 @@ impl<L: Loader> App<L> {
                             scene.loader.request(Request::Bytes(Archive::SYSTEM, id));
                             scene.pending += 1;
                         }
-                        State::Running(Box::new(Running {
-                            scene,
-                            vm,
-                            screens: Screens::default(),
-                        }))
+                        let mut screens = Screens::default();
+                        screens.set_languages(&self.languages, self.language_index);
+                        State::Running(Box::new(Running { scene, vm, screens }))
                     }
                     Err(error) => State::Message(format!("Erreur de script : {error}")),
                 }

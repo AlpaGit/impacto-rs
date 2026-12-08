@@ -21,8 +21,8 @@ use std::time::Duration;
 use anyhow::{Context, Result, anyhow, ensure};
 use ureq::tls::{RootCerts, TlsConfig, TlsProvider};
 
-use super::pack::{self, ArchiveIndex, MANIFEST, PackEntry};
-use super::{Archive, EntryInfo, FileId, Source};
+use super::pack::{self, MANIFEST, Manifest, PackEntry};
+use super::{Archive, EntryInfo, FileId, LanguageInfo, Source};
 
 /// Upper bound on a manifest or archive index file (16 MiB); protects against runaway bodies.
 const MAX_TEXT_BYTES: u64 = 16 * 1024 * 1024;
@@ -38,7 +38,11 @@ pub struct PackSource {
     /// Shared HTTP/1.1 + TLS keep-alive pool across worker threads.
     agent: ureq::Agent,
     /// Loaded once; mutex prevents parallel startup workers from fetching `manifest.txt` twice.
-    manifest: Mutex<Option<Arc<Vec<ArchiveIndex>>>>,
+    manifest: Mutex<Option<Arc<Manifest>>>,
+    /// Active language overlay code, or `None` for base archives.
+    language: RwLock<Option<String>>,
+    /// Incremented on language switch so stale in-flight index fetches are not cached.
+    lang_gen: AtomicU64,
     /// Cached parsed archive indexes; read lock only for lookups, never held across I/O.
     indexes: RwLock<HashMap<Archive, Arc<Vec<PackEntry>>>>,
 }
@@ -79,6 +83,8 @@ impl PackSource {
             cache,
             agent: config.into(),
             manifest: Mutex::new(None),
+            language: RwLock::new(None),
+            lang_gen: AtomicU64::new(0),
             indexes: RwLock::new(HashMap::new()),
         })
     }
@@ -87,7 +93,7 @@ impl PackSource {
         self.cache.as_ref().map(|dir| dir.join(rel))
     }
 
-    fn manifest(&self) -> Result<Arc<Vec<ArchiveIndex>>> {
+    fn manifest(&self) -> Result<Arc<Manifest>> {
         let mut slot = self
             .manifest
             .lock()
@@ -123,6 +129,7 @@ impl PackSource {
     }
 
     fn index_of(&self, archive: Archive) -> Result<Arc<Vec<PackEntry>>> {
+        let generation = self.lang_gen.load(Ordering::Acquire);
         {
             let guard = self
                 .indexes
@@ -133,15 +140,27 @@ impl PackSource {
             }
         }
         let manifest = self.manifest()?;
-        let rel = pack::lookup_index(&manifest, archive)?;
-        let parsed = self.load_index(rel)?;
+        let rel = {
+            let lang = self
+                .language
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            // Owned: releases the read lock before network/disk I/O in `load_index`.
+            manifest.lookup_index(lang.as_deref(), archive)?.to_owned()
+        };
+        let parsed = self.load_index(&rel)?;
         let index = Arc::new(parsed);
-        let mut guard = self
-            .indexes
-            .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let entry = guard.entry(archive).or_insert_with(|| Arc::clone(&index));
-        Ok(Arc::clone(entry))
+        if self.lang_gen.load(Ordering::Acquire) == generation {
+            let mut guard = self
+                .indexes
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if self.lang_gen.load(Ordering::Acquire) == generation {
+                let entry = guard.entry(archive).or_insert_with(|| Arc::clone(&index));
+                return Ok(Arc::clone(entry));
+            }
+        }
+        Ok(index)
     }
 
     fn load_index(&self, rel: &str) -> Result<Vec<PackEntry>> {
@@ -192,6 +211,27 @@ impl PackSource {
 }
 
 impl Source for PackSource {
+    async fn languages(&self) -> Result<Vec<LanguageInfo>> {
+        let manifest = self.manifest()?;
+        Ok(manifest.language_infos())
+    }
+
+    fn set_language(&self, code: Option<&str>) {
+        {
+            let mut lang = self
+                .language
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            // Owned: shared across worker threads after the caller returns.
+            *lang = code.map(str::to_owned);
+        }
+        self.lang_gen.fetch_add(1, Ordering::Release);
+        self.indexes
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clear();
+    }
+
     async fn index(&self, archive: Archive) -> Result<Vec<EntryInfo>> {
         let index = self.index_of(archive)?;
         Ok(pack::entry_infos(&index))
@@ -495,6 +535,79 @@ mod tests {
         assert_eq!(
             fs::read(cache.join("script/deadbeef.scx")).unwrap(),
             payload
+        );
+
+        let _ = fs::remove_dir_all(&cache);
+    }
+
+    #[test]
+    fn language_overlay_switches_overridden_archive_and_shares_base() {
+        let fr_script = b"script-fr-content".to_vec();
+        let en_script = b"script-en-content!".to_vec();
+        let shared_bg = b"shared-bg-bytes".to_vec();
+        let manifest = "\
+sg0-pack 1
+bg bg/index-bg.txt
+script script/index-fr.txt
+lang.en ENGLISH
+lang.en.script script/index-en.txt
+lang.fr FRANÇAIS
+lang.fr.script script/index-fr.txt
+"
+        .as_bytes()
+        .to_vec();
+        let idx_bg = format!(
+            "sg0-pack-index 1\n0\t{}\torig\tbg0.png\tBG0.png\n",
+            shared_bg.len()
+        )
+        .into_bytes();
+        let idx_fr = format!(
+            "sg0-pack-index 1\n0\t{}\torig\tfr0.scx\t_startup.scx\n",
+            fr_script.len()
+        )
+        .into_bytes();
+        let idx_en = format!(
+            "sg0-pack-index 1\n0\t{}\torig\ten0.scx\t_startup.scx\n",
+            en_script.len()
+        )
+        .into_bytes();
+        let mut routes = HashMap::new();
+        routes.insert("/pack/manifest.txt".into(), (manifest, false));
+        routes.insert("/pack/bg/index-bg.txt".into(), (idx_bg, false));
+        routes.insert("/pack/bg/bg0.png".into(), (shared_bg.clone(), false));
+        routes.insert("/pack/script/index-fr.txt".into(), (idx_fr, false));
+        routes.insert("/pack/script/fr0.scx".into(), (fr_script.clone(), false));
+        routes.insert("/pack/script/index-en.txt".into(), (idx_en, false));
+        routes.insert("/pack/script/en0.scx".into(), (en_script.clone(), false));
+
+        let server = TestServer::start(routes);
+        let cache = temp_cache_dir("lang");
+        let source = PackSource::new(server.base.clone(), Some(cache.clone())).unwrap();
+
+        let langs = pollster::block_on(source.languages()).unwrap();
+        assert_eq!(langs.len(), 2);
+        // Base script matches `fr`, so `fr` is listed first as the pack's primary language.
+        assert_eq!(langs[0].code, "fr");
+        assert_eq!(langs[1].code, "en");
+
+        source.set_language(Some("fr"));
+        assert_eq!(
+            pollster::block_on(source.read(Archive::SCRIPT, FileId(0), Vec::new())).unwrap(),
+            fr_script
+        );
+        assert_eq!(
+            pollster::block_on(source.read(Archive::BG, FileId(0), Vec::new())).unwrap(),
+            shared_bg
+        );
+
+        source.set_language(Some("en"));
+        assert_eq!(
+            pollster::block_on(source.read(Archive::SCRIPT, FileId(0), Vec::new())).unwrap(),
+            en_script
+        );
+        assert_eq!(
+            pollster::block_on(source.read(Archive::BG, FileId(0), Vec::new())).unwrap(),
+            shared_bg
         );
 
         let _ = fs::remove_dir_all(&cache);

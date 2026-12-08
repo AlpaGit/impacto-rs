@@ -26,6 +26,7 @@ use sg0_menus::tips::{TipBody, TipsMenu, TipsState, TipsTable, read_progress};
 use sg0_menus::title::TitleMenu;
 use sg0_menus::{DrawList, GameRand, Language, MenuInput, ScriptVars, Surface};
 
+use crate::assets::LanguageInfo;
 use crate::backlog::{BacklogLines, BacklogQueue};
 use crate::menu::{Backgrounds, background};
 use crate::message_layout::{Format, Layout, TextVars, TipText};
@@ -215,6 +216,25 @@ impl Screens {
         let mut vars = Staged { vm, writes };
         phone.measure_loaded(&mut vars, vm.phone(), &Texts(vm));
         self.flush_writes(vm);
+    }
+
+    /// Configures the Options language selector when two or more languages are available.
+    pub fn set_languages(&mut self, languages: &[LanguageInfo], current: usize) {
+        // Temporary slice of borrowed labels, built once at startup.
+        let labels: Vec<&str> = languages.iter().map(|l| l.label.as_str()).collect();
+        self.options.set_languages(&labels, current);
+    }
+
+    /// Returns the newly chosen language index if the player switched languages in Options.
+    pub fn take_language_change(&mut self) -> Option<usize> {
+        self.options.take_language_change()
+    }
+
+    /// Refreshes cached script-derived tables and layouts after hot-reloading a new language.
+    pub fn on_language_reloaded(&mut self, vm: &mut Vm) {
+        self.tips_table = None;
+        self.tip_text.clear();
+        self.on_save_loaded(vm);
     }
 
     fn flush_writes(&mut self, vm: &mut Vm) {
@@ -450,6 +470,12 @@ impl NativeHost for Screens {
     }
 
     fn native(&mut self, vm: &mut Vm, call: &NativeCall<'_>) -> Native {
+        if (call.op, call.kind) == (Op::Phone, 2) {
+            // `Vm::read_message_input` turns a click/tap on `PhoneWidget` into `CUSTOM[22]`;
+            // pull that bit into `self.input` so `PhoneScreen::close_keys` closes the phone
+            // instead of letting `rine::update_replies` treat the click as a reply pick.
+            self.input.pressed |= vm.input_mut().pressed & impacto_vm::pad::CUSTOM[22];
+        }
         let before = self.input;
         let mut phone_request: Option<PhoneRequest> = None;
         let Self {

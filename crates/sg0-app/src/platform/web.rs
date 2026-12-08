@@ -19,7 +19,9 @@ use web_sys::{Blob, File, OffscreenCanvas};
 use crate::app::App;
 use crate::assets::http::PackSource;
 use crate::assets::range::{RangeRead, RangeSource};
-use crate::assets::{Archive, EntryInfo, FileId, Loaded, Loader, Request, RgbaImage, Source};
+use crate::assets::{
+    Archive, EntryInfo, FileId, LanguageInfo, Loaded, Loader, Request, RgbaImage, Source,
+};
 use crate::controls::{Button, TouchPhase};
 use crate::movie::MovieCommand;
 use crate::render;
@@ -71,6 +73,19 @@ enum WebSource {
 }
 
 impl Source for WebSource {
+    async fn languages(&self) -> Result<Vec<LanguageInfo>> {
+        match self {
+            Self::Pack(source) => source.languages().await,
+            Self::Folder(_) => Ok(Vec::new()),
+        }
+    }
+
+    fn set_language(&self, code: Option<&str>) {
+        if let Self::Pack(source) = self {
+            source.set_language(code);
+        }
+    }
+
     async fn index(&self, archive: Archive) -> Result<Vec<EntryInfo>> {
         match self {
             Self::Pack(source) => source.index(archive).await,
@@ -116,6 +131,10 @@ impl Loader for WebLoader {
         });
     }
 
+    fn set_language(&mut self, code: Option<String>) {
+        self.source.set_language(code.as_deref());
+    }
+
     fn recycle(&mut self, image: RgbaImage) {
         self.images.borrow_mut().push(image);
     }
@@ -158,8 +177,9 @@ impl WebApp {
         height: u32,
         wake: js_sys::Function,
         seed: u32,
+        lang: Option<String>,
     ) -> Result<WebApp, JsError> {
-        start(canvas, pack, files, webgl, width, height, wake, seed)
+        start(canvas, pack, files, webgl, width, height, wake, seed, lang)
             .await
             .map_err(|e| JsError::new(&format!("{e:#}")))
     }
@@ -191,7 +211,7 @@ impl WebApp {
     }
 
     /// What the scripts asked of the page since the last call: "exit", "fullscreen",
-    /// "fullscreen-on" or "fullscreen-off".
+    /// "fullscreen-on", "fullscreen-off", or "lang:<code>".
     #[wasm_bindgen(js_name = takeRequest)]
     pub fn take_request(&mut self) -> Option<String> {
         let request = match self.app.take_request()? {
@@ -200,6 +220,7 @@ impl WebApp {
             // The page has no window size; only full screen applies.
             HostRequest::Display(display) if display.full_screen => "fullscreen-on",
             HostRequest::Display(_) => "fullscreen-off",
+            HostRequest::Language(code) => return Some(format!("lang:{code}")),
         };
         Some(request.to_owned())
     }
@@ -403,6 +424,7 @@ async fn start(
     height: u32,
     wake: js_sys::Function,
     seed: u32,
+    lang: Option<String>,
 ) -> Result<WebApp> {
     let (width, height) = (width.max(1), height.max(1));
     canvas.set_width(width);
@@ -458,6 +480,7 @@ async fn start(
         seed,
         Some(controller),
         Some(store),
+        lang,
     );
     let config = wgpu::SurfaceConfiguration {
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT,

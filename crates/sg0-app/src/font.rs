@@ -122,6 +122,11 @@ impl Font {
         }
     }
 
+    /// The GPU coverage texture holding both font sheets.
+    pub fn texture(&self) -> TextureId {
+        self.texture
+    }
+
     /// Merges the bounds of a sheet into `ink` (all glyphs, [`NO_INK`] at first).
     pub fn merge_ink(ink: &mut [[u8; 2]], sheet: &Sheet) {
         for (bounds, part) in ink[sheet.first_cell as usize..].iter_mut().zip(&sheet.ink) {

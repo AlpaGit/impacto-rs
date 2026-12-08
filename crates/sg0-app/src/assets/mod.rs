@@ -78,9 +78,29 @@ pub struct EntryInfo {
     pub size: u64,
 }
 
+/// One language overlay offered by a data source (web pack manifest or local `lang/` folder).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LanguageInfo {
+    /// Short plain code (`"en"`, `"fr"`...).
+    pub code: String,
+    /// Display label shown in Options (`"ENGLISH"`, `"FRANÇAIS"`...).
+    pub label: String,
+}
+
 /// Where the game files come from. Every source answers asynchronously, even a local one,
 /// so that the engine is written once for all of them.
 pub trait Source {
+    /// Languages offered by this source; empty when there are no language overlays.
+    fn languages(&self) -> impl Future<Output = Result<Vec<LanguageInfo>>> {
+        async { Ok(Vec::new()) }
+    }
+
+    /// Selects the active language overlay (`None` for the base archives) and clears cached
+    /// indexes/handles so subsequent reads come from the new language.
+    fn set_language(&self, code: Option<&str>) {
+        let _ = code;
+    }
+
     /// The entries of `archive`, sorted by id.
     fn index(&self, archive: Archive) -> impl Future<Output = Result<Vec<EntryInfo>>>;
 
@@ -100,6 +120,8 @@ pub type Rect = [u32; 4];
 /// What the engine asks a [`Loader`] for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Request {
+    /// Available language overlays of the source.
+    Languages,
     Index(Archive),
     /// An entry as it is (scripts).
     Bytes(Archive, FileId),
@@ -121,6 +143,7 @@ pub enum Request {
 /// What a request gives.
 #[derive(Debug)]
 pub enum Asset {
+    Languages(Vec<LanguageInfo>),
     Index(Vec<EntryInfo>),
     Bytes(Vec<u8>),
     Image(Image),
@@ -183,6 +206,11 @@ pub trait Loader {
     /// Starts loading; the result comes back later as a [`Loaded`].
     fn request(&mut self, request: Request);
 
+    /// Switches the source's active language overlay for subsequent requests.
+    fn set_language(&mut self, code: Option<String>) {
+        let _ = code;
+    }
+
     /// Gives back an image the engine is done with, so its buffer is reused.
     fn recycle(&mut self, image: RgbaImage);
 }
@@ -203,6 +231,10 @@ pub async fn load<S: Source>(
     image: RgbaImage,
 ) -> Loaded {
     let (archive, id, decode) = match request {
+        Request::Languages => {
+            let result = source.languages().await.map(Asset::Languages);
+            return Loaded { request, result };
+        }
         Request::Index(archive) => {
             let result = source.index(archive).await.map(Asset::Index);
             return Loaded { request, result };

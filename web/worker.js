@@ -64,7 +64,7 @@ self.addEventListener('message', async ({ data }) => {
         const seed = (Math.random() * 0x100000000) >>> 0;
         app = await WebApp.start(
           data.canvas, data.pack ?? undefined, data.files ?? undefined,
-          data.webgl, data.width, data.height, wake, seed);
+          data.webgl, data.width, data.height, wake, seed, data.lang ?? undefined);
         if (size) app.resize(size.width, size.height);
         if (movies) app.setMoviePlayer(true);
         wake();

@@ -4,7 +4,7 @@
 //! other file has a content-derived name and may be cached forever, by the HTTP cache and by
 //! the service worker (`web/sw.js`), which keeps what was loaded available offline.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
 
@@ -13,13 +13,17 @@ use wasm_bindgen::{JsCast, JsValue};
 use wasm_bindgen_futures::JsFuture;
 use web_sys::{RequestCache, RequestInit, Response, WorkerGlobalScope};
 
-use super::pack::{self, ArchiveIndex, MANIFEST, PackEntry};
-use super::{Archive, EntryInfo, FileId, Source};
+use super::pack::{self, MANIFEST, Manifest, PackEntry};
+use super::{Archive, EntryInfo, FileId, LanguageInfo, Source};
 
 pub struct PackSource {
     /// Ends with `/`.
     base: String,
-    manifest: RefCell<Option<Rc<Vec<ArchiveIndex>>>>,
+    manifest: RefCell<Option<Rc<Manifest>>>,
+    /// Active language overlay code, or `None` for base archives.
+    language: RefCell<Option<String>>,
+    /// Incremented on language switch so stale in-flight index fetches are not cached.
+    lang_gen: Cell<u32>,
     // Rc: a read holds its archive's index across awaits without holding the RefCell.
     indexes: RefCell<HashMap<Archive, Rc<Vec<PackEntry>>>>,
 }
@@ -32,6 +36,8 @@ impl PackSource {
         Self {
             base,
             manifest: RefCell::new(None),
+            language: RefCell::new(None),
+            lang_gen: Cell::new(0),
             indexes: RefCell::new(HashMap::new()),
         }
     }
@@ -40,7 +46,7 @@ impl PackSource {
         &self.base
     }
 
-    async fn manifest(&self) -> Result<Rc<Vec<ArchiveIndex>>> {
+    async fn manifest(&self) -> Result<Rc<Manifest>> {
         if let Some(manifest) = &*self.manifest.borrow() {
             return Ok(Rc::clone(manifest));
         }
@@ -55,17 +61,35 @@ impl PackSource {
         if let Some(index) = self.indexes.borrow().get(&archive) {
             return Ok(Rc::clone(index));
         }
+        let generation = self.lang_gen.get();
         let manifest = self.manifest().await?;
-        let path = pack::lookup_index(&manifest, archive)?;
-        let url = format!("{}{path}", self.base);
+        let url = {
+            let lang = self.language.borrow();
+            let path = manifest.lookup_index(lang.as_deref(), archive)?;
+            format!("{}{path}", self.base)
+        };
         let text = fetch_text(&url, RequestCache::Default).await?;
         let index = Rc::new(pack::parse_index(&text).with_context(|| url.clone())?);
-        self.indexes.borrow_mut().insert(archive, Rc::clone(&index));
+        if self.lang_gen.get() == generation {
+            self.indexes.borrow_mut().insert(archive, Rc::clone(&index));
+        }
         Ok(index)
     }
 }
 
 impl Source for PackSource {
+    async fn languages(&self) -> Result<Vec<LanguageInfo>> {
+        let manifest = self.manifest().await?;
+        Ok(manifest.language_infos())
+    }
+
+    fn set_language(&self, code: Option<&str>) {
+        // Owned: persists across asynchronous fetch calls.
+        *self.language.borrow_mut() = code.map(str::to_owned);
+        self.lang_gen.set(self.lang_gen.get().wrapping_add(1));
+        self.indexes.borrow_mut().clear();
+    }
+
     async fn index(&self, archive: Archive) -> Result<Vec<EntryInfo>> {
         let index = self.index_of(archive).await?;
         Ok(pack::entry_infos(&index))

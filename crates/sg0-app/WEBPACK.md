@@ -17,6 +17,46 @@ gardées. La commande est incrémentale : un fichier déjà présent (même cont
 n'est pas réécrit. Chaque fichier est écrit sous un nom temporaire puis renommé, si bien
 qu'un paquet en cours de mise à jour reste cohérent.
 
+### Surcouches de langues (`--lang`)
+
+Plusieurs langues (par exemple anglais d'origine et patch français) peuvent coexister dans le
+même paquet en partageant plus de 99 % des fichiers (`bg`, `chara`, `voice`, `bgm`, `se`,
+`movie`...) :
+
+```sh
+sg0-app pack --lang fr <USRDIR-fr> <dossier-du-paquet>
+sg0-app pack --lang en <USRDIR-en> <dossier-du-paquet>
+```
+
+Avec `--lang <code>` (et en option `--label <NOM>`), sans noms d'archives explicites, la
+commande n'empaquette que les archives présentes parmi `script`, `system` et `manual`. Les
+entrées identiques entre langues sont dédupliquées par leur empreinte XXH3-128 dans les mêmes
+dossiers `<archive>/`, et le manifeste enregistre chaque surcouche sans toucher aux archives
+de base :
+
+```text
+sg0-pack 1
+bg bg/index-00e6b1705bf58fef17bdc634a2246a77.txt
+script script/index-1111...txt
+system system/index-2222...txt
+lang.en ENGLISH
+lang.en.script script/index-aaaa...txt
+lang.en.system system/index-bbbb...txt
+lang.fr FRANCAIS
+lang.fr.script script/index-1111...txt
+lang.fr.system system/index-2222...txt
+```
+
+Lorsque le manifeste déclare au moins deux langues, la page 0 des Options affiche la ligne
+`LANGUE / LANGUAGE` ; changer de langue recharge `script`, `system` et `manual` à chaud en
+gardant les sauvegardes compatibles, et mémorise le choix (`localStorage` sur le web,
+`language.txt` à côté des sauvegardes sur PC et Android). La langue dont l'index `script`
+correspond à l'archive `script` de base sert de langue par défaut au premier lancement.
+
+Sur PC et Android avec un `USRDIR` local, on obtient le même sélecteur en plaçant des
+dossiers `USRDIR/lang/<code>/` contenant uniquement les `.mpk` de la langue (`script.mpk`,
+`system.mpk` et éventuellement `manual.mpk`, plus un fichier `label.txt` facultatif).
+
 ## Format (version 1)
 
 ```text
@@ -51,7 +91,8 @@ L'icône de la page vient du `Game.exe` de l'utilisateur, jamais de ce dépôt :
 
 ### `manifest.txt`
 
-Texte UTF-8, une ligne par archive, triées par nom :
+Texte UTF-8, une ligne par archive (triées par nom), suivie des éventuelles surcouches de
+langues (`lang.<code> <libellé>` et `lang.<code>.<archive> <archive/index-<hash>.txt>`) :
 
 ```text
 sg0-pack 1
