@@ -66,6 +66,9 @@ Verified improvements and deviations:
   LANGUE / LANGUAGE row at its bottom, drawn like the other rows (its rows 120 pixels apart
   instead of 144 to clear the footer); with one language the screen is the game's to the pixel,
   and the choice lives in the app's settings, not in the game's system data.
+  For touch screens, which have no keys: a tap on a footer's "back" hint (and on the options'
+  "defaults" hint) does what its key does, and on the phone the handset's own button and the
+  bar's home icon go back one screen.
 - **Movies (`sg0-movies`, `sg0-movie-convert`)**: verified against `Game.exe` (`0x47DB70`,
   `0x4B23F0`). Movie IDs index the game's 38-slot table at `0xDCF998` (33 occupied), not
   alphabetical directory order. Frame positions exposed to scripts match `Game.exe`'s integer-fps

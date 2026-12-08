@@ -90,6 +90,9 @@ const SF_HELD: usize = 2747;
 const LAYER_ROWS: u8 = 0x16;
 /// Hit layer of the dialogs' answers.
 const LAYER_DIALOG: u8 = 0x19;
+/// Hit layer of the handset's button and the bar's home icon, which go back (not in
+/// `Game.exe`).
+const LAYER_BACK: u8 = 0x1B;
 /// Hit layer of the handset, which keeps clicks from the scene behind.
 const LAYER_BODY: u8 = 0x14;
 /// Frames of the red phone turning in (`Game.exe` 0x5CB668): sheet `phone3` source x, y
@@ -184,6 +187,12 @@ impl PhoneScreen {
         input: &mut MenuInput,
         hits: &[HitRect],
     ) -> Option<PhoneRequest> {
+        // Not in `Game.exe`: a tap on the handset's button or on the bar's home icon is the
+        // right click, back one screen, so touch screens can leave every level.
+        if input.click && (0..2).any(|i| input.over(hits, LAYER_BACK, i)) {
+            input.click = false;
+            input.right_click = true;
+        }
         let tables = &phone.tables;
         let mut request = None;
         match vars.work(sw::MODE) {
@@ -376,6 +385,13 @@ impl PhoneScreen {
             0,
             Rect::new(x + 1362.0, y - 84.0, 498.0, 1008.0),
         );
+        // The red phone's round button, the WOXIA's bar under its screen.
+        let button = if handset == Surface::PHONE {
+            Rect::new(x + 1581.0, y + 818.0, 60.0, 60.0)
+        } else {
+            Rect::new(x + 1545.0, y + 956.0, 130.0, 46.0)
+        };
+        out.hit(LAYER_BACK, 0, button);
     }
 
     /// Something is moving: the slide, the pick-up.
@@ -512,6 +528,8 @@ fn draw_bottom_bar([x, y]: [f32; 2], a: Alpha, out: &mut DrawList) {
         y + 756.0,
         a,
     );
+    // Its home icon.
+    out.hit(LAYER_BACK, 1, Rect::new(x + 1446.0, y + 756.0, 80.0, 60.0));
 }
 
 /// `Game.exe` 0x4762C0: the status bar, its battery (flag 2746) and the new message mark.
@@ -552,4 +570,55 @@ fn draw_glass([x, y]: [f32; 2], a: Alpha, out: &mut DrawList) {
         y + 24.0,
         a,
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::input::tap_on;
+    use crate::script::testing::Vars;
+    use crate::text::testing::Glyphs;
+
+    struct Silent;
+
+    impl PhoneSound for Silent {
+        fn ring(&mut self, _: u16) {}
+        fn stop_ring(&mut self) {}
+    }
+
+    /// Draws the phone, then taps hit `(layer, index)` of that draw.
+    fn tap(screen: &mut PhoneScreen, vars: &mut Vars, phone: &Phone, (layer, index): (u8, u16)) {
+        let mut list = DrawList::with_capacity(512);
+        screen.draw(vars, phone, &Glyphs::of(&[]), &mut list);
+        let mut input = tap_on(list.hits(), layer, index);
+        screen.update(vars, phone, &mut Silent, &mut input, list.hits());
+    }
+
+    #[test]
+    fn a_finger_opens_an_app_goes_back_and_puts_the_phone_away() {
+        let phone = Phone::default();
+        let mut screen = PhoneScreen::new(Language::English);
+        let mut vars = Vars::new();
+        for (w, v) in [
+            (sw::HANDSET, 0),
+            (sw::SLIDE, 29),
+            (sw::MODE, 1),
+            (sw::HOME, 0x100),
+        ] {
+            vars.set_work(w, v);
+        }
+        // The contacts icon, then the red phone's button.
+        tap(&mut screen, &mut vars, &phone, (0x15, 0));
+        assert_eq!(vars.work(sw::MODE), 9);
+        tap(&mut screen, &mut vars, &phone, (LAYER_BACK, 0));
+        assert_eq!(vars.work(sw::MODE), 1);
+        // The options icon, then the bar's home icon.
+        tap(&mut screen, &mut vars, &phone, (0x15, 3));
+        assert_eq!(vars.work(sw::MODE), 3);
+        tap(&mut screen, &mut vars, &phone, (LAYER_BACK, 1));
+        assert_eq!(vars.work(sw::MODE), 1);
+        // Home: back is the right click, which puts the phone away at once (0x4712A0).
+        tap(&mut screen, &mut vars, &phone, (LAYER_BACK, 0));
+        assert!(vars.flag(SF_CLOSE));
+    }
 }

@@ -769,6 +769,7 @@ impl Album {
                 let src = Rect::new(0.0, 2250.0, 1920.0, 78.0);
                 out.sprite(EXMENU, src, 0.0, GUIDE_Y, self.fade << 4);
                 out.hit(4, 0, Rect::new(754.0, 973.0, 1126.0, 60.0));
+                crate::input::footer_back(out, 1656.0);
             } else {
                 out.hit(4, 1, Rect::new(0.0, 972.0, 1920.0, 108.0));
             }

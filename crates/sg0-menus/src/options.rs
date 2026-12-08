@@ -17,7 +17,7 @@
 use crate::draw::{Alpha, Blend, DrawCmd, DrawList, HitRect, Rect, Surface};
 use crate::emblem::{Emblem, Which};
 use crate::input::{
-    ACCEPT, CANCEL, DOWN, LEFT, LOCK, MenuInput, NEXT_PAGE, RIGHT, SHOULDERS, UP, X,
+    self, ACCEPT, CANCEL, DOWN, LEFT, LOCK, MenuInput, NEXT_PAGE, RESET, RIGHT, SHOULDERS, UP, X,
 };
 use crate::script::{SW_SCREENCT, ScriptVars};
 use crate::text;
@@ -429,6 +429,10 @@ const SPACE_GLYPH: u16 = 0x3F;
 /// preferred, as the unpatched font draws it too.
 const PATCH_CELLS: std::ops::RangeInclusive<u16> = 0x118..=0x138;
 
+/// The footer's "defaults" hint: a tap presses Delete (custom 17), which the script answers
+/// with its question and `Option(4)`.
+const FOOTER_DEFAULTS: u16 = 1;
+
 /// Set by the screen when the player leaves it.
 const SF_OPTIONSCLOSE: usize = 1830;
 /// The page shown, for the script.
@@ -592,6 +596,10 @@ impl OptionsMenu {
         input: &mut MenuInput,
         hits: &[HitRect],
     ) {
+        input.tap_footer_back(hits);
+        if input.tap_footer(hits, FOOTER_DEFAULTS) {
+            input.pressed |= RESET;
+        }
         self.pulse += 0.04;
         if self.pulse > 2.0 {
             self.pulse = 0.0;
@@ -940,6 +948,9 @@ impl OptionsMenu {
             // INVARIANT: tab < 4.
             out.hit(0, tab as u16, Rect::new(172.0, y, 472.0, 145.0));
         }
+        // The footer's "defaults" and "back" hints, for touch screens.
+        input::footer_hint(out, FOOTER_DEFAULTS, 1336.0, 1528.0);
+        input::footer_back(out, 1690.0);
         if let Some(tab) = self.tab_hover.take() {
             let glow = Rect::new(2496.0, 2172.0, 576.0, 264.0);
             out.sprite(Surface::CONFIG, glow, 108.0, tab as f32 * 180.0, 256);
@@ -1290,6 +1301,38 @@ mod tests {
         let mut list = DrawList::with_capacity(256);
         menu.draw(vars, config, &mut list);
         list
+    }
+
+    /// A tap on hit `(layer, index)` of the screen as drawn now.
+    fn tap(
+        menu: &mut OptionsMenu,
+        vars: &mut Vars,
+        config: &mut Config,
+        (layer, index): (u8, u16),
+    ) -> MenuInput {
+        let list = drawn(menu, vars, config);
+        let mut input = input::tap_on(list.hits(), layer, index);
+        menu.update(vars, config, &mut input, list.hits());
+        input
+    }
+
+    #[test]
+    fn a_finger_alone_sets_choices_turns_pages_asks_for_defaults_and_leaves() {
+        let (mut menu, mut vars, mut config) = open();
+        // Row 0's second choice, "no".
+        tap(&mut menu, &mut vars, &mut config, (10, 1));
+        assert_eq!(config.stop_skip_at_events, 0);
+        let footer = (input::LAYER_FOOTER, FOOTER_DEFAULTS);
+        let pressed = tap(&mut menu, &mut vars, &mut config, footer).pressed;
+        assert_ne!(pressed & RESET, 0, "Delete, for the script's question");
+        tap(&mut menu, &mut vars, &mut config, (0, 1));
+        for _ in 0..32 {
+            keys(&mut menu, &mut vars, &mut config, MenuInput::default());
+        }
+        assert_eq!(menu.page, 1);
+        let back = (input::LAYER_FOOTER, input::FOOTER_BACK);
+        tap(&mut menu, &mut vars, &mut config, back);
+        assert!(vars.flag(SF_OPTIONSCLOSE));
     }
 
     #[test]

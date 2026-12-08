@@ -91,7 +91,9 @@ impl HelpMenu {
     }
 
     /// `Help(1)` (`Game.exe` 0x451C60): once the page is in, L1 and R1 held, the wheel or
-    /// a click turn the pages; cancel or a right click leaves. The game also tests two
+    /// a click turn the pages; cancel or a right click leaves. A touch screen's way back is
+    /// the footer's hint, which [`HelpMenu::draw`] registers: the host passes the frame's
+    /// input through [`MenuInput::tap_footer_back`] with the last draw's hits first. The game also tests two
     /// pointer regions (layer 0xC) no draw registers.
     pub fn update(&mut self, vars: &mut impl ScriptVars, input: &mut MenuInput) {
         if input.right_click {
@@ -160,6 +162,7 @@ impl HelpMenu {
         draw_page((self.page, self.slot), sliding as i32, a, pad, out);
         let src = Rect::new(0.0, 120.0, 396.0, 66.0);
         out.sprite(Surface::DATA01, src, 1496.0, 972.0, alpha);
+        crate::input::footer_back(out, 1696.0);
     }
 
     /// A page is still sliding.
@@ -213,6 +216,35 @@ fn draw_number(n: u32, cx: i32, y: f32, a: Alpha, out: &mut DrawList) {
 mod tests {
     use super::*;
     use crate::script::testing::Vars;
+
+    #[test]
+    fn a_finger_turns_the_page_and_leaves_by_the_footer() {
+        let mut help = HelpMenu::default();
+        let mut vars = Vars::new();
+        help.open(&mut vars);
+        vars.set_flag(SF_LOADED, true);
+        vars.set_work(SW_SCREENCT, 32);
+        let mut list = DrawList::with_capacity(32);
+        help.draw(&vars, &PadNames::Numbered([None; ROWS]), &mut list);
+        let mut page = MenuInput {
+            pointer: Some([900.0, 500.0]),
+            click: true,
+            ..MenuInput::default()
+        };
+        page.tap_footer_back(list.hits());
+        help.update(&mut vars, &mut page);
+        assert_eq!(vars.work(SW_PAGE), 1);
+        vars.set_flag(SF_LOADED, true);
+        for _ in 0..SLIDE {
+            help.update(&mut vars, &mut MenuInput::default());
+        }
+        let footer = (crate::input::LAYER_FOOTER, crate::input::FOOTER_BACK);
+        let mut back = crate::input::tap_on(list.hits(), footer.0, footer.1);
+        back.tap_footer_back(list.hits());
+        help.update(&mut vars, &mut back);
+        assert!(vars.flag(SF_DONE) && vars.flag(SF_SCREEN_DONE));
+        assert_eq!(vars.work(SW_PAGE), 1, "the tap did not turn the page");
+    }
 
     #[test]
     fn a_page_turns_once_loaded_and_its_slide_holds_the_next() {

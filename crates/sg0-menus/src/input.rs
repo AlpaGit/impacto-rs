@@ -3,7 +3,7 @@
 
 use impacto_vm::pad;
 
-use crate::draw::HitRect;
+use crate::draw::{DrawList, HitRect, Rect};
 
 /// Logical buttons, the game's `PADcustom` masks (`Game.exe` 0x197A1C0 to 0x197A1D8, the
 /// defaults of [`pad::CUSTOM`]).
@@ -17,11 +17,34 @@ pub const ACCEPT: u32 = pad::CUSTOM[5];
 pub const CANCEL: u32 = pad::CUSTOM[6];
 /// Y: protects a save against overwriting.
 pub const LOCK: u32 = pad::CUSTOM[18];
+/// X (Delete on the keyboard): the options page back to its defaults, after the script's
+/// question (`KeyOnJump(3, 17)`).
+pub const RESET: u32 = pad::CUSTOM[17];
 /// X: a pad button the options screen keeps from the scripts while it changes page.
 pub const X: u32 = pad::X;
 /// L1, R1, L2, R2: change the options page.
 pub const SHOULDERS: u32 = pad::L1 | pad::R1 | pad::L2 | pad::R2;
 pub const NEXT_PAGE: u32 = pad::R1 | pad::R2;
+
+/// Hit layer of the footers' hints a tap can use (not in `Game.exe`, whose footers only
+/// name keys): index [`FOOTER_BACK`] for "back", which every footer ends with.
+pub const LAYER_FOOTER: u8 = 0x7E;
+pub const FOOTER_BACK: u16 = 0;
+/// The footers' band and the right end of their last hint.
+const FOOTER_TOP: f32 = 982.0;
+const FOOTER_HEIGHT: f32 = 60.0;
+const FOOTER_END: f32 = 1880.0;
+
+/// Registers footer hint `index` from x `left` to `right`, so a finger can use it.
+pub fn footer_hint(out: &mut DrawList, index: u16, left: f32, right: f32) {
+    let rect = Rect::new(left, FOOTER_TOP, right - left, FOOTER_HEIGHT);
+    out.hit(LAYER_FOOTER, index, rect);
+}
+
+/// Registers the footer's "back" hint, from x `left` to the footer's end.
+pub fn footer_back(out: &mut DrawList, left: f32) {
+    footer_hint(out, FOOTER_BACK, left, FOOTER_END);
+}
 
 /// One frame of input. The menus consume what they act on by clearing its bits, as the game
 /// does, so that the scripts run after them do not act on it twice.
@@ -61,6 +84,24 @@ impl MenuInput {
         };
         hits.iter()
             .any(|h| h.layer == layer && h.index == index && h.rect.contains(p))
+    }
+
+    /// A tap on footer hint `index` (see [`footer_hint`]): the tap is used up.
+    pub fn tap_footer(&mut self, hits: &[HitRect], index: u16) -> bool {
+        let tapped = self.click && self.over(hits, LAYER_FOOTER, index);
+        if tapped {
+            self.click = false;
+        }
+        tapped
+    }
+
+    /// A tap on the footer's "back" hint becomes the right click, which every screen
+    /// takes as cancel. Not in `Game.exe`: touch screens have no other way back but the
+    /// system's.
+    pub fn tap_footer_back(&mut self, hits: &[HitRect]) {
+        if self.tap_footer(hits, FOOTER_BACK) {
+            self.right_click = true;
+        }
     }
 
     /// The game's "clear the pad" (`Game.exe` 0x45C477): nothing this frame reaches the
@@ -129,10 +170,44 @@ impl PadRepeat {
     }
 }
 
+/// A finger's tap at the centre of hit `(layer, index)` of the last draw, and nothing else:
+/// the click a host sends as a short touch ends.
+///
+/// # Panics
+/// The draw registered no such rectangle.
+#[cfg(test)]
+pub(crate) fn tap_on(hits: &[HitRect], layer: u8, index: u16) -> MenuInput {
+    let r = hits
+        .iter()
+        .find(|h| h.layer == layer && h.index == index)
+        .map(|h| h.rect)
+        .expect("the draw registers this rectangle");
+    MenuInput {
+        pointer: Some([r.x + r.w / 2.0, r.y + r.h / 2.0]),
+        click: true,
+        ..MenuInput::default()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::draw::Rect;
+
+    #[test]
+    fn a_tap_on_the_footers_back_is_the_right_click() {
+        let mut out = DrawList::with_capacity(1);
+        footer_back(&mut out, 1700.0);
+        let mut input = tap_on(out.hits(), LAYER_FOOTER, FOOTER_BACK);
+        input.tap_footer_back(out.hits());
+        assert!(input.right_click && !input.click, "the tap is used up");
+        let mut elsewhere = MenuInput {
+            pointer: Some([100.0, 1000.0]),
+            click: true,
+            ..MenuInput::default()
+        };
+        elsewhere.tap_footer_back(out.hits());
+        assert!(elsewhere.click && !elsewhere.right_click);
+    }
 
     #[test]
     fn pointer_is_over_the_rectangle_of_its_layer_and_index_only() {

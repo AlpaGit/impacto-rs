@@ -115,6 +115,7 @@ impl ExtrasMenu {
         input: &mut MenuInput,
         hits: &[HitRect],
     ) -> Option<u8> {
+        input.tap_footer_back(hits);
         // The game clears the hovers as it draws them.
         self.hover_tab = None;
         self.hover_button = None;
@@ -199,6 +200,11 @@ impl ExtrasMenu {
             return;
         }
         out.sprite(EXMENU, full, 0.0, 0.0, 256);
+        if !self.album.covers_grid() {
+            // The tabs' footers end with "back" at different places.
+            let left = if self.tab == MUSIC { 1704.0 } else { 1674.0 };
+            crate::input::footer_back(out, left);
+        }
         let a = (count * 16) as i32 - 256;
         self.blink = if self.blink + 1 < 120 {
             self.blink + 1
@@ -288,4 +294,78 @@ fn row_number(n: usize, buf: &mut [u8; 20]) -> &[u8] {
         buf[0] = b'0';
     }
     &buf[..len]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::input::{FOOTER_BACK, LAYER_FOOTER, tap_on};
+    use crate::script::testing::Vars;
+    use crate::text::testing::Glyphs;
+
+    struct Nothing;
+
+    impl ExtrasData for Nothing {
+        fn cg_seen(&self, _: u16) -> bool {
+            false
+        }
+        fn track_heard(&self, _: u8) -> bool {
+            true
+        }
+        fn texture_size(&self, _: Surface) -> Option<[f32; 2]> {
+            None
+        }
+    }
+
+    impl MusicChannel for Nothing {
+        fn play(&mut self, _: u8, _: bool, _: bool) {}
+        fn stop(&mut self, _: bool) {}
+        fn status(&self) -> MusicStatus {
+            MusicStatus::default()
+        }
+    }
+
+    impl GameRand for Nothing {
+        fn rand(&mut self) -> u32 {
+            0
+        }
+    }
+
+    #[test]
+    fn a_finger_changes_tabs_and_leaves_by_the_footer() {
+        let mut menu = ExtrasMenu::default();
+        let mut vars = Vars::new();
+        vars.set_work(SW_LAYER, 8);
+        menu.open(&mut vars, &Nothing, &mut Nothing, &mut Nothing);
+        vars.set_work(SW_SCREENCT, 32);
+        let tap = |menu: &mut ExtrasMenu, vars: &mut Vars, (layer, index): (u8, u16)| {
+            let mut list = DrawList::with_capacity(1024);
+            menu.draw(vars, &Nothing, &Glyphs::of(&[]), &mut list);
+            let mut input = tap_on(list.hits(), layer, index);
+            menu.update(
+                vars,
+                &Nothing,
+                &mut Nothing,
+                &mut Nothing,
+                &mut input,
+                list.hits(),
+            );
+        };
+        tap(&mut menu, &mut vars, (0, 1));
+        assert_eq!(menu.tab, MUSIC);
+        // The change fades over 16 frames, which take no input.
+        for _ in 0..16 {
+            let mut idle = MenuInput::default();
+            menu.update(
+                &mut vars,
+                &Nothing,
+                &mut Nothing,
+                &mut Nothing,
+                &mut idle,
+                &[],
+            );
+        }
+        tap(&mut menu, &mut vars, (LAYER_FOOTER, FOOTER_BACK));
+        assert!(vars.flag(SF_EXTRAS_CANCEL));
+    }
 }

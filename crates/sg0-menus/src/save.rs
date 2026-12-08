@@ -229,6 +229,7 @@ impl SaveMenu {
         input: &mut MenuInput,
         hits: &[HitRect],
     ) {
+        input.tap_footer_back(hits);
         if input.right_click {
             input.pressed |= CANCEL;
         }
@@ -332,6 +333,7 @@ impl SaveMenu {
     ) {
         let count = vars.work(SW_SCREENCT);
         let alpha = count * 16;
+        crate::input::footer_back(out, 1686.0);
         out.sprite(
             Surface::SYSM_SAVEMENU,
             Rect::new(0.0, 0.0, 1920.0, 1080.0),
@@ -695,6 +697,25 @@ mod tests {
         assert_eq!(vars.work(SW_SLOTSTATUS), 1);
         assert_eq!(vars.work(SW_SLOTCHAPTER), 3);
         assert!(vars.flag(SF_SLOTLOCKED));
+    }
+
+    #[test]
+    fn a_finger_turns_pages_with_the_tabs_and_leaves_by_the_footer() {
+        let mut saves = Saves::new();
+        let mut vars = Vars::new();
+        vars.set_work(SW_SCREENCT, 16);
+        let mut menu = SaveMenu::default();
+        menu.init(SaveMode::Save, &mut vars, &saves);
+        let mut list = DrawList::with_capacity(256);
+        menu.draw(&vars, &saves, &Glyphs::of(&[]), &mut list);
+        let mut tab = crate::input::tap_on(list.hits(), 1, 3);
+        menu.update(&mut vars, &mut saves, &mut tab, list.hits());
+        assert_eq!(menu.page, 3);
+        let footer = (crate::input::LAYER_FOOTER, crate::input::FOOTER_BACK);
+        let mut back = crate::input::tap_on(list.hits(), footer.0, footer.1);
+        menu.update(&mut vars, &mut saves, &mut back, list.hits());
+        assert_ne!(back.pressed & CANCEL, 0, "cancel, for the script");
+        assert_eq!(back.pressed & ACCEPT, 0);
     }
 
     #[test]

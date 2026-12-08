@@ -298,6 +298,7 @@ impl TipsMenu {
         input: &mut MenuInput,
         hits: &[HitRect],
     ) -> Option<u8> {
+        input.tap_footer_back(hits);
         let pointer_y = input.pointer.map_or(0.0, |p| p[1]);
         if self.drag_list.is_none() && self.drag_text.is_none() {
             if input.right_click {
@@ -530,6 +531,7 @@ impl TipsMenu {
         let a = count * 8;
         let full = Rect::new(0.0, 0.0, 1920.0, 1080.0);
         out.sprite(Surface::SYSM_TIPS, full, 0.0, 0.0, a);
+        crate::input::footer_back(out, 1660.0);
         out.push(DrawCmd::Masked {
             surface: SHEET,
             src: full,
@@ -857,6 +859,39 @@ mod tests {
         fn glyph(&self, _: usize) -> BacklogGlyph {
             BacklogGlyph::Marker(0)
         }
+    }
+
+    #[test]
+    fn a_finger_picks_a_tab_shows_a_tip_and_leaves() {
+        let f = Fixture::new();
+        let mut state = State::default();
+        state.set_bit(0);
+        state.set_bit(3);
+        let mut menu = open(&f, &mut state);
+        let mut vars = Vars::new();
+        vars.set_work(SW_SCREENCT, 32);
+        vars.set_work(SW_TIPSHOWN, NONE as i32);
+        let mut tap = |menu: &mut TipsMenu, state: &mut State, (layer, index): (u8, u16)| {
+            let mut list = DrawList::with_capacity(512);
+            menu.draw(&vars, &f.table, &f.strings, state, &Body, &mut list);
+            let mut input = crate::input::tap_on(list.hits(), layer, index);
+            menu.update(
+                &mut vars,
+                &f.table,
+                state,
+                &mut Body,
+                &mut input,
+                list.hits(),
+            );
+            input
+        };
+        tap(&mut menu, &mut state, (10, 0));
+        assert_eq!(menu.tab, 0);
+        tap(&mut menu, &mut state, (11, 0));
+        assert_eq!(menu.shown, usize::from(menu.lists[0][0]), "the row tapped");
+        let footer = (crate::input::LAYER_FOOTER, crate::input::FOOTER_BACK);
+        let back = tap(&mut menu, &mut state, footer);
+        assert!(back.right_click);
     }
 
     #[test]

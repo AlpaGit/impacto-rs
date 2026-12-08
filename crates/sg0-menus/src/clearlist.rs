@@ -97,7 +97,12 @@ impl ClearList {
     }
 
     /// `Game.exe` 0x4504C0.
+    /// The script closes the list on cancel or a right click (`Unk0058(1, 2)`); for touch
+    /// screens the footer's "back" hint is registered here, and the host turns a tap on it
+    /// into the right click with [`crate::input::MenuInput::tap_footer_back`] before the
+    /// script reads the frame.
     pub fn draw(&self, vars: &impl ScriptVars, strings: &impl Strings, out: &mut DrawList) {
+        crate::input::footer_back(out, 1734.0);
         // The game reads the counter unsigned.
         let count = vars.work(SW_SCREENCT).max(0) as u32;
         let full = Rect::new(0.0, 0.0, 1920.0, 1080.0);

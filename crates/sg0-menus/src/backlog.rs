@@ -186,6 +186,7 @@ impl Backlog {
         hits: &[HitRect],
         lines: &impl BacklogData,
     ) -> Option<LineVoice> {
+        input.tap_footer_back(hits);
         if self.len == 0 {
             return None;
         }
@@ -316,6 +317,7 @@ impl Backlog {
         let alpha = vars.work(crate::script::SW_LAYERALPHA);
         let full = Rect::new(0.0, 0.0, 1920.0, 1080.0);
         out.sprite(Surface::SYSM_SAVEMENU, full, 0.0, 0.0, alpha);
+        crate::input::footer_back(out, 1666.0);
         out.push(DrawCmd::Masked {
             surface: Surface::BACKLOG,
             src: full,
@@ -501,6 +503,31 @@ mod tests {
         vars.set_work(SW_VOICECHARACTER + 1, 4);
         let voice = b.update(&vars, &Config::default(), &mut input, &[], lines);
         (voice, input)
+    }
+
+    #[test]
+    fn a_finger_replays_a_line_and_leaves_by_the_footer() {
+        let lines = Lines(20);
+        let mut b = Backlog::default();
+        b.open(&lines);
+        let mut vars = Vars::new();
+        vars.set_work(SW_VOICECHARACTER + 1, 4);
+        vars.set_work(crate::script::SW_LAYERALPHA, 256);
+        let mut list = DrawList::with_capacity(512);
+        b.draw(&vars, &lines, &mut list);
+        let voiced = list
+            .hits()
+            .iter()
+            .find(|h| h.layer == 3 && h.index % 3 == 0)
+            .map(|h| h.index)
+            .expect("a voiced line in view");
+        let mut tap = crate::input::tap_on(list.hits(), 3, voiced);
+        let voice = b.update(&vars, &Config::default(), &mut tap, list.hits(), &lines);
+        assert_eq!(voice.map(|v| v.voice), Some(1000 + u32::from(voiced)));
+        let footer = (crate::input::LAYER_FOOTER, crate::input::FOOTER_BACK);
+        let mut back = crate::input::tap_on(list.hits(), footer.0, footer.1);
+        b.update(&vars, &Config::default(), &mut back, list.hits(), &lines);
+        assert_ne!(back.pressed & CANCEL, 0);
     }
 
     #[test]
