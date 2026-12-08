@@ -25,7 +25,11 @@ qu'un paquet en cours de mise à jour reste cohérent.
   <archive>/index-<hash>.txt                index de l'archive, immuable
   <archive>/<hash>.<ext>                    une entrée, immuable
   <archive>/<hash>.<ext>.gz                 sa copie gzip, facultative
+  favicon.ico, favicon.png                  icône du jeu, facultative
 ```
+
+L'icône de la page vient du `Game.exe` de l'utilisateur, jamais de ce dépôt :
+`python tools/extract-icon.py <dossier-du-jeu> <dossier-du-paquet>` l'écrit dans le paquet.
 
 - `<archive>` est le nom du `.mpk` sans extension, en minuscules (`bg`, `system`, `voice`...).
 - `<hash>` est le XXH3 128 bits du contenu du fichier, en 32 chiffres hexadécimaux

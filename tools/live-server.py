@@ -30,6 +30,7 @@ MIME = {
     ".html": "text/html; charset=utf-8",
     ".css": "text/css",
     ".mp4": "video/mp4",
+    ".ico": "image/x-icon",
 }
 LIVE_TAG = b'<script src="/__live.js"></script>'
 
@@ -218,6 +219,9 @@ def make_handler(args, state):
                 return self.send_bytes(STATUS_PAGE, MIME[".html"])
             if path.startswith("/pack/"):
                 return self.send_file(args.pack, path[len("/pack/"):], immutable=True, gzip_copy=True)
+            # The game's icon, which tools/extract-icon.py puts in the pack: never in a build.
+            if path == "/favicon.ico":
+                return self.send_file(args.pack, "favicon.ico")
             _, _, dist = state.snapshot()
             if dist is None:
                 return self.send_bytes(STATUS_PAGE, MIME[".html"])

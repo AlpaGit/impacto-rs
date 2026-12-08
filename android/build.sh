@@ -7,8 +7,24 @@
 #   ANDROID_HOME      SDK        (default: %LOCALAPPDATA%\Android\Sdk on Windows, ~/Android/Sdk)
 #   ANDROID_NDK_HOME  NDK        (default: newest under D:\android\sdk\ndk, then $ANDROID_HOME/ndk)
 #   ANDROID_KEYSTORE  debug key  (default: D:\android\debug.keystore, created if missing)
+# Launcher icon, optional (Android's default icon without it). The game's icon is not in this
+# repository: it comes from the user's copy.
+#   SG0_ICON          a PNG to use as the icon
+#   SG0_GAME_DIR      the game's folder: its Game.exe icon, through tools/extract-icon.py
 # Usage: android/build.sh
 set -eu
+
+# Made absolute before the build moves to the repository's root.
+absolute() { printf '%s/%s' "$(cd "$(dirname "$1")" && pwd)" "$(basename "$1")"; }
+icon="${SG0_ICON:-}"
+game="${SG0_GAME_DIR:-}"
+if [ -n "$icon" ]; then
+	[ -f "$icon" ] || { echo "SG0_ICON: no file $icon" >&2; exit 1; }
+	icon="$(absolute "$icon")"
+elif [ -n "$game" ]; then
+	[ -d "$game" ] || { echo "SG0_GAME_DIR: no folder $game" >&2; exit 1; }
+	game="$(absolute "$game")"
+fi
 
 root="$(cd "$(dirname "$0")/.." && pwd)"
 min_sdk=26
@@ -66,11 +82,35 @@ lib="target/aarch64-linux-android/release/libsg0_app.so"
 out="target/android"
 rm -rf "$out"
 mkdir -p "$out/apk"
-"$build_tools/aapt2$exe" link --output-to-dir -o "$out/apk" \
-	--manifest android/AndroidManifest.xml \
+manifest=android/AndroidManifest.xml
+resources=
+if [ -z "$icon" ] && [ -n "$game" ]; then
+	python="$(command -v python3 || command -v python || true)"
+	[ -n "$python" ] || { echo "SG0_GAME_DIR needs Python 3 for tools/extract-icon.py" >&2; exit 1; }
+	# A Windows path: MSYS would split "STEINS;GATE 0" at its semicolon when converting it.
+	command -v cygpath >/dev/null && game="$(cygpath -m "$game")"
+	"$python" tools/extract-icon.py "$game" "$out/icon"
+	icon="$out/icon/favicon.png"
+fi
+if [ -n "$icon" ]; then
+	mkdir -p "$out/res/mipmap-xxxhdpi"
+	cp "$icon" "$out/res/mipmap-xxxhdpi/ic_launcher.png"
+	"$build_tools/aapt2$exe" compile --dir "$out/res" -o "$out/res.zip"
+	sed 's|^\( *\)<application$|\1<application android:icon="@mipmap/ic_launcher"|' \
+		android/AndroidManifest.xml >"$out/AndroidManifest.xml"
+	grep -q 'android:icon=' "$out/AndroidManifest.xml" || { echo "no <application in the manifest" >&2; exit 1; }
+	manifest="$out/AndroidManifest.xml"
+	resources="$out/res.zip"
+fi
+# Linked into an archive, then unpacked: with --output-to-dir, aapt2 on Windows does not
+# create the folders of the resources (res/mipmap-xxxhdpi-v4/).
+"$build_tools/aapt2$exe" link -o "$out/linked.apk" \
+	--manifest "$manifest" \
 	-I "$platform/android.jar" \
 	--min-sdk-version "$min_sdk" --target-sdk-version "$target_sdk" \
-	--version-code 1 --version-name 0.1.0
+	--version-code 1 --version-name 0.1.0 \
+	${resources:+"$resources"}
+(cd "$out/apk" && jar --extract --file ../linked.apk)
 mkdir -p "$out/apk/lib/arm64-v8a"
 cp "$lib" "$out/apk/lib/arm64-v8a/"
 # Everything stored, nothing compressed (-0): Android maps the library straight from the
@@ -88,6 +128,7 @@ if [ ! -f "$keystore" ]; then
 fi
 "$build_tools/apksigner$bat" sign --ks "$keystore" --ks-pass pass:android \
 	--key-pass pass:android --out "$out/sg0.apk" "$out/aligned.apk"
-rm -rf "$out/apk" "$out/unaligned.apk" "$out/aligned.apk" "$out/sg0.apk.idsig"
+rm -rf "$out/apk" "$out/unaligned.apk" "$out/aligned.apk" "$out/sg0.apk.idsig" \
+	"$out/linked.apk" "$out/icon" "$out/res" "$out/res.zip" "$out/AndroidManifest.xml"
 
 echo "built $root/$out/sg0.apk"
