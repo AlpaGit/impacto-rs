@@ -253,6 +253,11 @@ impl DrawList {
         &self.hits
     }
 
+    /// Drops the commands pushed after the first `len`.
+    pub(crate) fn truncate_cmds(&mut self, len: usize) {
+        self.cmds.truncate(len);
+    }
+
     pub fn push(&mut self, cmd: DrawCmd) {
         self.cmds.push(cmd);
     }

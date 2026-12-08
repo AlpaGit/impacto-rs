@@ -476,6 +476,18 @@ pub struct Wrap {
 /// Glyphs that count as letters for wrapping besides 1 to 0x3E and 0x4A (`Game.exe`
 /// 0x5CB108).
 const WORD_GLYPHS: [u16; 10] = [71, 92, 68, 66, 69, 70, 202, 203, 216, 217];
+
+/// A glyph that belongs to a word, which a line break does not split (`Game.exe`
+/// 0x461220, 0x45D840). Deliberate improvement: the font's accented letters (é ü ë ö at
+/// 0x10A, 0x10E, 0x10F) and the French patch's (0x118 to 0x12F, then ö, é, Œ, « », ä, ÿ
+/// at 0x131 to 0x137) count too; the game does not count them and breaks French words at
+/// them ("théâ" then "tre"). The same set as sg0-app's message layout.
+fn is_letter(g: u16) -> bool {
+    matches!(
+        g,
+        1..=0x3E | 0x4A | 0x10A | 0x10E | 0x10F | 0x118..=0x12F | 0x131..=0x137
+    ) || WORD_GLYPHS.contains(&g)
+}
 /// The space glyph, dropped at the start of a line.
 const SPACE: u16 = 0x3F;
 /// The game's buffers for one string.
@@ -579,8 +591,10 @@ fn wrap_pieces(out: &mut DrawList, pieces: &[Piece], run: Wrap) {
     }
     let (mut line, mut acc, mut pen) = (0, 0, run.x);
     let mut color = run.color;
-    // The current word's first piece and where it started, while in one.
-    let mut word: Option<(usize, u32)> = None;
+    // The current word's first piece, where it started and the draws before it, while in
+    // one: a word that moves down takes its glyphs drawn so far with it, as the game lays a
+    // whole text out before drawing it (`Game.exe` 0x461220 resets its glyph count).
+    let mut word: Option<(usize, u32, usize)> = None;
     while i < pieces.len() && line < run.end_line {
         match pieces[i] {
             Piece::Glyph(g) => {
@@ -588,19 +602,20 @@ fn wrap_pieces(out: &mut DrawList, pieces: &[Piece], run: Wrap) {
                     i += 1;
                     continue;
                 }
-                let letter = matches!(g, 1..=0x3E | 0x4A) || WORD_GLYPHS.contains(&g);
+                let letter = is_letter(g);
                 if !letter {
                     word = None;
                 } else if word.is_none() {
-                    word = Some((i, acc));
+                    word = Some((i, acc, out.cmds().len()));
                 }
                 let (table, advance) = width(g);
                 acc += advance;
                 if acc > max_width {
-                    if let Some((start, x)) = word
+                    if let Some((start, x, drawn)) = word
                         && x != 0
                     {
                         i = start;
+                        out.truncate_cmds(drawn);
                     }
                     line += 1;
                     acc = 0;
@@ -662,7 +677,7 @@ pub fn wrapped_lines(strings: &impl Strings, s: StrRef, max_width: u32, size: u3
                     i += 1;
                     continue;
                 }
-                let letter = matches!(g, 1..=0x3E | 0x4A) || WORD_GLYPHS.contains(&g);
+                let letter = is_letter(g);
                 if !letter {
                     word = None;
                 } else if word.is_none() {
@@ -896,6 +911,45 @@ mod tests {
         )
         .unwrap();
         assert_eq!(width(text, 28), ((17 * 28) >> 5) + ((32 * 28) >> 5) + 28);
+    }
+
+    #[test]
+    fn accented_letters_keep_their_word_whole() {
+        // "ab aÉb", the line ending inside the second word's É: the whole word goes down.
+        let (a, b, e) = (0x0B, 0x0C, 0x126);
+        let w = |g| glyph_width_in(Font::Phone, g);
+        let s = Glyphs::of(&[&[a, b, SPACE, a, e, b]]);
+        let mut out = DrawList::with_capacity(8);
+        let run = Wrap {
+            x: 0,
+            y: 0,
+            max_width: w(a) + w(b) + w(SPACE) + w(a) + w(e),
+            first_line: 0,
+            end_line: 100,
+            color: 0xFF_FFFF,
+            size: 32,
+            alpha: 256,
+            font: Font::Phone,
+        };
+        let at = StrRef {
+            buffer: 0,
+            index: 0,
+        };
+        draw_wrapped(&mut out, &s, at, run);
+        let starts: Vec<[f32; 2]> = out
+            .cmds()
+            .iter()
+            .filter_map(|c| match c {
+                DrawCmd::Sprite { dst, .. } => Some([dst.x, dst.y]),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            starts[3],
+            [0.0, 48.0],
+            "the second word starts the next line"
+        );
+        assert_eq!(wrapped_lines(&s, at, run.max_width, 32), 2);
     }
 
     #[test]
