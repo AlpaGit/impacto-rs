@@ -71,6 +71,23 @@ impl<'a> Text<'a> {
         }
     }
 
+    /// The string's bytes, from its first through its `0xFF`, read code by code so that a
+    /// `0xFF` inside an operand does not end it; up to the end of `bytes` without one, or up
+    /// to a code this reader does not know. `Game.exe`'s layout (0x4673E0) reads these.
+    pub fn as_bytes(&self) -> &'a [u8] {
+        let mut tokens = self.tokens();
+        loop {
+            let start = tokens.pos;
+            match tokens.read() {
+                Ok(Some(_)) => {}
+                // Past the 0xFF.
+                Ok(None) => return &self.bytes[..tokens.pos],
+                Err(TextError::Truncated) => return self.bytes,
+                Err(TextError::UnknownCode { .. }) => return &self.bytes[..start],
+            }
+        }
+    }
+
     /// Splits a dialogue line into the speaker's name, if any, and the text.
     ///
     /// # Errors
@@ -242,6 +259,15 @@ mod tests {
         let (name, text) = Text::new(&bytes).split_name().unwrap();
         assert!(name.is_none());
         assert_eq!(text.display().to_string(), "O\nk");
+    }
+
+    #[test]
+    fn its_bytes_end_at_the_terminator_not_at_an_operand() {
+        // A color, immediate 0xFF (a 0xFF byte inside the expression), a glyph, the
+        // terminator, then the next string.
+        let bytes = [0x04, 0xA0, 0xFF, 0x00, 0x00, 0x80, 0x96, 0xFF, 0x80, 0x98];
+        assert_eq!(Text::new(&bytes).as_bytes(), &bytes[..8]);
+        assert_eq!(Text::new(&bytes[5..7]).as_bytes(), &bytes[5..7]);
     }
 
     #[test]
