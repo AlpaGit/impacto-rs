@@ -25,6 +25,7 @@ pub mod clearlist;
 pub mod draw;
 pub mod emblem;
 pub mod extras;
+pub mod help;
 pub mod input;
 pub mod options;
 pub mod phone;

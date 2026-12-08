@@ -39,6 +39,7 @@ use sg0_menus::backlog::{Backlog, BacklogData, BacklogGlyph, LineVoice};
 use sg0_menus::clearlist::{ClearList, Progress};
 use sg0_menus::draw::Blend;
 use sg0_menus::extras::{ExtrasData, ExtrasMenu, MusicChannel, MusicStatus};
+use sg0_menus::help::{HelpMenu, PadNames};
 use sg0_menus::input::{ACCEPT, DOWN};
 use sg0_menus::options::{Config, OptionsMenu};
 use sg0_menus::phone::PhoneScreen;
@@ -370,6 +371,44 @@ fn main() -> Result<()> {
         clear.draw(&vars, &strings, &mut list);
         shots.save(name, &list)?;
     }
+
+    // The help screen: page one, the slide, then page two with an XInput pad's buttons.
+    let mut manual = open(usrdir, "manual.mpk")?;
+    for (slot, name) in [(165, "help00.dds"), (166, "help01.dds")] {
+        let data = read(&mut manual, name)?;
+        shots
+            .textures
+            .insert(Surface(slot), Dds::parse(&data)?.decode()?.into());
+    }
+    let pad = PadNames::Xinput([5, 3, 0, 1, 7, 4, 10, 6, 11, 2, 9]);
+    let mut help = HelpMenu::default();
+    let mut vars = Vars::new();
+    help.open(&mut vars);
+    vars.set_flag(1345, true);
+    vars.set_work(vars::SW_SCREENCT, 32);
+    let frame = |help: &HelpMenu, vars: &Vars, list: &mut DrawList| {
+        list.clear();
+        scene_under(list);
+        help.draw(vars, &pad, list);
+    };
+    frame(&help, &vars, &mut list);
+    shots.save("help", &list)?;
+    let mut turn = MenuInput {
+        held: impacto_vm::pad::R1,
+        ..MenuInput::default()
+    };
+    help.update(&mut vars, &mut turn);
+    vars.set_flag(1345, true);
+    for _ in 0..8 {
+        help.update(&mut vars, &mut MenuInput::default());
+    }
+    frame(&help, &vars, &mut list);
+    shots.save("help-turning", &list)?;
+    for _ in 0..8 {
+        help.update(&mut vars, &mut MenuInput::default());
+    }
+    frame(&help, &vars, &mut list);
+    shots.save("help-controller", &list)?;
 
     // The extras: a few CG seen and tracks heard; the viewer on a background.
     let cg = load_png(usrdir, "bg.mpk", "BG01A.png")?;

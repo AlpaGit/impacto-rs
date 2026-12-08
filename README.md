@@ -139,7 +139,7 @@ sg0 verify  <USRDIR>                           # décompresse tout et vérifie l
    entrées avec winit.
 6. **Interface de SG0** : boîte de dialogue, historique, sauvegardes, menus, téléphone.
    Menus (`sg0-menus`) : écran titre, menu système, boîtes de message, sauvegarde,
-   chargement, options, historique, TIPS, liste des fins et bonus (galerie CG, musiques,
+   chargement, options, historique, aide, TIPS, liste des fins et bonus (galerie CG, musiques,
    vidéos) faits ;
    téléphone en cours (combinés, accueil, contacts, messages RINE, options : fonds d'écran et sonneries, Amadeus, appels entrants, conversations RINE, écrans réservés au script et widget de la scène). `cargo run --release -p sg0-menus
    --example shots -- <USRDIR> <dossier>` les dessine en PNG sans fenêtre.
