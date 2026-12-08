@@ -672,8 +672,8 @@ fn a_waiting_line_moves_its_speakers_mouth_and_turns_the_wait_icon_until_it_ends
     assert_eq!(run.vm.flag(vars::SF_CHAANIME), Some(false));
     assert_eq!(run.vm.flag(vars::SF_SHOWWAITICON), Some(false));
 
-    // A line that goes on by itself (code 0x1A) turns no icon.
-    let line = [MAYURI, &[0x1A, 0xFF]].concat();
+    // A line that goes on by itself (code 0x1A, its own wait 0) turns no icon.
+    let line = [MAYURI, &[0x1A, 0, 0, 0xFF]].concat();
     let mut run = Run::new(vec![(6, a.script(&[&line]))]);
     run.frame(Input::default());
     assert_eq!(run.vm.flag(vars::SF_SHOWWAITICON), Some(false));
@@ -979,6 +979,48 @@ fn a_line_ends_on_the_advance_button_or_when_auto_mode_has_waited_it_out() {
         ..Input::default()
     });
     assert_eq!(run.global(1), 0, "the wait is out, the voice is not");
+    run.frame(Input::default());
+    assert_eq!(run.global(1), 1);
+}
+
+#[test]
+fn the_text_layouts_formats_and_line_break_glyphs_are_kept() {
+    let mut a = Asm::default();
+    a.label();
+    // SetMesModeFormat(2, label 1), SetNGmoji(string 0, string 1), Halt.
+    a.ins(0x01, 0x0E, &[&e(2), &w(1)])
+        .ins(0x01, 0x0F, &[&w(0), &w(1)])
+        .ins(0x00, 0x06, &[]);
+    a.label();
+    for k in 0..24u16 {
+        a.code.extend_from_slice(&(k * 3).to_le_bytes());
+    }
+    // A glyph, a control pair that is left out, then a second glyph.
+    let first = [0x80, 0x96, 0x03, 0x00, 0x81, 0x01, 0xFF];
+    let second = [0x80, 0xC4, 0xFF];
+    let mut run = Run::new(vec![(6, a.script(&[&first, &second]))]);
+    run.frame(Input::default());
+    let format = run.vm.mes_format(2).unwrap();
+    assert_eq!((format[0], format[23]), (0, 69));
+    assert_eq!(run.vm.mes_format(3), None);
+    assert_eq!(run.vm.ng_moji(), (&[0x96, 0x101][..], &[0xC4][..]));
+}
+
+#[test]
+fn a_forwarding_line_waits_its_own_time_then_goes_on() {
+    let mut a = Asm::default();
+    a.label();
+    // Mes on page 0, MesMain, $W[1] = 1, Halt.
+    a.ins(0x01, 0x0C, &[&[0], &e(0), &w(0)])
+        .ins(0x01, 0x0D, &[&[0]]);
+    a.set_global(1, 1).ins(0x00, 0x06, &[]);
+    // Code 0x19 with a wait of 0x900: three frames at the default auto speed.
+    let line = [MAYURI, &[0x19, 0x09, 0x00, 0xFF]].concat();
+    let mut run = Run::new(vec![(6, a.script(&[&line]))]);
+    for _ in 0..2 {
+        run.frame(Input::default());
+    }
+    assert_eq!(run.global(1), 0);
     run.frame(Input::default());
     assert_eq!(run.global(1), 1);
 }

@@ -35,8 +35,11 @@ pub enum Token {
     Evaluate(usize),
     UnlockTip(u16),
     Present0x18,
-    AutoForwardSyncVoice,
-    AutoForward,
+    /// The line goes on by itself once its voice is over, after this wait in the auto
+    /// rate's units, or the auto wait for 0 (`MesMain`, 0x47C9C0). `Game.exe`'s layout
+    /// (0x4673E0) reads the word big-endian; SG0's lines all give 0.
+    AutoForwardSyncVoice(u16),
+    AutoForward(u16),
     RubyCenterPerCharacter,
     AltLineBreak,
 }
@@ -173,8 +176,8 @@ impl Tokens<'_> {
             0x15 => Token::Evaluate(self.expr()?),
             0x16 => Token::UnlockTip(self.word()?),
             0x18 => Token::Present0x18,
-            0x19 => Token::AutoForwardSyncVoice,
-            0x1A => Token::AutoForward,
+            0x19 => Token::AutoForwardSyncVoice(self.word()?),
+            0x1A => Token::AutoForward(self.word()?),
             0x1E => Token::RubyCenterPerCharacter,
             0x1F => Token::AltLineBreak,
             _ => return Err(TextError::UnknownCode { code, at }),
@@ -243,15 +246,19 @@ mod tests {
 
     #[test]
     fn reads_operands_and_rejects_unknown_codes() {
-        // A color expression (immediate 1), a font size, then an unknown code 0x05.
-        let bytes = [0x04, 0x81, 0x00, 0x00, 0x0C, 0x00, 0x20, 0x05, 0xFF];
+        // A color expression (immediate 1), a font size, a forward with its wait, then an
+        // unknown code 0x05.
+        let bytes = [
+            0x04, 0x81, 0x00, 0x00, 0x0C, 0x00, 0x20, 0x19, 0x01, 0x02, 0x05, 0xFF,
+        ];
         let tokens: Vec<_> = Text::new(&bytes).tokens().collect();
         assert_eq!(
             tokens,
             [
                 Ok(Token::Color(1)),
                 Ok(Token::FontSize(32)),
-                Err(TextError::UnknownCode { code: 5, at: 7 })
+                Ok(Token::AutoForwardSyncVoice(0x102)),
+                Err(TextError::UnknownCode { code: 5, at: 10 })
             ]
         );
     }

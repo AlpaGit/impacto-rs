@@ -334,8 +334,8 @@ pub(crate) struct Page {
     /// A line is shown and waits for the player.
     pub(crate) waiting: bool,
     /// Its last present code forwards it by itself (0x19, 0x1A: kinds 4 and 5 of the page,
-    /// 0x465BF0), so no wait icon turns.
-    pub(crate) forwards: bool,
+    /// 0x465BF0), after this wait of its own; no wait icon turns.
+    pub(crate) forward: Option<u32>,
     /// What auto mode, or a forwarding line, waits before the line ends (0x2EE5730), in
     /// the rate's units.
     pub(crate) auto_wait: u32,
@@ -407,6 +407,10 @@ pub struct Vm {
     pub(crate) movie_cancel: [bool; 2],
     /// The picture load in flight ([`Input::loading`]).
     pub(crate) picture_load: Option<crate::picture::PictureLoad>,
+    /// `SetMesModeFormat`'s formats ([`Vm::mes_format`]).
+    pub(crate) mes_formats: [Option<[u16; MES_FORMAT_WORDS]>; MES_FORMATS],
+    /// `SetNGmoji`'s two glyph lists ([`Vm::ng_moji`]).
+    pub(crate) ng_moji: [Vec<u16>; 2],
     /// `SetTextTable`'s tables: a script buffer and the string number entry 0 names
     /// (0x2EE6FEC, 0x2EE7014); none until a script sets one.
     pub(crate) text_tables: [Option<(u8, u16)>; TEXT_TABLES],
@@ -419,6 +423,10 @@ pub struct Vm {
 
 /// Text tables of `SetTextTable` (0x2EE6FEC to 0x2EE7014).
 pub const TEXT_TABLES: usize = 10;
+/// Message layout formats of `SetMesModeFormat` (0x17710D8, 0x30 bytes each), and their
+/// words.
+pub const MES_FORMATS: usize = 10;
+pub const MES_FORMAT_WORDS: usize = 24;
 
 impl Vm {
     /// Loads `start` into buffer 0 and creates the first thread at its label 0, as the
@@ -465,6 +473,8 @@ impl Vm {
             movie_shown: false,
             movie_cancel: [false; 2],
             picture_load: None,
+            mes_formats: [None; MES_FORMATS],
+            ng_moji: [Vec::new(), Vec::new()],
             text_tables: [None; TEXT_TABLES],
             play_mode: 0,
             line_read: false,
@@ -544,6 +554,19 @@ impl Vm {
             script,
         };
         Ok(expr::eval(script.bytes(), start as usize + at, &mut reads)?.0)
+    }
+
+    /// Message layout format `n`, as `SetMesModeFormat` set it (`Game.exe` 0x467190, table
+    /// 0x17710D8): the 24 words the text layout reads (0x4673E0). None while no script
+    /// has set it; SG0's `_system.scx` sets 0 to 3 and 7 to 9.
+    pub fn mes_format(&self, n: usize) -> Option<&[u16; MES_FORMAT_WORDS]> {
+        self.mes_formats.get(n)?.as_ref()
+    }
+
+    /// The two glyph lists `SetNGmoji` gave (0x468130: 0x178EB00 and 0x178EBC8), which the
+    /// text layout reads to break lines (0x4673E0); empty until a script gives them.
+    pub fn ng_moji(&self) -> (&[u16], &[u16]) {
+        (&self.ng_moji[0], &self.ng_moji[1])
     }
 
     /// Entry `index` of text table `table`, as `SetTextTable` set it (`Game.exe` 0x47DB00,

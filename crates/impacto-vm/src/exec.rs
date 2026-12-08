@@ -14,8 +14,8 @@ use crate::script::{Script, ScriptId};
 use crate::text::Text;
 use crate::vars;
 use crate::vm::{
-    CALL_STACK, Ctx, Fault, Flow, Loading, MAX_BUFFERS, MAX_CHOICES, MAX_PAGES, NO_RATE, Operands,
-    ScriptSource, StringRef, TF_DESTROY, TF_PAUSE, Vm, thread_pointer, word,
+    CALL_STACK, Ctx, Fault, Flow, Loading, MAX_BUFFERS, MAX_CHOICES, MAX_PAGES, MES_FORMAT_WORDS,
+    NO_RATE, Operands, ScriptSource, StringRef, TF_DESTROY, TF_PAUSE, Vm, thread_pointer, word,
 };
 
 impl Vm {
@@ -453,13 +453,15 @@ impl Vm {
                 let script = self.thread_script(id)?;
                 let at = script.string(line).ok_or(Fault::BadString(line))?;
                 let text = Text::new(&script.bytes()[at as usize..]);
-                let mut forwards = false;
+                let mut forward = None;
                 // A malformed text stops the scan; the host reports it as it draws the line.
                 for token in text.tokens().map_while(Result::ok) {
                     use crate::text::Token::*;
                     match token {
-                        Present | PresentClear | Present0x18 => forwards = false,
-                        AutoForwardSyncVoice | AutoForward => forwards = true,
+                        Present | PresentClear | Present0x18 => forward = None,
+                        AutoForwardSyncVoice(wait) | AutoForward(wait) => {
+                            forward = Some(u32::from(wait));
+                        }
                         _ => {}
                     }
                 }
@@ -473,7 +475,7 @@ impl Vm {
                     animation,
                     text,
                 }));
-                self.pages[p].forwards = forwards;
+                self.pages[p].forward = forward;
                 self.unlock_line_tips(self.threads[id].buffer(), at, ctx)?;
             }
             MesMain => {
@@ -494,7 +496,7 @@ impl Vm {
                         // 0x47CA0B: the wait icon turns while the line waits, unless it
                         // forwards by itself. The game raises it once the text is all out,
                         // which only the host's text display knows.
-                        if !self.pages[page].forwards {
+                        if self.pages[page].forward.is_none() {
                             self.set_engine_flag(vars::SF_SHOWWAITICON + page, true);
                         }
                         return Ok(Flow::Retry);
@@ -870,6 +872,42 @@ impl Vm {
 
             ScreenChange => (ctx.events)(VmEvent::ScreenChange),
             ExitGame => (ctx.events)(VmEvent::Exit),
+            // 0x47CE10, 0x467190: 24 words at the label, the game's table unbounded.
+            SetMesModeFormat => {
+                let n = self.eval(id, o.expr()?)?;
+                let label = o.label()?;
+                let script = self.thread_script(id)?;
+                let at = script.label(label).ok_or(Fault::BadLabel(label))? as usize;
+                let bytes = script
+                    .bytes()
+                    .get(at..at + 2 * MES_FORMAT_WORDS)
+                    .ok_or(Fault::BadLabel(label))?;
+                let mut words = [0u16; MES_FORMAT_WORDS];
+                for (w, b) in words.iter_mut().zip(bytes.chunks_exact(2)) {
+                    *w = u16::from_le_bytes([b[0], b[1]]);
+                }
+                let slot = usize::try_from(n)
+                    .ok()
+                    .and_then(|n| self.mes_formats.get_mut(n))
+                    .ok_or(Fault::OutOfRange {
+                        what: "message format",
+                        index: n,
+                    })?;
+                *slot = Some(words);
+            }
+            // 0x47CE60, 0x468130.
+            SetNGmoji => {
+                let strings = [o.string()?, o.string()?];
+                let buffer = self.threads[id].buffer();
+                let script = usize::try_from(buffer)
+                    .ok()
+                    .and_then(|b| self.buffers.get(b)?.script.as_ref())
+                    .ok_or(Fault::BadBuffer(buffer))?;
+                for (list, string) in self.ng_moji.iter_mut().zip(strings) {
+                    let at = script.string(string).ok_or(Fault::BadString(string))?;
+                    ng_glyphs(&script.bytes()[at as usize..], list);
+                }
+            }
             SetPlayMode => {
                 let mode = self.eval(id, o.expr()?)?;
                 self.op_set_play_mode(mode);
@@ -877,11 +915,11 @@ impl Vm {
 
             // Effects for a renderer, platform services and bookkeeping that do not change
             // what the scripts do next.
-            BGsetLink | BGeffectWave | CharaLayerLoad | CreateSurf | SetMesModeFormat
-            | SetNGmoji | SetRevMes | SysSel | LoadMovie | PlayMovieMemory | SFDpause
-            | VoiceTableLoad | SNDloadStop | SysSeload | SetCutin | Presence | SetAchievement
-            | SetPlayer | SignIn | UPLmenuUI | PadAct | SetPadCustom | PackFileAddBind
-            | SetX360SysMesPos | GlobalSystemMessage | AchChkTitle | DebugPrint => {
+            BGsetLink | BGeffectWave | CharaLayerLoad | CreateSurf | SetRevMes | SysSel
+            | LoadMovie | PlayMovieMemory | SFDpause | VoiceTableLoad | SNDloadStop | SysSeload
+            | SetCutin | Presence | SetAchievement | SetPlayer | SignIn | UPLmenuUI | PadAct
+            | SetPadCustom | PackFileAddBind | SetX360SysMesPos | GlobalSystemMessage
+            | AchChkTitle | DebugPrint => {
                 self.eval_all(id, ins)?;
                 tracing::trace!(op = %ins.op, "skipped");
             }
@@ -1065,25 +1103,34 @@ impl Vm {
         // 0x47C680: the phone in use takes the message input.
         let in_phone = self.engine_flag(vars::SF_PHONEUSE);
         let advance = (!in_phone && self.message.page_advance[page]) || self.take_advance();
-        let rate = if self.pages[page].forwards {
-            u32::from(self.config().auto_speed())
-        } else if in_phone {
-            NO_RATE
-        } else {
-            self.message.rate
+        let auto_speed = u32::from(self.config().auto_speed());
+        let forward = self.pages[page].forward;
+        let rate = match forward {
+            Some(_) => auto_speed,
+            None if in_phone => NO_RATE,
+            None => self.message.rate,
         };
         // With no rate, option 0x2EE76B0 lets a line whose wait already ran out end over
         // its voice.
-        let cut = rate >= NO_RATE && !self.pages[page].forwards && self.config().cuts_voices();
+        let cut = rate >= NO_RATE && forward.is_none() && self.config().cuts_voices();
         // Flag 1294 + page drops the wait (0x47C65D).
         let dropped = self.engine_flag(vars::SF_NOAUTOWAIT0 + page);
         let p = &mut self.pages[page];
         if dropped {
             p.auto_wait = 0;
         }
-        if rate < NO_RATE {
-            // Times the game's frame multiplier, which stays 1.
-            p.auto_wait = p.auto_wait.saturating_sub(rate);
+        // Times the game's frame multiplier, which stays 1.
+        match forward {
+            // 0x47C9C0: a forwarding line's own wait runs first, then drops the auto wait.
+            Some(wait) if wait != 0 => {
+                let left = wait.saturating_sub(auto_speed);
+                p.forward = Some(left);
+                if left == 0 {
+                    p.auto_wait = 0;
+                }
+            }
+            _ if rate < NO_RATE => p.auto_wait = p.auto_wait.saturating_sub(rate),
+            _ => {}
         }
         if advance {
             p.auto_wait = 0;
@@ -1165,6 +1212,18 @@ impl Vm {
             .ok()
             .and_then(|i| self.threads[id].words.get_mut(i))
             .ok_or(Fault::BadThreadWord(index))
+    }
+}
+
+/// The glyphs of a `SetNGmoji` string (0x468130): its bytes two at a time up to the 0xFF,
+/// the pairs with the high bit set kept as glyph numbers.
+fn ng_glyphs(bytes: &[u8], list: &mut Vec<u16>) {
+    list.clear();
+    for pair in bytes.chunks(2).take_while(|p| p[0] != 0xFF) {
+        if let &[hi @ 0x80..=0xFF, lo] = pair {
+            // Once per script, a few dozen glyphs.
+            list.push(u16::from_be_bytes([hi, lo]) & 0x7FFF);
+        }
     }
 }
 
