@@ -3,6 +3,7 @@
 
 use super::{Pending, SaveKind, StorageRequest, StorageStatus, entry, set_bit, system};
 use crate::event::VmEvent;
+use crate::script::ScriptId;
 use crate::text::{Text, Token};
 use crate::vars;
 use crate::vm::{Ctx, Fault, Flow, Operands, Vm, thread_index, word};
@@ -512,6 +513,19 @@ impl Vm {
 
     /// Marks a line read (0x46A220); a first reading of a story script's line counts in
     /// `$W[2003]`.
+    /// Marks line `line` of script `script` read (0x46A220).
+    pub(crate) fn mark_line_read(&mut self, script: ScriptId, line: u16) {
+        // Sized by the script's strings when loaded, so its bits are allocated once.
+        let lines = self
+            .buffers
+            .iter()
+            .find(|b| b.id == Some(script))
+            .and_then(|b| b.script.as_ref())
+            .map_or(0, |s| s.string_count() as usize);
+        // Lossless: script ids are below 2^31.
+        self.mark_read(script.0 as i32, i32::from(line), lines);
+    }
+
     fn mark_read(&mut self, script: i32, line: i32, lines: usize) {
         let (Ok(script), Ok(line)) = (u32::try_from(script), u16::try_from(line)) else {
             return;

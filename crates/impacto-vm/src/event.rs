@@ -323,6 +323,18 @@ pub enum VmEvent<'a> {
     TipUnlocked {
         tip: u16,
     },
+    /// A line enters the backlog (`Game.exe` 0x468230): once its page is committed, or
+    /// from `SetRevMes` ([`crate::backlog`]). `voice` is the line's voice operand,
+    /// `character` its speaker for the voice (capped at 31; 0 without a voice).
+    Backlog {
+        text: Text<'a>,
+        voice: Option<i32>,
+        character: i32,
+    },
+    /// The choice picked enters the backlog (0x468620), laid out as a choice.
+    BacklogChoice {
+        text: Text<'a>,
+    },
     /// `ScreenChange` (10:40, `Game.exe` 0x483200): full screen and window swap places
     /// (the system menu's item); the game flips 0x2EE5384 and applies it (0x4906F0).
     ScreenChange,

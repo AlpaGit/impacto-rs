@@ -425,6 +425,14 @@ impl Vm {
                 self.globals[vars::SW_SCRIPTID + 2 * p] = script_id.0 as i32;
                 self.pages[p].waiting = true;
                 let read = self.line_read(script_id, line);
+                // The line for the backlog (0x47C113, 0x47C2C5): its voice operand, and the
+                // speaker of its voice, the animation operand when there is one, capped at 31.
+                let speaker = animation.unwrap_or(operand);
+                self.pages[p].line = Some(crate::backlog::BacklogLine {
+                    text: self.string_ref(id, line)?,
+                    voice: voice.filter(|&v| v != -1),
+                    character: if speaker as u32 > 31 { 31 } else { speaker },
+                });
                 // 0x47C09D: unless the page's bit 6 says not, the frame's input is read again
                 // with the line's read mark, for the skip mode of read text.
                 if self.globals[vars::SW_MESWINDOWCONF0 + 10 * p] & 0x40 == 0 {
@@ -453,17 +461,18 @@ impl Vm {
                 let script = self.thread_script(id)?;
                 let at = script.string(line).ok_or(Fault::BadString(line))?;
                 let text = Text::new(&script.bytes()[at as usize..]);
-                let mut forward = None;
+                let (mut forward, mut end) = (None, 0);
                 // A malformed text stops the scan; the host reports it as it draws the line.
                 for token in text.tokens().map_while(Result::ok) {
                     use crate::text::Token::*;
-                    match token {
-                        Present | PresentClear | Present0x18 => forward = None,
-                        AutoForwardSyncVoice(wait) | AutoForward(wait) => {
-                            forward = Some(u32::from(wait));
-                        }
-                        _ => {}
-                    }
+                    (forward, end) = match token {
+                        Present => (None, 0x03),
+                        PresentClear => (None, 0x08),
+                        Present0x18 => (None, 0x18),
+                        AutoForwardSyncVoice(wait) => (Some(u32::from(wait)), 0x19),
+                        AutoForward(wait) => (Some(u32::from(wait)), 0x1A),
+                        _ => continue,
+                    };
                 }
                 (ctx.events)(VmEvent::Line(Line {
                     page,
@@ -476,6 +485,7 @@ impl Vm {
                     text,
                 }));
                 self.pages[p].forward = forward;
+                self.pages[p].end = end;
                 self.unlock_line_tips(self.threads[id].buffer(), at, ctx)?;
             }
             MesMain => {
@@ -512,6 +522,19 @@ impl Vm {
                     }
                     self.set_engine_flag(vars::SF_CHAANIME + page, false);
                     self.line_done(page);
+                    // 0x47CB1B: a line ending with 0x18 or 0x1A, or 0x08, or in a page whose
+                    // format clears it (flag bit 1 of `$W[4363 + 10 * page]`'s format), commits
+                    // the page; another waits in the page.
+                    let format = self.globals[vars::SW_MESWINDOWCONF0 + 1 + 10 * page];
+                    let keeps = usize::try_from(format)
+                        .ok()
+                        .and_then(|f| self.mes_format(f))
+                        .is_some_and(|words| words[0] & 2 != 0);
+                    if keeps && !matches!(self.pages[page].end, 0x08 | 0x18 | 0x1A) {
+                        self.keep_backlog_line(page);
+                    } else {
+                        self.commit_backlog(page, ctx);
+                    }
                 }
             }
             MessWindow => {
@@ -540,8 +563,12 @@ impl Vm {
                 }
             }
             MesCls => match o.byte()? {
-                // Hide every page: their lines are done.
-                1 => self.pages = Default::default(),
+                // Hide every page: their lines are done. The lines for the backlog stay.
+                1 => {
+                    for page in &mut self.pages {
+                        page.waiting = false;
+                    }
+                }
                 kind => return Err(Fault::Unsupported(kind)),
             },
             // MesSync plays lines that `Mes` queued with the sync bit; here `Mes` shows every
@@ -616,6 +643,12 @@ impl Vm {
                     self.set_engine_flag(vars::SF_LINEDONE0 + page, true);
                     let dest = self.eval(id, o.expr()?)?;
                     self.set_global(dest, self.selection.picked)?;
+                    let picked = usize::try_from(self.selection.picked).ok();
+                    if let Some(&choice) =
+                        picked.and_then(|i| self.selection.choices.as_slice().get(i))
+                    {
+                        self.commit_choice(page, choice, ctx);
+                    }
                 }
                 kind => return Err(Fault::Unsupported(kind)),
             },
@@ -908,6 +941,7 @@ impl Vm {
                     ng_glyphs(&script.bytes()[at as usize..], list);
                 }
             }
+            SetRevMes => return self.op_set_rev_mes(id, &mut o, ctx),
             SetPlayMode => {
                 let mode = self.eval(id, o.expr()?)?;
                 self.op_set_play_mode(mode);
@@ -915,9 +949,9 @@ impl Vm {
 
             // Effects for a renderer, platform services and bookkeeping that do not change
             // what the scripts do next.
-            BGsetLink | BGeffectWave | CharaLayerLoad | CreateSurf | SetRevMes | SysSel
-            | LoadMovie | PlayMovieMemory | SFDpause | VoiceTableLoad | SNDloadStop | SysSeload
-            | SetCutin | Presence | SetAchievement | SetPlayer | SignIn | UPLmenuUI | PadAct
+            BGsetLink | BGeffectWave | CharaLayerLoad | CreateSurf | SysSel | LoadMovie
+            | PlayMovieMemory | SFDpause | VoiceTableLoad | SNDloadStop | SysSeload | SetCutin
+            | Presence | SetAchievement | SetPlayer | SignIn | UPLmenuUI | PadAct
             | SetPadCustom | PackFileAddBind | SetX360SysMesPos | GlobalSystemMessage
             | AchChkTitle | DebugPrint => {
                 self.eval_all(id, ins)?;
@@ -1174,7 +1208,7 @@ impl Vm {
             .ok_or(Fault::BadBuffer(buffer))
     }
 
-    fn string_ref(&self, id: usize, string: u16) -> Result<StringRef, Fault> {
+    pub(crate) fn string_ref(&self, id: usize, string: u16) -> Result<StringRef, Fault> {
         let at = self
             .thread_script(id)?
             .string(string)

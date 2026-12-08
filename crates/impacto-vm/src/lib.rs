@@ -20,6 +20,7 @@
 //! ```
 
 pub mod analysis;
+mod backlog;
 pub mod charset;
 pub mod decode;
 mod event;

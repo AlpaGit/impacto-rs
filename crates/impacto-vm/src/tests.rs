@@ -115,6 +115,7 @@ fn render(event: &VmEvent<'_>) -> String {
             let texts: Vec<String> = choices.iter().map(|c| c.display().to_string()).collect();
             format!("choices {}", texts.join(" / "))
         }
+        VmEvent::Backlog { text, voice, .. } => format!("backlog {} {voice:?}", text.display()),
         other => format!("{other:?}"),
     }
 }
@@ -1023,4 +1024,50 @@ fn a_forwarding_line_waits_its_own_time_then_goes_on() {
     assert_eq!(run.global(1), 0);
     run.frame(Input::default());
     assert_eq!(run.global(1), 1);
+}
+
+#[test]
+fn lines_enter_the_backlog_when_their_page_is_committed() {
+    let mut a = Asm::default();
+    a.label();
+    // Format 0 keeps its lines (flag bit 1), page 0 uses it. Line 0 ends with 0x03 and
+    // stays in the page; line 1 ends with 0x08, which commits both; then SetRevMes adds
+    // a third at once.
+    a.ins(0x01, 0x0E, &[&e(0), &w(1)])
+        .ins(0x01, 0x0C, &[&[1], &e(7), &e(0), &w(0)])
+        .ins(0x01, 0x0D, &[&[0]])
+        .ins(0x01, 0x0C, &[&[0], &e(0), &w(1)])
+        .ins(0x01, 0x0D, &[&[0]])
+        .ins(0x01, 0x25, &[&[0], &w(2)])
+        .ins(0x00, 0x06, &[]);
+    a.label();
+    a.code.extend_from_slice(&[2, 0]);
+    a.code.extend_from_slice(&[0; 46]);
+    let first = [MAYURI, &[0x03, 0xFF]].concat();
+    let second = [OKARIN, &[0x08, 0xFF]].concat();
+    let third = [MAYURI, &[0xFF]].concat();
+    let mut run = Run::new(vec![(6, a.script(&[&first, &second, &third]))]);
+    let advance = Input {
+        advance: true,
+        ..Input::default()
+    };
+    let backlog = |events: Vec<String>| -> Vec<String> {
+        events
+            .into_iter()
+            .filter(|e| e.starts_with("backlog"))
+            .collect()
+    };
+    assert!(backlog(run.frame(Input::default())).is_empty());
+    assert!(
+        backlog(run.frame(advance)).is_empty(),
+        "the page keeps line 0"
+    );
+    assert_eq!(
+        backlog(run.frame(advance)),
+        [
+            "backlog Mayuri Some(7)",
+            "backlog Okarin None",
+            "backlog Mayuri None"
+        ]
+    );
 }

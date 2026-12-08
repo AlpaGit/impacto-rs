@@ -607,20 +607,19 @@ fn operands(r: &mut Reader, op: Op) -> Result<()> {
             }
             r.exprs(2)
         }
-        SetRevMes => {
-            let kind = r.byte()?;
-            if kind & 0x01 != 0 {
+        // `Game.exe` 0x47AA90; impacto reads Chaos;Child's layout.
+        SetRevMes => match r.byte()? {
+            0 | 2 => r.string(),
+            1 => {
                 r.exprs(2)?;
-                if kind & 0x02 != 0 {
-                    r.expr()?;
-                }
-            }
-            if kind & 0x80 != 0 {
-                r.expr()
-            } else {
                 r.string()
             }
-        }
+            3 => {
+                r.string()?;
+                r.exprs(3)
+            }
+            _ => Ok(()),
+        },
         PlayMovieMemory => {
             if r.byte()? == 99 {
                 r.exprs(3)

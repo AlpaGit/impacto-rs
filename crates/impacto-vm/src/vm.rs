@@ -339,6 +339,13 @@ pub(crate) struct Page {
     /// What auto mode, or a forwarding line, waits before the line ends (0x2EE5730), in
     /// the rate's units.
     pub(crate) auto_wait: u32,
+    /// The line's last present code (0x03, 0x08, 0x18, 0x19, 0x1A; 0 for none).
+    pub(crate) end: u8,
+    /// The line shown, for the backlog once its page is committed, and the lines the page
+    /// keeps until then ([`crate::backlog`]).
+    pub(crate) line: Option<crate::backlog::BacklogLine>,
+    pub(crate) kept: [crate::backlog::BacklogLine; crate::backlog::KEPT_LINES],
+    pub(crate) kept_len: u8,
 }
 
 /// Inputs and outputs of one frame, passed down to the instructions.
