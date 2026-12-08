@@ -12,6 +12,7 @@ use crate::assets::{Archive, FileId, Loader, Request};
 use crate::chara::{self, Character, Loading, Params, Sprite};
 use crate::dialogue::{self, Dialogue, TEXT};
 use crate::font::{Font, Placed};
+use crate::hud::{self, Hud};
 use crate::layout::{DESIGN_HEIGHT, DESIGN_WIDTH};
 use crate::menu::{Painter, Surfaces};
 use crate::render::{Blend, Fade, Quad, QuadBatch, TextureId};
@@ -119,6 +120,10 @@ pub struct Scene<L> {
     pub written: Vec<(SaveKind, u8)>,
     /// What the scripts asked of the platform, for the app to hand on.
     pub request: Option<HostRequest>,
+    /// The indicators over the story (draw type 6).
+    pub hud: Hud,
+    /// The game's mouse mode and the pointer, which the HUD's buttons follow.
+    pub mouse: (bool, Option<[f32; 2]>),
     /// Textures dropped this frame, freed by the owner of the renderer.
     pub freed: Vec<TextureId>,
     /// Requests in flight.
@@ -149,6 +154,8 @@ impl<L: Loader> Scene<L> {
             // A save and an automatic save in one frame at most.
             written: Vec::with_capacity(2),
             request: None,
+            hud: Hud::default(),
+            mouse: (false, None),
             freed: Vec::new(),
             pending: 0,
             error: None,
@@ -188,8 +195,12 @@ impl<L: Loader> Scene<L> {
             VmEvent::Storage(request) => self.storage = Some(request),
             VmEvent::Exit => self.request = Some(HostRequest::Exit),
             VmEvent::ScreenChange => self.request = Some(HostRequest::ToggleFullScreen),
-            // TEMP: the save icon of `icon` (waits for: the HUD, draw type 6).
-            VmEvent::SlotWritten { kind, slot, .. } => self.written.push((kind, slot)),
+            VmEvent::SlotWritten { kind, slot, icon } => {
+                self.written.push((kind, slot));
+                if icon {
+                    self.hud.saved();
+                }
+            }
             VmEvent::Background { slot, id } => {
                 let Some(layer) = self.layers.get_mut(usize::from(slot)) else {
                     return;
@@ -413,6 +424,11 @@ impl<L: Loader> Scene<L> {
         self.draw_count = list.len();
         self.draws[..list.len()].copy_from_slice(list);
         (self.layers_hidden, self.fill_alpha) = (layers_hidden, fill_alpha);
+        // The game steps the HUD as it draws it.
+        if self.draws_kind(DRAW_HUD) {
+            let (mouse, pointer) = self.mouse;
+            changed |= self.hud.frame(vm, mouse, pointer);
+        }
         changed
     }
 
@@ -566,8 +582,18 @@ impl<L: Loader> Scene<L> {
                     self.paint(screens.menus(), batch, blocks);
                 }
                 DRAW_MESSAGE_BOX => self.paint(screens.message_box(), batch, blocks),
-                // TEMP: message pages (4), 0x48ADB0 (6), 0x4514F0 (21), 0x448E00 (30),
-                // 0x430690 (31) (waits for: each of those ported)
+                DRAW_HUD => {
+                    let (loader, pending) = (&mut self.loader, &mut self.pending);
+                    let mut request = |request| {
+                        *pending += 1;
+                        loader.request(request);
+                    };
+                    let sheet = self.surfaces.get(hud::MESWIN, blocks, &mut request);
+                    let hint = self.surfaces.get(hud::DATA01, blocks, &mut request);
+                    self.hud.draw(batch, sheet, hint);
+                }
+                // TEMP: message pages (4), 0x4514F0 (21), 0x448E00 (30), 0x430690 (31)
+                // (waits for: each of those ported)
                 _ => {}
             }
         }
@@ -759,6 +785,7 @@ pub enum HostRequest {
 const DRAW_WINDOW: i32 = 0;
 const DRAW_SCENE: i32 = 1;
 const DRAW_FILL: i32 = 3;
+const DRAW_HUD: i32 = 6;
 const DRAW_MENUS: i32 = 10;
 const DRAW_MESSAGE_BOX: i32 = 11;
 /// Hides the scene's layers (`Game.exe` 0x48BE50); our name.

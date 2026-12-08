@@ -21,7 +21,8 @@ use crate::storage::SaveStore;
 
 const USAGE: &str = "usage:
   sg0-app <USRDIR> [--capture <out.png> [--size <W>x<H>] [--next <N>] [--frames <F>]
-                   [--keys [+]<FRAME>:<CODE>,...] [--saves <DIR>] [--wav <out.wav>]]
+                   [--keys [+]<FRAME>:<CODE>,...] [--pointer <X>,<Y>] [--saves <DIR>]
+                   [--wav <out.wav>]]
   sg0-app pack <USRDIR> <OUT-DIR> [ARCHIVE...]   (web pack, see WEBPACK.md)";
 
 /// Ten minutes of game time.
@@ -44,6 +45,8 @@ struct Capture {
     keys: Vec<(Frame, String)>,
     /// Keep the save data in this folder rather than in memory.
     saves: Option<PathBuf>,
+    /// Where the mouse sits, in pixels of the capture, once the `next` lines are read.
+    pointer: Option<(f32, f32)>,
 }
 
 /// Frames a key of `--keys` stays down.
@@ -88,6 +91,7 @@ pub fn main() -> Result<()> {
                     wav: None,
                     keys: Vec::new(),
                     saves: None,
+                    pointer: None,
                 });
             }
             Some("--size") => {
@@ -107,6 +111,12 @@ pub fn main() -> Result<()> {
             }
             Some("--wav") => {
                 capture.as_mut().context(USAGE)?.wav = Some(PathBuf::from(value()?));
+            }
+            Some("--pointer") => {
+                let at = value()?;
+                let (x, y) = at.to_str().and_then(|s| s.split_once(',')).context(USAGE)?;
+                capture.as_mut().context(USAGE)?.pointer =
+                    Some((x.parse().context(USAGE)?, y.parse().context(USAGE)?));
             }
             Some("--saves") => {
                 capture.as_mut().context(USAGE)?.saves = Some(PathBuf::from(value()?));
@@ -214,6 +224,7 @@ fn capture(usrdir: PathBuf, hint: String, capture: &Capture) -> Result<()> {
     let mut lines = capture.next;
     let mut frames = 0u32;
     let mut since_click = 0u32;
+    let mut pointed = false;
     loop {
         while app.is_loading() {
             app.on_loaded(loaded.recv()?);
@@ -251,6 +262,11 @@ fn capture(usrdir: PathBuf, hint: String, capture: &Capture) -> Result<()> {
                 }
                 _ => {}
             }
+        }
+        // Once the lines are read, so that no key held before leaves the mouse mode.
+        if lines == 0 && !pointed && capture.pointer.is_some() {
+            app.point(capture.pointer, capture.width, capture.height);
+            pointed = true;
         }
         app.tick(1);
         frames += 1;

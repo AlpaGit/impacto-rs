@@ -239,6 +239,7 @@ impl<L: Loader> App<L> {
                 input.keys_pressed = pad.keys_pressed.into();
                 input.mouse_pressed = pad.mouse_pressed;
                 input.wheel = pad.menu.wheel;
+                input.hud_hover = scene.hud.hover();
                 self.dirty |= scene.take_reveal_press(vm, &mut input);
                 screens.set_input(pad.menu);
                 let result = vm.frame_with(
@@ -281,6 +282,7 @@ impl<L: Loader> App<L> {
                     }
                     store.start(job);
                 }
+                scene.mouse = (self.controls.mouse_mode(), self.controls.pointer());
                 self.dirty |= scene.follow(vm);
                 // The menus animate every frame they are drawn.
                 if scene.draws_menus() {

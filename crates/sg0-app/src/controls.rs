@@ -165,6 +165,9 @@ pub struct Controls {
     clicked: u8,
     wheel: i32,
     repeat: PadRepeat,
+    /// The game's mouse mode (`Game.exe` 0x2EE5386): the pointer moved or clicked since the
+    /// directions, Enter or Backspace were last held.
+    mouse_mode: bool,
 }
 
 /// One frame of input: the pad, the keyboard actions and the mouse as the scripts read them,
@@ -205,7 +208,9 @@ impl Controls {
 
     /// The pointer moved to `at` in design pixels, or left the game (`None`).
     pub fn point(&mut self, at: Option<[f32; 2]>) {
-        self.pointer_moved |= at != self.pointer;
+        let moved = at != self.pointer;
+        self.mouse_mode |= moved && at.is_some();
+        self.pointer_moved |= moved;
         self.pointer = at;
     }
 
@@ -214,6 +219,7 @@ impl Controls {
         if down {
             self.clicked |= bit;
             self.buttons |= bit;
+            self.mouse_mode = true;
         } else {
             self.buttons &= !bit;
         }
@@ -228,10 +234,20 @@ impl Controls {
     pub fn release_all(&mut self) {
         self.held = 0;
         self.buttons = 0;
+        self.mouse_mode = false;
+    }
+
+    /// The game's mouse mode, which shows the HUD's buttons.
+    pub fn mouse_mode(&self) -> bool {
+        self.mouse_mode
     }
 
     /// The input of the next frame (`Game.exe` 0x46A600 then 0x46A2F0 for the repeats).
     pub fn frame(&mut self) -> Frame {
+        // The directions, Enter and Backspace held leave the mouse mode (0x490C40).
+        if self.held & 0x3F != 0 {
+            self.mouse_mode = false;
+        }
         let (mut held, mut pressed) = (0, 0);
         for (i, &(held_bits, pressed_bits)) in PAD_BITS.iter().enumerate() {
             if self.held & (1 << i) != 0 {

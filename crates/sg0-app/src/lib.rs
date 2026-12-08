@@ -11,6 +11,7 @@ mod chara;
 mod controls;
 mod dialogue;
 mod font;
+mod hud;
 mod layout;
 mod menu;
 pub mod platform;
