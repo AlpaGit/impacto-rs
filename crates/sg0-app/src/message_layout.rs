@@ -9,8 +9,8 @@
 //! `SetMesModeFormat` sets (`Game.exe` 0x467190); the line-break lists are `SetNGmoji`'s
 //! (0x468130).
 
-// TEMP: lay the backlog's lines and the TIPS' bodies out with this (waits for: the VM to
-// keep `SetMesModeFormat`'s formats, `SetNGmoji`'s lists and emit the backlog's lines).
+// TEMP: lay the backlog's lines out with this (waits for: the VM to report the backlog's
+// lines).
 #![cfg_attr(not(test), allow(dead_code))]
 
 use impacto_vm::expr;

@@ -9,6 +9,7 @@ use std::cell::RefCell;
 
 use impacto_vm::save::{SaveKind as VmKind, SlotStatus as VmStatus};
 use impacto_vm::{Native, NativeCall, NativeHost, Op, Vm};
+use sg0_menus::backlog::BacklogGlyph;
 use sg0_menus::clearlist::ClearList;
 use sg0_menus::extras::album::seen_progress;
 use sg0_menus::extras::{ExtrasData, ExtrasMenu, MusicChannel, MusicStatus};
@@ -19,11 +20,12 @@ use sg0_menus::script::{SW_SCREENCT, SW_SYSMENUCT, SW_SYSMENUSHOW, SW_TITLEMODE}
 use sg0_menus::sysmenu::{SaveState, SystemMenu};
 use sg0_menus::sysmes::{Step, SysMes, SysMesOp};
 use sg0_menus::text::{StrRef, Strings};
-use sg0_menus::tips::{TipsState, TipsTable, read_progress};
+use sg0_menus::tips::{TipBody, TipsMenu, TipsState, TipsTable, read_progress};
 use sg0_menus::title::TitleMenu;
 use sg0_menus::{DrawList, GameRand, Language, MenuInput, ScriptVars, Surface};
 
 use crate::menu::{Backgrounds, background};
+use crate::message_layout::{Entry, Format, Layout, TextVars, TipText};
 use crate::scene::{Display, HostRequest};
 
 /// The buttons the help's second page names. The app reads no pad yet, so it shows an
@@ -48,6 +50,8 @@ const SYSTEM_MENU_OPEN: i32 = 96;
 /// Commands of the busiest screen with room to spare; the lists grow if one needs more.
 const LIST_CAPACITY: usize = 512;
 const SYSMES_CAPACITY: usize = 128;
+/// TIPS rows a draw marks seen, with room to spare.
+const TIP_SETS_CAPACITY: usize = 32;
 /// Writes of one step, with room to spare.
 const WRITES_CAPACITY: usize = 16;
 
@@ -60,6 +64,14 @@ pub struct Screens {
     clear_list: ClearList,
     help: HelpMenu,
     extras: ExtrasMenu,
+    tips: TipsMenu,
+    /// `Tips(0)`'s table, read when the screen opens.
+    tips_table: Option<TipsTable>,
+    /// The TIP shown, laid out, and the bits the TIPS' draw set, applied with the next
+    /// step's writes.
+    tip_layout: Layout,
+    tip_text: TipText,
+    tip_sets: Vec<usize>,
     /// The backgrounds' surfaces and pictures: the CG viewer shows one.
     backgrounds: Backgrounds,
     /// The music channel as it was before the frame, and what the extras' player asked of
@@ -100,6 +112,12 @@ impl Default for Screens {
             clear_list: ClearList::new(Language::English),
             help: HelpMenu::default(),
             extras: ExtrasMenu::default(),
+            tips: TipsMenu::new(Language::English),
+            tips_table: None,
+            tip_layout: Layout::default(),
+            tip_text: TipText::default(),
+            // A draw marks a few rows seen at most.
+            tip_sets: Vec::with_capacity(TIP_SETS_CAPACITY),
             backgrounds: [(-1, None); 8],
             music_status: MusicStatus::default(),
             music: None,
@@ -191,6 +209,22 @@ impl Screens {
         match read_word(vm, SW_SCREEN) {
             0 | 3 | 4 => self.save.draw(&vars, &saves, &Texts(vm), &mut self.menus),
             5 => self.options.draw(&vars, &self.config, &mut self.menus),
+            2 => {
+                if let Some(table) = &self.tips_table {
+                    let mut state = Tips {
+                        vm,
+                        sets: &mut self.tip_sets,
+                    };
+                    let body = Bodies {
+                        vm,
+                        layout: &mut self.tip_layout,
+                        text: &mut self.tip_text,
+                    };
+                    let strings = Texts(vm);
+                    self.tips
+                        .draw(&vars, table, &strings, &mut state, &body, &mut self.menus);
+                }
+            }
             7 => self.clear_list.draw(&vars, &Texts(vm), &mut self.menus),
             11 => self.help.draw(&vars, &HELP_PAD, &mut self.menus),
             12 => {
@@ -202,8 +236,7 @@ impl Screens {
             }
             // The extras' own screens 9 and 10 (`MovieMode`, `SoundMenu`) are never opened:
             // `_Startup_win.scx` jumps over them to `Album`.
-            // TEMP: the backlog (1) and TIPS (2) (waits for: each of those screens wired
-            // in, in turn)
+            // TEMP: the backlog (1) (waits for: the VM to report the backlog's lines)
             _ => {}
         }
     }
@@ -248,6 +281,7 @@ impl NativeHost for Screens {
                 | Op::ClistInit
                 | Op::Help
                 | Op::Album
+                | Op::Tips
         )
     }
 
@@ -266,6 +300,11 @@ impl NativeHost for Screens {
             display,
             help,
             extras,
+            tips,
+            tips_table,
+            tip_layout,
+            tip_text,
+            tip_sets,
             backgrounds,
             music_status,
             music,
@@ -402,8 +441,34 @@ impl NativeHost for Screens {
                 }
                 Native::Done
             }
-            // `Game.exe` 0x482DA0, 0x457B40, 0x485F10, 0x4858C0, 0x485B80, 0x485A40 and
-            // 0x485B00 do nothing for the other types.
+            // `Game.exe` 0x486540; the VM keeps the table of `Tips(0)`. The achievements
+            // the TIPS unlock are Steam's, which this port has not.
+            (Op::Tips, 1 | 2 | 4) => {
+                if call.kind != 2 || tips_table.is_none() {
+                    *tips_table = vm
+                        .tips_table()
+                        .map(|(buffer, words)| TipsTable::load(buffer, words));
+                }
+                if let Some(table) = tips_table {
+                    let mut state = Tips { vm, sets: tip_sets };
+                    let mut body = Bodies {
+                        vm,
+                        layout: tip_layout,
+                        text: tip_text,
+                    };
+                    match call.kind {
+                        1 => _ = tips.open(&vars, table, &Texts(vm), &mut state, &mut body),
+                        2 => {
+                            let hits = menus.hits();
+                            _ = tips.update(&mut vars, table, &mut state, &mut body, input, hits);
+                        }
+                        _ => tips.refresh(&state, table.len()),
+                    }
+                }
+                Native::Done
+            }
+            // `Game.exe` 0x482DA0, 0x457B40, 0x485F10, 0x4858C0, 0x485B80, 0x485A40,
+            // 0x485B00 and 0x486540 do nothing for the other types.
             _ => Native::Done,
         };
         if call.op == Op::Option {
@@ -420,6 +485,9 @@ impl NativeHost for Screens {
                 self.display = applied;
                 self.request = Some(HostRequest::Display(applied));
             }
+        }
+        for n in self.tip_sets.drain(..) {
+            vm.set_tip_state(n / 3, n % 3);
         }
         for lock in self.locks.drain(..) {
             vm.set_slot_locked(vm_kind(lock.kind), lock.slot, lock.locked);
@@ -703,6 +771,86 @@ impl TipsState for Tips<'_> {
 
     fn unlock_order(&self) -> &[u16] {
         self.vm.new_tips()
+    }
+}
+
+/// The TIPS' bodies, laid out by the message engine in format 7 as `Game.exe` 0x45DCB0
+/// does.
+struct Bodies<'a> {
+    vm: &'a Vm,
+    layout: &'a mut Layout,
+    text: &'a mut TipText,
+}
+
+/// `SetMesModeFormat`'s format for the TIPS' bodies.
+const TIPS_FORMAT: usize = 7;
+
+impl TipBody for Bodies<'_> {
+    fn clear(&mut self) {
+        self.text.clear();
+    }
+
+    fn lay_out(&mut self, body: StrRef) -> i32 {
+        let (Some(format), Some(bytes)) = (
+            self.vm.mes_format(TIPS_FORMAT),
+            self.vm.string(usize::from(body.buffer), body.index),
+        ) else {
+            tracing::warn!(?body, "a TIP's body without its format or its text");
+            return self.text.height as i32;
+        };
+        let mut vars = StringVars { vm: self.vm, body };
+        let height = self.layout.tip_body(
+            bytes,
+            &Format(*format),
+            self.vm.ng_moji(),
+            &mut vars,
+            self.text,
+        );
+        height as i32
+    }
+
+    fn glyph_count(&self) -> usize {
+        self.text.glyphs.len()
+    }
+
+    fn glyph(&self, i: usize) -> BacklogGlyph {
+        glyph_of(&self.text.glyphs[i])
+    }
+}
+
+/// A laid out glyph as the screens draw it. The game copies its numbers into bytes and
+/// halves (0x465F00, 0x468230): they are truncated the same way.
+fn glyph_of(entry: &Entry) -> BacklogGlyph {
+    BacklogGlyph::Glyph {
+        code: entry.code,
+        x: entry.x as i16,
+        y: entry.y as i16,
+        src: [entry.width as u8, 32],
+        size: [entry.advance as u8, entry.height as u8],
+        color: entry.color,
+    }
+}
+
+/// The script memory a string reads as it is laid out.
+struct StringVars<'a> {
+    vm: &'a Vm,
+    body: StrRef,
+}
+
+impl TextVars for StringVars<'_> {
+    fn eval(&mut self, _: &[u8], at: usize) -> i32 {
+        let StrRef { buffer, index } = self.body;
+        match self.vm.string_expr(usize::from(buffer), index, at) {
+            Ok(value) => value,
+            Err(fault) => {
+                tracing::warn!(?self.body, at, %fault, "colour code of a text");
+                0
+            }
+        }
+    }
+
+    fn global(&self, index: usize) -> i32 {
+        read_word(self.vm, index)
     }
 }
 

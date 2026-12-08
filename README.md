@@ -201,8 +201,9 @@ sg0 verify  <USRDIR>                           # decompress every archive and ve
    message boxes, save/load/quick load, options, backlog, help, TIPS, clear list, CG/sound/movie
    extras, and phone screens). Title screen, system menu, message boxes, and save/load screens
    (with persistent PC disk, Android app storage, and Web IndexedDB storage), options, the clear
-   list, help, and the extras (CG album, sound library with its music player, movie library) are
-   wired into `sg0-app`; backlog, TIPS, and phone wiring are in progress. The app reads no pad yet, so help's controller page shows an XInput pad with
+   list, help, the extras (CG album, sound library with its music player, movie library), and
+   TIPS (bodies laid out by a port of `Game.exe`'s message layout) are wired into `sg0-app`;
+   backlog and phone wiring are in progress. The app reads no pad yet, so help's controller page shows an XInput pad with
    `Game.exe`'s default button mapping.
 7. **Movies (`sg0-movies`, `sg0-movie-convert`)**: `Game.exe` movie table, VM integration, and
    32-bit `.bk2` to `.mp4` converter are complete; in-app `<video>` playback is next.
