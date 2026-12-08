@@ -9,14 +9,18 @@ use std::cell::RefCell;
 
 use impacto_vm::save::{SaveKind as VmKind, SlotStatus as VmStatus};
 use impacto_vm::{Native, NativeCall, NativeHost, Op, Vm};
+use sg0_menus::clearlist::ClearList;
+use sg0_menus::extras::ExtrasData;
+use sg0_menus::extras::album::seen_progress;
 use sg0_menus::options::{Config, OptionsMenu};
 use sg0_menus::save::{SaveData, SaveKind, SaveMenu, SaveMode, SlotInfo, SlotStatus};
 use sg0_menus::script::{SW_SCREENCT, SW_SYSMENUCT, SW_SYSMENUSHOW, SW_TITLEMODE};
 use sg0_menus::sysmenu::{SaveState, SystemMenu};
 use sg0_menus::sysmes::{Step, SysMes, SysMesOp};
 use sg0_menus::text::{StrRef, Strings};
+use sg0_menus::tips::{TipsState, TipsTable, read_progress};
 use sg0_menus::title::TitleMenu;
-use sg0_menus::{DrawList, GameRand, MenuInput, ScriptVars};
+use sg0_menus::{DrawList, GameRand, Language, MenuInput, ScriptVars, Surface};
 
 use crate::scene::{Display, HostRequest};
 
@@ -45,6 +49,7 @@ pub struct Screens {
     sysmes: SysMes,
     save: SaveMenu,
     options: OptionsMenu,
+    clear_list: ClearList,
     /// The settings while the options screen is open; written back to the VM after each
     /// step.
     config: Config,
@@ -74,6 +79,9 @@ impl Default for Screens {
             sysmes: SysMes::default(),
             save: SaveMenu::default(),
             options: OptionsMenu::default(),
+            // The Steam build runs in English, which the French patch keeps (`launcher.exe
+            // EN`): the screens that differ take the English layout.
+            clear_list: ClearList::new(Language::English),
             config: Config::default(),
             display: Display {
                 full_screen: false,
@@ -151,8 +159,9 @@ impl Screens {
         match read_word(vm, SW_SCREEN) {
             0 | 3 | 4 => self.save.draw(&vars, &saves, &Texts(vm), &mut self.menus),
             5 => self.options.draw(&vars, &self.config, &mut self.menus),
-            // TEMP: the backlog (1), TIPS (2), the clear list (7) and the extras (9 to 12)
-            // (waits for: each of those screens wired in, in turn)
+            7 => self.clear_list.draw(&vars, &Texts(vm), &mut self.menus),
+            // TEMP: the backlog (1), TIPS (2) and the extras (9 to 12) (waits for: each of
+            // those screens wired in, in turn)
             _ => {}
         }
     }
@@ -189,7 +198,12 @@ impl NativeHost for Screens {
         // TEMP: the other screens (waits for: each one wired in, in turn)
         matches!(
             op,
-            Op::TitleMenuNew | Op::SystemMenu | Op::SystemMes | Op::SaveMenu | Op::Option
+            Op::TitleMenuNew
+                | Op::SystemMenu
+                | Op::SystemMes
+                | Op::SaveMenu
+                | Op::Option
+                | Op::ClistInit
         )
     }
 
@@ -277,8 +291,27 @@ impl NativeHost for Screens {
                 options.reset_page(config);
                 Native::Done
             }
-            // `Game.exe` 0x482DA0, 0x457B40, 0x485F10 and 0x4858C0 do nothing for the
-            // other types.
+            // `Game.exe` 0x485B80 counts for types 0 and 3 (0x451000): the CG seen and the
+            // TIPS read.
+            (Op::ClistInit, 0 | 3) => {
+                let tips = match vm.tips_table() {
+                    Some((buffer, words)) => {
+                        let table = TipsTable::load(buffer, words);
+                        read_progress(
+                            &table,
+                            &Tips {
+                                vm,
+                                sets: &mut Vec::new(),
+                            },
+                        )
+                    }
+                    None => sg0_menus::clearlist::Progress { done: 0, total: 0 },
+                };
+                self.clear_list.init(seen_progress(&Unlocks(vm)), tips);
+                Native::Done
+            }
+            // `Game.exe` 0x482DA0, 0x457B40, 0x485F10, 0x4858C0 and 0x485B80 do nothing
+            // for the other types.
             _ => Native::Done,
         };
         if call.op == Op::Option {
@@ -459,6 +492,46 @@ fn read_flag(vm: &Vm, index: usize) -> bool {
     let value = vm.flag(index);
     debug_assert!(value.is_some(), "flag {index} out of range");
     value.unwrap_or(false)
+}
+
+/// What the extras and the clear list read of the system data.
+struct Unlocks<'a>(&'a Vm);
+
+impl ExtrasData for Unlocks<'_> {
+    fn cg_seen(&self, flag: u16) -> bool {
+        self.0.cg_seen(usize::from(flag))
+    }
+
+    fn track_heard(&self, id: u8) -> bool {
+        self.0.track_heard(usize::from(id))
+    }
+
+    // TEMP: the background's size for the CG viewer (waits for: the extras wired in);
+    // the clear list does not ask.
+    fn texture_size(&self, _surface: Surface) -> Option<[f32; 2]> {
+        None
+    }
+}
+
+/// The TIPS' state bits in the system data, three per TIP (unlocked, seen, read); bits set
+/// by a step wait until it is over.
+struct Tips<'a> {
+    vm: &'a Vm,
+    sets: &'a mut Vec<usize>,
+}
+
+impl TipsState for Tips<'_> {
+    fn bit(&self, n: usize) -> bool {
+        self.sets.contains(&n) || self.vm.tip_state(n / 3, n % 3)
+    }
+
+    fn set_bit(&mut self, n: usize) {
+        self.sets.push(n);
+    }
+
+    fn unlock_order(&self) -> &[u16] {
+        self.vm.new_tips()
+    }
 }
 
 /// The scripts' strings and text tables.

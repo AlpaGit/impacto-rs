@@ -21,7 +21,8 @@ use crate::storage::SaveStore;
 
 const USAGE: &str = "usage:
   sg0-app <USRDIR> [--capture <out.png> [--size <W>x<H>] [--next <N>] [--frames <F>]
-                   [--keys [+]<FRAME>:<CODE>,...] [--pointer <X>,<Y>] [--saves <DIR>]
+                   [--keys [+]<FRAME>:<CODE>,...] [--pointer <X>,<Y>] [--flags <N>,...]
+                   [--saves <DIR>]
                    [--wav <out.wav>]]
   sg0-app pack <USRDIR> <OUT-DIR> [ARCHIVE...]   (web pack, see WEBPACK.md)";
 
@@ -47,6 +48,8 @@ struct Capture {
     saves: Option<PathBuf>,
     /// Where the mouse sits, in pixels of the capture, once the `next` lines are read.
     pointer: Option<(f32, f32)>,
+    /// Flags kept raised while the game runs (the extras' unlocks, say).
+    flags: Vec<usize>,
 }
 
 /// Frames a key of `--keys` stays down.
@@ -92,6 +95,7 @@ pub fn main() -> Result<()> {
                     keys: Vec::new(),
                     saves: None,
                     pointer: None,
+                    flags: Vec::new(),
                 });
             }
             Some("--size") => {
@@ -117,6 +121,13 @@ pub fn main() -> Result<()> {
                 let (x, y) = at.to_str().and_then(|s| s.split_once(',')).context(USAGE)?;
                 capture.as_mut().context(USAGE)?.pointer =
                     Some((x.parse().context(USAGE)?, y.parse().context(USAGE)?));
+            }
+            Some("--flags") => {
+                let list = value()?.into_string().map_err(|_| anyhow::anyhow!(USAGE))?;
+                let flags = &mut capture.as_mut().context(USAGE)?.flags;
+                for flag in list.split(',') {
+                    flags.push(flag.parse().context(USAGE)?);
+                }
             }
             Some("--saves") => {
                 capture.as_mut().context(USAGE)?.saves = Some(PathBuf::from(value()?));
@@ -262,6 +273,10 @@ fn capture(usrdir: PathBuf, hint: String, capture: &Capture) -> Result<()> {
                 }
                 _ => {}
             }
+        }
+        // Every frame: loading the system data replaces the flags it holds.
+        for &flag in &capture.flags {
+            app.raise_flag(flag);
         }
         // Once the lines are read, so that no key held before leaves the mouse mode.
         if lines == 0 && !pointed && capture.pointer.is_some() {

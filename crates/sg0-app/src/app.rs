@@ -204,6 +204,15 @@ impl<L: Loader> App<L> {
         matches!(&self.state, Some(State::Running(game)) if game.scene.line_ready())
     }
 
+    /// Raises flag `index` of the scripts while the game runs (the offline capture's
+    /// --flags, to reach screens a fresh save hides).
+    #[cfg(not(any(target_os = "android", target_arch = "wasm32")))]
+    pub fn raise_flag(&mut self, index: usize) {
+        if let Some(State::Running(game)) = &mut self.state {
+            game.vm.put_flag(index, true);
+        }
+    }
+
     /// The game has stopped on a message (missing data, script error).
     #[cfg(not(any(target_os = "android", target_arch = "wasm32")))]
     pub fn message(&self) -> Option<&str> {
