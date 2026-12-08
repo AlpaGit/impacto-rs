@@ -266,19 +266,43 @@ pub fn pack_i420_to_nv12(
 
     dst.prepare(width as u32, height as u32);
 
-    for row in 0..height {
-        let src_off = (crop_top + row) * layout.y_stride + crop_left;
-        let dst_off = row * width;
-        dst.y[dst_off..dst_off + width].copy_from_slice(&src[src_off..src_off + width]);
+    // Copy Y with a single contiguous memcpy when unstrided (burst NEON reads on uncached DMA).
+    if crop_left == 0 && layout.y_stride == width {
+        let start = crop_top * width;
+        dst.y.copy_from_slice(&src[start..start + width * height]);
+    } else {
+        for row in 0..height {
+            let src_off = (crop_top + row) * layout.y_stride + crop_left;
+            let dst_off = row * width;
+            dst.y[dst_off..dst_off + width].copy_from_slice(&src[src_off..src_off + width]);
+        }
     }
+
+    // Hardware decoder output buffers on Android are frequently uncached / write-combining DMA
+    // memory where alternating byte-by-byte reads from separate U and V planes stall the CPU.
+    // Burst-copy each chroma row slice into small L1-resident stack buffers via `copy_from_slice`
+    // (libc/NEON memcpy), then interleave purely inside L1 cache.
+    const CHROMA_STAGE_LEN: usize = 2048;
+    let mut u_stage = [0u8; CHROMA_STAGE_LEN];
+    let mut v_stage = [0u8; CHROMA_STAGE_LEN];
 
     for row in 0..uv_h {
         let u_row = u_off + (uv_top + row) * uv_stride + uv_left;
         let v_row = v_off + (uv_top + row) * uv_stride + uv_left;
         let dst_row = row * width;
-        for col in 0..uv_w {
-            dst.uv[dst_row + col * 2] = src[u_row + col];
-            dst.uv[dst_row + col * 2 + 1] = src[v_row + col];
+        let mut col = 0usize;
+        while col < uv_w {
+            let n = (uv_w - col).min(CHROMA_STAGE_LEN);
+            let u_buf = &mut u_stage[..n];
+            let v_buf = &mut v_stage[..n];
+            u_buf.copy_from_slice(&src[u_row + col..u_row + col + n]);
+            v_buf.copy_from_slice(&src[v_row + col..v_row + col + n]);
+            let dst_pairs = &mut dst.uv[dst_row + col * 2..dst_row + (col + n) * 2];
+            for ((pair, &u), &v) in dst_pairs.chunks_exact_mut(2).zip(&*u_buf).zip(&*v_buf) {
+                pair[0] = u;
+                pair[1] = v;
+            }
+            col += n;
         }
     }
 
@@ -494,6 +518,42 @@ mod tests {
         assert_eq!((frame.width, frame.height), (4, 4));
         // Chroma cols 1 and 2 interleaved per row.
         assert_eq!(frame.uv, [51, 151, 52, 152, 55, 155, 56, 156]);
+    }
+
+    #[test]
+    fn pack_i420_handles_wide_unstrided_frames_across_stage_chunks() {
+        // Width > 2 * CHROMA_STAGE_LEN (4096) so the staged chroma interleaver exercises
+        // multiple chunks per row as well as the contiguous Y fast path.
+        let width = 4200usize;
+        let height = 4usize;
+        let uv_w = width / 2;
+        let uv_h = height / 2;
+        let mut raw = vec![0u8; width * height + 2 * uv_w * uv_h];
+        for (i, b) in raw[..width * height].iter_mut().enumerate() {
+            *b = (i % 251) as u8;
+        }
+        let u_base = width * height;
+        let v_base = u_base + uv_w * uv_h;
+        for i in 0..uv_w * uv_h {
+            raw[u_base + i] = ((i * 3) % 251) as u8;
+            raw[v_base + i] = ((i * 7 + 1) % 251) as u8;
+        }
+        let layout = SurfaceLayout {
+            y_stride: width,
+            slice_height: height,
+            uv_stride: uv_w,
+            crop_left: 0,
+            crop_top: 0,
+            crop_width: width,
+            crop_height: height,
+        };
+        let mut frame = Nv12Frame::default();
+        assert!(pack_i420_to_nv12(&raw, layout, height, &mut frame));
+        assert_eq!(frame.y, &raw[..width * height]);
+        for i in 0..uv_w * uv_h {
+            assert_eq!(frame.uv[i * 2], raw[u_base + i]);
+            assert_eq!(frame.uv[i * 2 + 1], raw[v_base + i]);
+        }
     }
 
     #[test]

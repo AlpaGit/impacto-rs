@@ -44,6 +44,14 @@ const AMEDIACODEC_BUFFER_FLAG_END_OF_STREAM: u32 = 4;
 /// 342,536 in `intro.mp4`).
 const MIN_VIDEO_MAX_INPUT_SIZE: i32 = 1_048_576;
 
+/// Android `MediaFormat.KEY_PRIORITY` = 0 (real-time playback priority) so the SoC VPU
+/// scheduler does not throttle decoding under power-saving policies.
+const VIDEO_PRIORITY_REALTIME: i32 = 0;
+
+/// Android `MediaFormat.KEY_OPERATING_RATE` target (120 fps) to keep hardware decoders clocked
+/// for fast frame delivery and burst headroom without falling behind on complex scenes.
+const VIDEO_OPERATING_RATE_FPS: i32 = 120;
+
 const AMEDIACODEC_INFO_OUTPUT_BUFFERS_CHANGED: isize = -3;
 const AMEDIACODEC_INFO_OUTPUT_FORMAT_CHANGED: isize = -2;
 const AMEDIACODEC_INFO_TRY_AGAIN_LATER: isize = -1;
@@ -814,8 +822,9 @@ impl AndroidDecoder {
     }
 
     fn feed_inputs(&mut self) -> Result<(), MovieError> {
-        // Bound packets per pump so we always drain outputs promptly and never deadlock.
-        for _ in 0..4 {
+        // Bound packets per pump so we keep both hardware video and audio pipelines fed across
+        // interleaved MP4 chunks while still draining outputs promptly without deadlocking.
+        for _ in 0..8 {
             if self.extractor_eof {
                 break;
             }
@@ -1225,21 +1234,37 @@ fn open_extractor(
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+enum VideoPerfHint {
+    RealtimeAndRate,
+    RealtimeOnly,
+    None,
+}
+
 /// Configures and starts the Android hardware video decoder, preferring CTS-mandated
-/// `COLOR_FormatYUV420Flexible` (works across MediaTek/Qualcomm/Exynos Codec2 decoders),
-/// then leaving `color-format` unset (codec native default), then explicit NV12 (`21`).
+/// `COLOR_FormatYUV420Flexible` with real-time priority (`priority = 0`) and high operating
+/// rate (`operating-rate = 120`), falling back cleanly if a decoder rejects the operating-rate
+/// hint (e.g. on 1920x2160 alpha-stacked videos) or prefers its default color format / NV12.
 fn configure_and_start_video_codec(
     extractor: &ExtractorGuard,
     track_idx: usize,
     mime: &str,
 ) -> Result<CodecGuard, MovieError> {
     let attempts = [
-        Some(COLOR_FORMAT_YUV420_FLEXIBLE),
-        None,
-        Some(COLOR_FORMAT_YUV420_SEMI_PLANAR),
+        (
+            Some(COLOR_FORMAT_YUV420_FLEXIBLE),
+            VideoPerfHint::RealtimeAndRate,
+        ),
+        (
+            Some(COLOR_FORMAT_YUV420_FLEXIBLE),
+            VideoPerfHint::RealtimeOnly,
+        ),
+        (None, VideoPerfHint::RealtimeAndRate),
+        (None, VideoPerfHint::None),
+        (Some(COLOR_FORMAT_YUV420_SEMI_PLANAR), VideoPerfHint::None),
     ];
     let mut last_err = ndk_err("AMediaCodec_configure(video)", -1);
-    for color_fmt in attempts {
+    for (color_fmt, perf_hint) in attempts {
         let mut codec = CodecGuard::create_decoder(mime)?;
         // SAFETY: Valid extractor and track index.
         let fmt = FormatGuard::from_raw(unsafe {
@@ -1251,6 +1276,16 @@ fn configure_and_start_video_codec(
             .unwrap_or(0)
             .max(MIN_VIDEO_MAX_INPUT_SIZE);
         fmt.set_i32(c"max-input-size", max_input);
+        match perf_hint {
+            VideoPerfHint::RealtimeAndRate => {
+                fmt.set_i32(c"priority", VIDEO_PRIORITY_REALTIME);
+                fmt.set_i32(c"operating-rate", VIDEO_OPERATING_RATE_FPS);
+            }
+            VideoPerfHint::RealtimeOnly => {
+                fmt.set_i32(c"priority", VIDEO_PRIORITY_REALTIME);
+            }
+            VideoPerfHint::None => {}
+        }
         if let Some(cf) = color_fmt {
             fmt.set_i32(c"color-format", cf);
         }
@@ -1267,6 +1302,7 @@ fn configure_and_start_video_codec(
         if status != AMEDIA_OK {
             tracing::debug!(
                 ?color_fmt,
+                ?perf_hint,
                 status,
                 "AMediaCodec_configure rejected format, trying next"
             );
@@ -1274,10 +1310,19 @@ fn configure_and_start_video_codec(
             continue;
         }
         match codec.start() {
-            Ok(()) => return Ok(codec),
+            Ok(()) => {
+                tracing::info!(
+                    ?color_fmt,
+                    ?perf_hint,
+                    max_input,
+                    "Android video codec started"
+                );
+                return Ok(codec);
+            }
             Err(err) => {
                 tracing::debug!(
                     ?color_fmt,
+                    ?perf_hint,
                     %err,
                     "AMediaCodec_start rejected format, trying next"
                 );

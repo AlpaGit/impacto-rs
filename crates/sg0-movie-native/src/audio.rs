@@ -11,8 +11,10 @@ use rtrb::{Consumer, Producer, RingBuffer};
 /// Sentinel value for an unset audio base PTS.
 pub(crate) const NO_PTS: i64 = i64::MIN;
 
-/// Default audio ring buffer length in milliseconds (~250 ms at 48 kHz stereo = 96 KiB).
-const AUDIO_RING_MS: usize = 250;
+/// Default audio ring buffer length in milliseconds (~500 ms at 48 kHz stereo = 192 KiB),
+/// comfortably exceeding the decoded video queue (~333 ms) so audio never blocks video decoding
+/// or underruns during brief mobile VPU/network jitter.
+const AUDIO_RING_MS: usize = 500;
 
 /// Shared atomic A/V sync and playback state between the decoder thread, render thread, and
 /// audio callback thread.
@@ -22,6 +24,9 @@ pub(crate) struct AudioShared {
     pub frames_consumed: AtomicU64,
     /// Playback timeline PTS (in microseconds) of the very first sample pushed to the ring.
     pub base_pts_us: AtomicI64,
+    /// Gate kept `false` by `MoviePlayer` until the first video frame is presented so audio
+    /// cannot race ahead during `Loading` and trigger startup video frame drops.
+    pub started: AtomicBool,
     /// Set once the audio stream has reached EOF on a non-looping movie.
     pub eof: AtomicBool,
     /// Set while playback is paused: consumer outputs silence without advancing the clock.
@@ -38,6 +43,7 @@ impl AudioShared {
             sample_rate: sample_rate.max(1),
             frames_consumed: AtomicU64::new(0),
             base_pts_us: AtomicI64::new(NO_PTS),
+            started: AtomicBool::new(true),
             eof: AtomicBool::new(false),
             paused: AtomicBool::new(false),
             gain_bits: AtomicU32::new(1.0f32.to_bits()),
@@ -116,7 +122,9 @@ impl MovieAudio {
     /// movie (the remainder of `out` is left unchanged if the ring buffer is temporarily empty
     /// or playback is paused). Advances the A/V sync clock by the frames consumed.
     pub fn mix_into(&mut self, out: &mut [f32], gain: f32) -> usize {
-        if self.shared.paused.load(Ordering::Relaxed) {
+        if self.shared.paused.load(Ordering::Relaxed)
+            || !self.shared.started.load(Ordering::Acquire)
+        {
             return 0;
         }
         let samples_wanted = out.len() & !1;

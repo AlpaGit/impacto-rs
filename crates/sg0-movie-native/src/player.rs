@@ -15,8 +15,23 @@ use crate::backend::{DecodedItem, PlatformDecoder};
 use crate::nv12::{Nv12Frame, VideoInfo};
 use crate::{MovieError, MovieSource, OpenOptions};
 
-/// Maximum number of decoded NV12 frames buffered ahead of presentation (~9 MB at 1080p).
-const MAX_QUEUED_VIDEO_FRAMES: usize = 3;
+/// Maximum number of decoded NV12 frames buffered ahead of presentation (~333 ms at 30 fps,
+/// ~30 MB recycled pool at 1080p). Absorbs mobile VPU reordering and network jitter without
+/// blocking audio decoding or causing frame underruns.
+const MAX_QUEUED_VIDEO_FRAMES: usize = 10;
+
+/// Small presentation lead (4 ms) on the live clock so 30 fps frames (33.33 ms) landing just
+/// past a 60 Hz tick boundary (16.67 ms) are not delayed by a full extra vblank (eliminates
+/// 3-1-3-1 judder on 60/120 Hz displays).
+const PRESENT_LEAD_US: i64 = 4_000;
+
+/// Deadband (18 ms) within which discrete audio callback bursts (typically 10-20 ms on Android
+/// AAudio/cpal) do not perturb the smooth monotonic clock.
+const AUDIO_SYNC_DEADBAND_US: i64 = 18_000;
+
+/// Drift threshold (180 ms) above which the clock snaps forward (or holds if audio is far behind)
+/// instead of taking several seconds to slew back into sync.
+const AUDIO_SYNC_SNAP_US: i64 = 180_000;
 
 /// Result of polling [`MoviePlayer::poll_frame`] on the render thread.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -79,11 +94,9 @@ pub struct MoviePlayer {
 }
 
 struct PlaybackClock {
-    /// Monotonic anchor for wall-clock playback (used for silent movies and audio-EOF tail).
-    wall_anchor: Option<(i64, Instant)>,
-    /// Last observed audio clock value and the instant it was observed (for smooth sub-callback
-    /// interpolation).
-    audio_anchor: Option<(i64, Instant)>,
+    /// Smooth strictly-monotonic playback timestamp in timeline microseconds and the `Instant`
+    /// at which it was last updated. `None` until the first video frame is presented.
+    cursor: Option<(i64, Instant)>,
     /// Frozen clock value while paused.
     paused_at_us: Option<i64>,
     paused: bool,
@@ -92,8 +105,7 @@ struct PlaybackClock {
 impl PlaybackClock {
     fn new() -> Self {
         Self {
-            wall_anchor: None,
-            audio_anchor: None,
+            cursor: None,
             paused_at_us: None,
             paused: false,
         }
@@ -118,17 +130,14 @@ impl PlaybackClock {
             self.paused = false;
             audio_shared.paused.store(false, Ordering::Release);
             if let Some(at) = self.paused_at_us.take() {
-                self.wall_anchor = Some((at, now));
-                if let Some(a) = audio_shared.clock_us() {
-                    self.audio_anchor = Some((a, now));
-                }
+                self.cursor = Some((at, now));
             }
         }
     }
 
-    fn start_wall_if_unset(&mut self, start_pts_us: i64, now: Instant) {
-        if self.wall_anchor.is_none() {
-            self.wall_anchor = Some((start_pts_us, now));
+    fn start_if_unset(&mut self, start_pts_us: i64, now: Instant) {
+        if self.cursor.is_none() {
+            self.cursor = Some((start_pts_us, now));
         }
     }
 
@@ -136,33 +145,43 @@ impl PlaybackClock {
         if self.paused {
             return self.paused_at_us;
         }
+        let (prev_us, prev_inst) = self.cursor?;
+        let dt_us =
+            i64::try_from(now.saturating_duration_since(prev_inst).as_micros()).unwrap_or(0);
+        if dt_us == 0 {
+            return Some(prev_us);
+        }
+        let advanced = prev_us.saturating_add(dt_us);
+        let mut smooth_us = advanced;
 
-        if has_audio && let Some(audio_us) = audio_shared.clock_us() {
-            let frames = audio_shared.frames_consumed.load(Ordering::Acquire);
-            if frames > 0 {
-                let audio_eof = audio_shared.eof.load(Ordering::Acquire);
-                match self.audio_anchor {
-                    Some((prev_us, prev_inst)) if prev_us == audio_us => {
-                        let dt_us =
-                            i64::try_from(now.saturating_duration_since(prev_inst).as_micros())
-                                .unwrap_or(0);
-                        // Interpolate up to 40 ms between audio callbacks, or freely once audio
-                        // reached EOF so trailing video frames finish smoothly.
-                        let extra = if audio_eof { dt_us } else { dt_us.min(40_000) };
-                        return Some(audio_us.saturating_add(extra));
-                    }
-                    _ => {
-                        self.audio_anchor = Some((audio_us, now));
-                        return Some(audio_us);
-                    }
-                }
+        if has_audio
+            && !audio_shared.eof.load(Ordering::Acquire)
+            && audio_shared.frames_consumed.load(Ordering::Acquire) > 0
+            && let Some(audio_us) = audio_shared.clock_us()
+        {
+            let drift = audio_us.saturating_sub(advanced);
+            if drift > AUDIO_SYNC_SNAP_US {
+                // Audio jumped far ahead (e.g. render thread stalled): snap forward to resync.
+                smooth_us = audio_us;
+            } else if drift < -AUDIO_SYNC_SNAP_US {
+                // Audio fell far behind (e.g. device stall): hold video without moving backwards.
+                smooth_us = prev_us;
+            } else if drift.abs() > AUDIO_SYNC_DEADBAND_US {
+                // Gentle proportional slew outside the callback-jitter deadband, clamped to at
+                // most ~10% rate adjustment and strictly non-decreasing.
+                let excess = if drift > 0 {
+                    drift - AUDIO_SYNC_DEADBAND_US
+                } else {
+                    drift + AUDIO_SYNC_DEADBAND_US
+                };
+                let max_adj = dt_us / 10;
+                let adj = (excess / 8).clamp(-max_adj, max_adj);
+                smooth_us = advanced.saturating_add(adj).max(prev_us);
             }
         }
 
-        self.wall_anchor.map(|(base_us, inst)| {
-            let dt_us = i64::try_from(now.saturating_duration_since(inst).as_micros()).unwrap_or(0);
-            base_us.saturating_add(dt_us)
-        })
+        self.cursor = Some((smooth_us, now));
+        Some(smooth_us)
     }
 }
 
@@ -179,6 +198,9 @@ impl MoviePlayer {
     pub fn open(source: MovieSource, options: OpenOptions) -> Result<Self, MovieError> {
         let sample_rate = options.audio_sample_rate.max(8_000);
         let (audio_prod, audio_cons, audio_shared) = create_ring(sample_rate);
+        // Hold audio playback until the first video frame is presented so audio decoded while
+        // the video codec warms up cannot race ahead and trigger startup video frame drops.
+        audio_shared.started.store(false, Ordering::Release);
         let audio = options
             .decode_audio
             .then(|| MovieAudio::new(audio_cons, Arc::clone(&audio_shared)));
@@ -346,6 +368,9 @@ impl MoviePlayer {
                 self.info = guard.info;
             }
             if let Some(frame) = guard.ready.pop_front() {
+                if self.current.is_none() {
+                    self.audio_shared.started.store(true, Ordering::Release);
+                }
                 if let Some(old) = self.current.replace(frame) {
                     guard.pool.push(old);
                 }
@@ -390,12 +415,14 @@ impl MoviePlayer {
         let has_audio = self.info.is_some_and(|i| i.has_audio);
 
         // Present the very first frame immediately once decoded so scripts transition out of
-        // Waiting without an unnecessary delay.
+        // Waiting without an unnecessary delay, and anchor both video clock and audio output
+        // on this exact frame so A/V start in lockstep.
         if self.current.is_none() {
             if let Some(first) = guard.ready.pop_front() {
                 let first_pts = first.timeline_pts_us;
                 self.current = Some(first);
-                self.clock.start_wall_if_unset(first_pts, now);
+                self.clock.start_if_unset(first_pts, now);
+                self.audio_shared.started.store(true, Ordering::Release);
                 self.shared.cv.notify_all();
                 return PollStatus::NewFrame;
             }
@@ -406,17 +433,17 @@ impl MoviePlayer {
             return PollStatus::Loading;
         }
 
-        let target_us = match explicit_clock_us {
+        let due_us = match explicit_clock_us {
             Some(us) => us,
             None => match self.clock.now_us(now, &self.audio_shared, has_audio) {
-                Some(us) => us,
+                Some(us) => us.saturating_add(PRESENT_LEAD_US),
                 None => return PollStatus::KeepFrame,
             },
         };
 
         let mut updated = false;
         while let Some(front) = guard.ready.front() {
-            if front.timeline_pts_us <= target_us {
+            if front.timeline_pts_us <= due_us {
                 // INVARIANT: `front()` just returned `Some`.
                 let next = guard.ready.pop_front().unwrap();
                 if let Some(old) = self.current.replace(next) {
@@ -663,6 +690,12 @@ fn decoder_loop(
                         }
                     } else {
                         let guard = shared.queue.lock().unwrap_or_else(|e| e.into_inner());
+                        // Safety valve: if a weirdly interleaved file fills the entire 500 ms audio
+                        // ring before even the first video frame is decoded, release audio playback
+                        // so the audio thread drains the ring and unblocks video decoding.
+                        if !audio_shared.started.load(Ordering::Acquire) && guard.ready.is_empty() {
+                            audio_shared.started.store(true, Ordering::Release);
+                        }
                         let _ = shared
                             .cv
                             .wait_timeout(guard, Duration::from_millis(4))
@@ -725,5 +758,103 @@ mod tests {
             MoviePlayer::open(MovieSource::File(missing), OpenOptions::default()).unwrap();
         assert_eq!(player.next_frame_blocking(), PollStatus::Failed);
         assert!(player.error().is_some());
+    }
+
+    #[test]
+    fn clock_stays_unset_before_first_frame_and_monotonic_under_audio_burst_jitter() {
+        let audio = AudioShared::new(48_000);
+        audio.base_pts_us.store(0, Ordering::Release);
+
+        let mut clock = PlaybackClock::new();
+        let t0 = Instant::now();
+        // Before the first video frame is presented, clock must not advance.
+        assert_eq!(clock.now_us(t0, &audio, true), None);
+
+        clock.start_if_unset(0, t0);
+        let mut prev = 0i64;
+        // Simulate 60 Hz display ticks (16.667 ms) while audio delivers 20 ms bursts (960 frames)
+        // with jitter. The clock must remain strictly monotonic and stay within the deadband.
+        let mut audio_ms = 0u64;
+        for tick in 1..=120u64 {
+            let now = t0 + Duration::from_micros(tick * 16_667);
+            let elapsed_ms = (tick * 16_667) / 1_000;
+            while audio_ms + 20 <= elapsed_ms {
+                audio_ms += 20;
+                audio.frames_consumed.fetch_add(960, Ordering::Release);
+            }
+            let cur = clock.now_us(now, &audio, true).unwrap();
+            assert!(
+                cur >= prev,
+                "clock moved backwards at tick {tick}: {cur} < {prev}"
+            );
+            let step = cur - prev;
+            assert!(
+                (15_000..=18_500).contains(&step),
+                "unexpectedly jagged clock step at tick {tick}: {step} us"
+            );
+            prev = cur;
+        }
+    }
+
+    #[test]
+    fn clock_slews_on_drift_holds_on_audio_stall_and_pauses_cleanly() {
+        let audio = AudioShared::new(48_000);
+        audio.base_pts_us.store(0, Ordering::Release);
+        let mut clock = PlaybackClock::new();
+        let t0 = Instant::now();
+        clock.start_if_unset(0, t0);
+
+        // Put audio 60 ms ahead of wall clock (outside 18 ms deadband, below 180 ms snap).
+        // 60 ms + 16.667 ms = ~76.667 ms -> 3680 stereo frames at 48 kHz.
+        audio.frames_consumed.store(3680, Ordering::Release);
+        let t1 = t0 + Duration::from_micros(16_667);
+        let c1 = clock.now_us(t1, &audio, true).unwrap();
+        // Should advance faster than 16_667 us (slewing towards audio) without snapping all 60 ms.
+        assert!(c1 > 16_667 && c1 < 25_000, "unexpected slew c1={c1}");
+
+        // Pause for 500 ms and resume: clock must not jump over the paused interval.
+        clock.set_paused(true, t1, &audio, true);
+        let t_pause = t1 + Duration::from_millis(500);
+        assert_eq!(clock.now_us(t_pause, &audio, true), Some(c1));
+        clock.set_paused(false, t_pause, &audio, true);
+        let t2 = t_pause + Duration::from_micros(16_667);
+        let c2 = clock.now_us(t2, &audio, true).unwrap();
+        assert!(c2 >= c1 && c2 - c1 < 25_000, "pause jumped: {c1} -> {c2}");
+
+        // Large negative drift (> 180 ms behind) must hold rather than jump backwards.
+        audio.frames_consumed.store(1, Ordering::Release);
+        let t3 = t2 + Duration::from_millis(250);
+        let c3 = clock.now_us(t3, &audio, true).unwrap();
+        assert_eq!(c3, c2, "clock should hold when audio is >180 ms behind");
+
+        // Large positive drift (> 180 ms ahead) snaps forward cleanly.
+        audio.frames_consumed.store(48_000, Ordering::Release); // 1_000_000 us
+        let t4 = t3 + Duration::from_micros(16_667);
+        let c4 = clock.now_us(t4, &audio, true).unwrap();
+        assert_eq!(c4, 1_000_000);
+    }
+
+    #[test]
+    fn audio_gate_holds_playback_until_first_video_frame_starts() {
+        let (mut prod, cons, shared) = create_ring(48_000);
+        shared.started.store(false, Ordering::Release);
+        shared.base_pts_us.store(0, Ordering::Release);
+        for _ in 0..480 {
+            prod.push(0.5).unwrap();
+            prod.push(0.5).unwrap();
+        }
+        let mut audio = MovieAudio::new(cons, Arc::clone(&shared));
+        let mut buf = vec![0.0f32; 960];
+
+        // While waiting for video frame 0, audio stays silent and does not advance the clock.
+        assert_eq!(audio.mix_into(&mut buf, 1.0), 0);
+        assert_eq!(shared.frames_consumed.load(Ordering::Acquire), 0);
+        assert!(buf.iter().all(|&s| s == 0.0));
+
+        // Once the first video frame is presented, audio starts immediately from sample 0.
+        shared.started.store(true, Ordering::Release);
+        assert_eq!(audio.mix_into(&mut buf, 1.0), 480);
+        assert_eq!(shared.frames_consumed.load(Ordering::Acquire), 480);
+        assert!((buf[0] - 0.5).abs() < 1e-6);
     }
 }

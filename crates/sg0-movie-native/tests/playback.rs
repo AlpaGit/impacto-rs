@@ -577,7 +577,8 @@ fn http_range_reader_serves_real_movies_with_caching_seeks_and_clamping() {
             "header reads should hit the 256 KiB cache with zero extra requests"
         );
 
-        // 2. Sequential reads crossing the 256 KiB header cache and multiple 512 KiB windows.
+        // 2. Sequential reads crossing the 256 KiB header cache into the async 1 MiB read-ahead
+        //    blocks (cursor reaches block 1, so prefetcher may fetch blocks 0..=4 at most).
         let reqs_before_seq = server.requests_served.load(Ordering::Relaxed);
         let mut off = 250 * 1024u64;
         for _ in 0..256 {
@@ -593,8 +594,8 @@ fn http_range_reader_serves_real_movies_with_caching_seeks_and_clamping() {
         }
         let seq_reqs = server.requests_served.load(Ordering::Relaxed) - reqs_before_seq;
         assert!(
-            seq_reqs <= 3,
-            "256 x 4 KiB (1 MiB) sequential reads should take <= 3 windowed Range requests, took {seq_reqs}"
+            seq_reqs <= 6,
+            "256 x 4 KiB (1 MiB) sequential reads should take <= 6 async read-ahead Range requests, took {seq_reqs}"
         );
 
         // 3. Random seek deep into the movie (halfway through 64 MB / 189 MB file).
