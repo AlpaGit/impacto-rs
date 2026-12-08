@@ -64,6 +64,8 @@ pub const SF_SELECTFADE: usize = 1286;
 pub const SF_LINEDONE0: usize = 1905;
 /// Per page: skip the next save point (`Mes`, `Sel`) and keep `MesSetID`'s.
 pub const SF_NOSAVEPOINT0: usize = 1288;
+/// Per page: the line's auto wait is dropped (`MesMain`, 0x47C65D). Our name.
+pub const SF_NOAUTOWAIT0: usize = 1294;
 /// Bit 0: the game's messages may advance; bit 2: a menu is up (scripts set it).
 pub const SW_GAMESTATE: usize = 2113;
 /// The global system message shown, 0xFF for none (`Game.exe` 0x47F3EB); impacto calls it

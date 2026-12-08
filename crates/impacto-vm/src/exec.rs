@@ -432,6 +432,20 @@ impl Vm {
                     self.read_message_input();
                 }
                 let voice = self.line_voice(page, operand, voice, ctx);
+                // 0x47C0F0: what auto mode waits on the line: a voiced line 180 frames of the
+                // counter and its voice's end (with option 0x2EE768C); any other its length,
+                // 14 frames a glyph and at least 420.
+                let waits_voice = voice.is_some()
+                    && !self.message.page_advance[p]
+                    && self.config().auto_waits_voice();
+                self.pages[p].auto_wait = if waits_voice {
+                    0xB400
+                } else {
+                    match self.line_glyphs(id, line)? {
+                        n if n < 31 => 0x1_A400,
+                        n => n * 0xE00,
+                    }
+                };
                 // Kind bit 3 queues the line for `MesSync` without moving mouths (0x47C58B).
                 if kind & 8 == 0 {
                     self.set_engine_flag(vars::SF_CHAANIME + p, true);
@@ -475,7 +489,7 @@ impl Vm {
                     .is_some_and(|host| host.handles(Op::Phone, 2));
                 self.set_engine_flag(vars::SF_PHONEKEY, false);
                 if self.pages[page].waiting {
-                    if !self.take_advance() {
+                    if !self.line_ends(page) {
                         self.set_engine_flag(vars::SF_PHONEKEY, phone);
                         // 0x47CA0B: the wait icon turns while the line waits, unless it
                         // forwards by itself. The game raises it once the text is all out,
@@ -1040,6 +1054,58 @@ impl Vm {
         self.globals[vars::SW_LOADING] -= 1;
         self.set_engine_flag(vars::SF_SYSTEMMENUDISABLE2, false);
         Ok(Flow::Next)
+    }
+
+    /// Whether the line waiting on `page` ends this frame (`MesMain`, 0x47C9A6 to 0x47CAA0):
+    /// the player asks to go on, or the auto wait has run down and its voice is over. Auto
+    /// mode counts it down at its rate, a forwarding line at the auto speed whatever the
+    /// mode. The game counts once the text is all out, which the host's text display holds
+    /// back by taking the presses meanwhile; here from the line's first wait.
+    fn line_ends(&mut self, page: usize) -> bool {
+        // 0x47C680: the phone in use takes the message input.
+        let in_phone = self.engine_flag(vars::SF_PHONEUSE);
+        let advance = (!in_phone && self.message.page_advance[page]) || self.take_advance();
+        let rate = if self.pages[page].forwards {
+            u32::from(self.config().auto_speed())
+        } else if in_phone {
+            NO_RATE
+        } else {
+            self.message.rate
+        };
+        // With no rate, option 0x2EE76B0 lets a line whose wait already ran out end over
+        // its voice.
+        let cut = rate >= NO_RATE && !self.pages[page].forwards && self.config().cuts_voices();
+        // Flag 1294 + page drops the wait (0x47C65D).
+        let dropped = self.engine_flag(vars::SF_NOAUTOWAIT0 + page);
+        let p = &mut self.pages[page];
+        if dropped {
+            p.auto_wait = 0;
+        }
+        if rate < NO_RATE {
+            // Times the game's frame multiplier, which stays 1.
+            p.auto_wait = p.auto_wait.saturating_sub(rate);
+        }
+        if advance {
+            p.auto_wait = 0;
+        }
+        let voice_over = self.input.voices >> page & 1 == 0;
+        p.auto_wait == 0 && (voice_over || advance || cut)
+    }
+
+    /// Glyphs of line `line` of the thread's script, its name apart: the length auto mode
+    /// reads (0x465900).
+    fn line_glyphs(&self, id: usize, line: u16) -> Result<u32, Fault> {
+        let script = self.thread_script(id)?;
+        let at = script.string(line).ok_or(Fault::BadString(line))?;
+        let text = Text::new(&script.bytes()[at as usize..]);
+        let dialogue = text.split_name().map_or(text, |(_, dialogue)| dialogue);
+        let glyphs = dialogue
+            .tokens()
+            .map_while(Result::ok)
+            .filter(|t| matches!(t, crate::text::Token::Glyph(_)))
+            .count();
+        // Lossless: a string is shorter than its script, below 4 GiB.
+        Ok(glyphs as u32)
     }
 
     /// The thread a script's thread pointer names.

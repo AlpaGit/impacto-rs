@@ -248,6 +248,11 @@ impl ConfigBytes {
         self.0[config::EXTRA + 1] == 1
     }
 
+    /// 0x2EE768C: auto mode waits for a line's voice to end (`Mes`, 0x47C11F).
+    pub fn auto_waits_voice(&self) -> bool {
+        self.0[config::OPTIONS] == 1
+    }
+
     /// 0x2EE7690: what the skip mode skips, 0 read text and 1 all; the play mode keeps it
     /// plus one ([`Vm::play_mode`](crate::Vm::play_mode)).
     pub fn skip_kind(&self) -> u8 {

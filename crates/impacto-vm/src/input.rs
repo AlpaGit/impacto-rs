@@ -200,6 +200,11 @@ impl Vm {
                 m.advance = true;
                 m.rate = FAST_RATE;
             }
+            // 0x48A445: the game keeps three pages; the fourth follows them here.
+            for (p, page) in m.page_advance.iter_mut().enumerate() {
+                let conf = self.globals[vars::SW_MESWINDOWCONF0 + 10 * p];
+                *page = fast || (advance && conf & 0x10 == 0);
+            }
         }
         self.set_engine_flag(SF_LINEREAD, self.line_read);
         self.set_engine_flag(SF_ADVANCE, m.advance);

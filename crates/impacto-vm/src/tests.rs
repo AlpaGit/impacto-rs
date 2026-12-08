@@ -939,3 +939,46 @@ fn a_picture_load_holds_its_thread_until_the_host_has_it() {
     assert_eq!(asked(&events, "Character"), 0);
     assert_eq!((run.global(2), run.global(vars::SW_LOADEND)), (1, 0));
 }
+
+#[test]
+fn a_line_ends_on_the_advance_button_or_when_auto_mode_has_waited_it_out() {
+    let mut a = Asm::default();
+    a.label();
+    // Messages may advance; Mes on page 0, MesMain, $W[1] = 1, Halt.
+    a.set_global(vars::SW_GAMESTATE as i32, 1)
+        .set_global(vars::SW_GLOBALSYSMES as i32, 0xFF);
+    a.ins(0x00, 0x12, &[&e(1842)])
+        .ins(0x01, 0x0C, &[&[0], &e(0), &w(0)])
+        .ins(0x01, 0x0D, &[&[0]]);
+    a.set_global(1, 1).ins(0x00, 0x06, &[]);
+    let line = [MAYURI, &[0x03, 0xFF]].concat();
+    let script = a.script(&[&line]);
+
+    let mut run = Run::new(vec![(6, script.clone())]);
+    for _ in 0..3 {
+        run.frame(Input::default());
+    }
+    assert_eq!(run.global(1), 0);
+    run.frame(Input {
+        pressed: pad::A,
+        ..Input::default()
+    });
+    assert_eq!(run.global(1), 1);
+
+    // Six glyphs wait the shortest, 0x1A400: 140 frames at the default speed, then as
+    // long as the voice plays.
+    let mut run = Run::new(vec![(6, script)]);
+    run.frame(Input::default());
+    run.vm.set_play_mode(crate::play_mode::AUTO);
+    for _ in 0..139 {
+        run.frame(Input::default());
+    }
+    assert_eq!(run.global(1), 0);
+    run.frame(Input {
+        voices: 1,
+        ..Input::default()
+    });
+    assert_eq!(run.global(1), 0, "the wait is out, the voice is not");
+    run.frame(Input::default());
+    assert_eq!(run.global(1), 1);
+}

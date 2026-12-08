@@ -132,6 +132,9 @@ pub struct Input {
     /// (`Game.exe` 0x4844D0, 0x485030, 0x47AF80), so the scripts show nothing half loaded.
     /// A host that loads at once leaves it false: the load then takes one frame.
     pub loading: bool,
+    /// Voices still playing, bit `n` for voice channel `n`, the page of the line that asked
+    /// for it ([`Line::voice`]): auto mode waits for the voice to end (`MesMain`, 0x47CA88).
+    pub voices: u8,
 }
 
 /// Bits of [`Input::hud_hover`].

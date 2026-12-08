@@ -87,6 +87,9 @@ pub(crate) struct MessageInput {
     pub(crate) skip: bool,
     /// What a `KeyWait` counter loses this frame; `NO_RATE` keeps it.
     pub(crate) rate: u32,
+    /// Per page, the player asks to go on (0x2EE5780): fast forward, or the advance button
+    /// unless the page's bit 4 says not.
+    pub(crate) page_advance: [bool; MAX_PAGES],
 }
 
 impl Default for MessageInput {
@@ -95,6 +98,7 @@ impl Default for MessageInput {
             advance: false,
             skip: false,
             rate: NO_RATE,
+            page_advance: [false; MAX_PAGES],
         }
     }
 }
@@ -332,6 +336,9 @@ pub(crate) struct Page {
     /// Its last present code forwards it by itself (0x19, 0x1A: kinds 4 and 5 of the page,
     /// 0x465BF0), so no wait icon turns.
     pub(crate) forwards: bool,
+    /// What auto mode, or a forwarding line, waits before the line ends (0x2EE5730), in
+    /// the rate's units.
+    pub(crate) auto_wait: u32,
 }
 
 /// Inputs and outputs of one frame, passed down to the instructions.
