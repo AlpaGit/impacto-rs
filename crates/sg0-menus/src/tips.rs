@@ -103,7 +103,11 @@ const ALL_READ: u8 = 0x19;
 /// The message engine's layout of a TIP's body (message format 7), as the dialogue system
 /// lays it out (`Game.exe` 0x45DCB0 measures, 0x45DFC0 draws).
 pub trait TipBody {
-    /// Lays `body` out and returns its height.
+    /// Empties the text before a TIP's bodies are laid out (`Game.exe` 0x45E2B0: glyph
+    /// count, line count and height back to 0).
+    fn clear(&mut self);
+    /// Lays `body` out under the bodies already there (`Game.exe` 0x45DCB0) and returns
+    /// the height of them all.
     fn lay_out(&mut self, body: StrRef) -> i32;
     fn glyph_count(&self) -> usize;
     fn glyph(&self, i: usize) -> BacklogGlyph;
@@ -267,7 +271,9 @@ impl TipsMenu {
         self.shown = tip;
         self.text_scroll = 0;
         let e = table.entries[tip];
-        // Only the last body's height counts (`Game.exe` 0x459D2F assigns in its loop).
+        // The bodies follow one another; the last height returned is the whole text's
+        // (`Game.exe` 0x459D2F assigns it in its loop).
+        body.clear();
         for i in 0..e.bodies {
             self.text_height = body.lay_out(table.string(tip, 4 + i)) + 10;
         }
@@ -821,6 +827,7 @@ mod tests {
     struct Body;
 
     impl TipBody for Body {
+        fn clear(&mut self) {}
         fn lay_out(&mut self, _: StrRef) -> i32 {
             900
         }
@@ -830,6 +837,38 @@ mod tests {
         fn glyph(&self, _: usize) -> BacklogGlyph {
             BacklogGlyph::Marker(0)
         }
+    }
+
+    /// Bodies 100 high, each laid out under the ones before, as the message engine does.
+    #[derive(Default)]
+    struct Stacked(i32);
+
+    impl TipBody for Stacked {
+        fn clear(&mut self) {
+            self.0 = 0;
+        }
+        fn lay_out(&mut self, _: StrRef) -> i32 {
+            self.0 += 100;
+            self.0
+        }
+        fn glyph_count(&self) -> usize {
+            0
+        }
+        fn glyph(&self, _: usize) -> BacklogGlyph {
+            BacklogGlyph::Marker(0)
+        }
+    }
+
+    #[test]
+    fn each_tip_lays_its_text_out_from_an_empty_page() {
+        let f = Fixture::new();
+        let mut state = State::default();
+        let mut menu = open(&f, &mut state);
+        let mut body = Stacked::default();
+        menu.show(0, &f.table, &mut state, &mut body);
+        assert_eq!(menu.text_height, 110);
+        menu.show(1, &f.table, &mut state, &mut body);
+        assert_eq!(menu.text_height, 110, "not under the last TIP's text");
     }
 
     fn open(f: &Fixture, state: &mut State) -> TipsMenu {

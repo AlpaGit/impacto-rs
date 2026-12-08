@@ -29,8 +29,12 @@ const STEP: i32 = 48;
 /// The controller's rows on page two, as the picture lists them: skip, auto, enter, back,
 /// system menu, RINE's two triggers, TIPS, force skip, backlog and quick save.
 pub const ROWS: usize = 11;
-/// `data01`'s pad buttons in XInput's order: A, B, X, Y, LB, RB, BACK, START, the left
-/// and right stick buttons, LT, RT (`Game.exe` 0x54A700, as 0x451E80 orders it).
+/// `data01`'s button names as 0x451E80 orders them (`Game.exe` 0x54A700): their pictures
+/// read A, B, X, Y, LB, RB, BACK, START, left stick, right stick, LT, RT, and the game draws
+/// name `n` for a row mapped to `n`. Its XInput poll numbers the buttons otherwise
+/// (0x4CA3F0: START 0, BACK 1, A 2, B 3, X 4, Y 5, LB 6, RB 7, LT 8, RT 9, left stick 10,
+/// right stick 11): read that way, the default mapping puts Enter on START while the help
+/// shows A. The draw is kept as the game's.
 const XINPUT: [[f32; 4]; 12] = [
     [0.0, 738.0, 66.0, 66.0],
     [66.0, 738.0, 66.0, 66.0],
@@ -50,7 +54,10 @@ const XINPUT: [[f32; 4]; 12] = [
 /// pad's mapping (0x34573E2, DC, D8, DA, E6, EC, EE, E4, E0, DE, EA in the rows' order).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PadNames {
-    /// An XInput pad (0x3457526): each row's button in XInput's order (see `XINPUT`).
+    /// An XInput pad (0x3457526): the name drawn for each row, an index in `XINPUT`'s
+    /// pictures. `Game.exe` passes its mapping's values here (the default, 0x2EE5434
+    /// through 0x4CB120, is `[3, 2, 0, 1, 7, 9, 10, 6, 4, 5, 11]`: Y, X, A, B, START, right
+    /// stick, LT, BACK, LB, RB, RT).
     Xinput([u8; ROWS]),
     /// Any other pad: each row's button number from 0, drawn from 1; none leaves the cell
     /// empty.

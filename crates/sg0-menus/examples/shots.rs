@@ -321,6 +321,7 @@ fn main() -> Result<()> {
     let mut body = TipLines {
         script: tips_script,
         glyphs: Vec::new(),
+        height: 0,
     };
     let mut tips = TipsMenu::new(sg0_menus::Language::English);
     vars.set_work(2316, 99999);
@@ -396,7 +397,7 @@ fn main() -> Result<()> {
             .textures
             .insert(Surface(slot), Dds::parse(&data)?.decode()?.into());
     }
-    let pad = PadNames::Xinput([5, 3, 0, 1, 7, 4, 10, 6, 11, 2, 9]);
+    let pad = PadNames::Xinput([3, 2, 0, 1, 7, 9, 10, 6, 4, 5, 11]);
     let mut help = HelpMenu::default();
     let mut vars = Vars::new();
     help.open(&mut vars);
@@ -985,22 +986,35 @@ impl BacklogData for Lines {
     }
 }
 
-/// A TIP's body laid out by [`lay_out`], a stand-in for the message engine.
+/// A TIP's bodies laid out one under the other by [`lay_out`], a stand-in for the message
+/// engine.
 struct TipLines<'a> {
     script: &'a Script,
     glyphs: Vec<BacklogGlyph>,
+    height: i32,
 }
 
 impl TipBody for TipLines<'_> {
-    fn lay_out(&mut self, body: StrRef) -> i32 {
+    fn clear(&mut self) {
         self.glyphs.clear();
+        self.height = 0;
+    }
+    fn lay_out(&mut self, body: StrRef) -> i32 {
         let Some(at) = self.script.string(body.index) else {
-            return 0;
+            return self.height;
         };
         let text = Text::new(&self.script.bytes()[at as usize..]);
+        let first = self.glyphs.len();
         // The TIPS body's message format (`_system.scx` label 100, `SetMesModeFormat(7)`):
         // 640 units wide at size 28.
-        lay_out(&text, 28, 640, &mut self.glyphs)
+        let h = lay_out(&text, 28, 640, &mut self.glyphs);
+        for g in &mut self.glyphs[first..] {
+            if let BacklogGlyph::Glyph { y, .. } = g {
+                *y += self.height as i16;
+            }
+        }
+        self.height += h;
+        self.height
     }
     fn glyph_count(&self) -> usize {
         self.glyphs.len()
