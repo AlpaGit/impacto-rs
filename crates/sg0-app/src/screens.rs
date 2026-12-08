@@ -10,8 +10,8 @@ use std::cell::RefCell;
 use impacto_vm::save::{SaveKind as VmKind, SlotStatus as VmStatus};
 use impacto_vm::{Native, NativeCall, NativeHost, Op, Vm};
 use sg0_menus::clearlist::ClearList;
-use sg0_menus::extras::ExtrasData;
 use sg0_menus::extras::album::seen_progress;
+use sg0_menus::extras::{ExtrasData, ExtrasMenu, MusicChannel, MusicStatus};
 use sg0_menus::help::{HelpMenu, PadNames};
 use sg0_menus::options::{Config, OptionsMenu};
 use sg0_menus::save::{SaveData, SaveKind, SaveMenu, SaveMode, SlotInfo, SlotStatus};
@@ -23,6 +23,7 @@ use sg0_menus::tips::{TipsState, TipsTable, read_progress};
 use sg0_menus::title::TitleMenu;
 use sg0_menus::{DrawList, GameRand, Language, MenuInput, ScriptVars, Surface};
 
+use crate::menu::{Backgrounds, background};
 use crate::scene::{Display, HostRequest};
 
 /// The buttons the help's second page names. The app reads no pad yet, so it shows an
@@ -58,6 +59,13 @@ pub struct Screens {
     options: OptionsMenu,
     clear_list: ClearList,
     help: HelpMenu,
+    extras: ExtrasMenu,
+    /// The backgrounds' surfaces and pictures: the CG viewer shows one.
+    backgrounds: Backgrounds,
+    /// The music channel as it was before the frame, and what the extras' player asked of
+    /// it during the frame, for the sound to carry out.
+    music_status: MusicStatus,
+    music: Option<MusicRequest>,
     /// The settings while the options screen is open; written back to the VM after each
     /// step.
     config: Config,
@@ -91,6 +99,10 @@ impl Default for Screens {
             // EN`): the screens that differ take the English layout.
             clear_list: ClearList::new(Language::English),
             help: HelpMenu::default(),
+            extras: ExtrasMenu::default(),
+            backgrounds: [(-1, None); 8],
+            music_status: MusicStatus::default(),
+            music: None,
             config: Config::default(),
             display: Display {
                 full_screen: false,
@@ -112,6 +124,17 @@ impl Screens {
     /// The input the next frame's steps read.
     pub fn set_input(&mut self, input: MenuInput) {
         self.input = input;
+    }
+
+    /// The backgrounds and the music channel as the next frame's steps see them.
+    pub fn set_world(&mut self, backgrounds: Backgrounds, music: MusicStatus) {
+        self.backgrounds = backgrounds;
+        self.music_status = music;
+    }
+
+    /// What the extras' music player asked of the music channel since the last call.
+    pub fn take_music(&mut self) -> Option<MusicRequest> {
+        self.music.take()
     }
 
     /// What the display is now.
@@ -140,7 +163,7 @@ impl Screens {
         let opening = read_word(vm, SW_SCREENCT) != 0;
         if title {
             let vars = Vars(RefCell::new(&mut *vm));
-            self.title.draw(&vars, &mut &vars, &mut self.menus);
+            self.title.draw(&&vars, &mut &vars, &mut self.menus);
             if !((opening && read_word(vm, SW_TITLEMODE) == TITLE_SCREEN_OPEN) || alone) {
                 return;
             }
@@ -170,8 +193,17 @@ impl Screens {
             5 => self.options.draw(&vars, &self.config, &mut self.menus),
             7 => self.clear_list.draw(&vars, &Texts(vm), &mut self.menus),
             11 => self.help.draw(&vars, &HELP_PAD, &mut self.menus),
-            // TEMP: the backlog (1), TIPS (2) and the extras (9, 10, 12) (waits for: each of
-            // those screens wired in, in turn)
+            12 => {
+                let data = Unlocks {
+                    vm,
+                    backgrounds: &self.backgrounds,
+                };
+                self.extras.draw(&vars, &data, &Texts(vm), &mut self.menus);
+            }
+            // The extras' own screens 9 and 10 (`MovieMode`, `SoundMenu`) are never opened:
+            // `_Startup_win.scx` jumps over them to `Album`.
+            // TEMP: the backlog (1) and TIPS (2) (waits for: each of those screens wired
+            // in, in turn)
             _ => {}
         }
     }
@@ -215,6 +247,7 @@ impl NativeHost for Screens {
                 | Op::Option
                 | Op::ClistInit
                 | Op::Help
+                | Op::Album
         )
     }
 
@@ -232,6 +265,10 @@ impl NativeHost for Screens {
             config,
             display,
             help,
+            extras,
+            backgrounds,
+            music_status,
+            music,
             writes,
             locks,
             ..
@@ -319,7 +356,11 @@ impl NativeHost for Screens {
                     }
                     None => sg0_menus::clearlist::Progress { done: 0, total: 0 },
                 };
-                self.clear_list.init(seen_progress(&Unlocks(vm)), tips);
+                let data = Unlocks {
+                    vm,
+                    backgrounds: &self.backgrounds,
+                };
+                self.clear_list.init(seen_progress(&data), tips);
                 Native::Done
             }
             // `Game.exe` 0x485A40.
@@ -331,8 +372,38 @@ impl NativeHost for Screens {
                 help.update(&mut vars, input);
                 Native::Done
             }
-            // `Game.exe` 0x482DA0, 0x457B40, 0x485F10, 0x4858C0, 0x485B80 and 0x485A40 do
-            // nothing for the other types.
+            // `Game.exe` 0x485B00. The script's thread loads the CG asked for and plays the
+            // movie picked.
+            (Op::Album, kind @ (0 | 1 | 3)) => {
+                let shared = Vars(RefCell::new(&mut *vm));
+                let data = SharedUnlocks {
+                    vars: &shared,
+                    backgrounds,
+                };
+                let mut channel = Channel {
+                    status: *music_status,
+                    request: music,
+                };
+                let (mut vars, mut rand) = (&shared, &shared);
+                match kind {
+                    0 => extras.open(&mut vars, &data, &mut channel, &mut rand),
+                    // The Steam achievement a tab unlocks (0x477B20): this port has no Steam.
+                    1 => {
+                        _ = extras.update(
+                            &mut vars,
+                            &data,
+                            &mut channel,
+                            &mut rand,
+                            input,
+                            menus.hits(),
+                        )
+                    }
+                    _ => extras.resume_music(&mut channel),
+                }
+                Native::Done
+            }
+            // `Game.exe` 0x482DA0, 0x457B40, 0x485F10, 0x4858C0, 0x485B80, 0x485A40 and
+            // 0x485B00 do nothing for the other types.
             _ => Native::Done,
         };
         if call.op == Op::Option {
@@ -516,21 +587,101 @@ fn read_flag(vm: &Vm, index: usize) -> bool {
 }
 
 /// What the extras and the clear list read of the system data.
-struct Unlocks<'a>(&'a Vm);
+struct Unlocks<'a> {
+    vm: &'a Vm,
+    backgrounds: &'a Backgrounds,
+}
 
 impl ExtrasData for Unlocks<'_> {
     fn cg_seen(&self, flag: u16) -> bool {
-        self.0.cg_seen(usize::from(flag))
+        self.vm.cg_seen(usize::from(flag))
     }
 
     fn track_heard(&self, id: u8) -> bool {
-        self.0.track_heard(usize::from(id))
+        self.vm.track_heard(usize::from(id))
     }
 
-    // TEMP: the background's size for the CG viewer (waits for: the extras wired in);
-    // the clear list does not ask.
-    fn texture_size(&self, _surface: Surface) -> Option<[f32; 2]> {
-        None
+    /// The CG viewer only asks for the backgrounds' surfaces.
+    fn texture_size(&self, surface: Surface) -> Option<[f32; 2]> {
+        let (_, width, height) = background(self.backgrounds, surface)?;
+        Some([width as f32, height as f32])
+    }
+}
+
+/// [`Unlocks`] for a step that holds the VM in [`Vars`].
+struct SharedUnlocks<'a, 'b> {
+    vars: &'a Vars<'b>,
+    backgrounds: &'a Backgrounds,
+}
+
+impl SharedUnlocks<'_, '_> {
+    fn read<R>(&self, f: impl FnOnce(&Unlocks<'_>) -> R) -> R {
+        let vm = self.vars.0.borrow();
+        f(&Unlocks {
+            vm: &vm,
+            backgrounds: self.backgrounds,
+        })
+    }
+}
+
+impl ExtrasData for SharedUnlocks<'_, '_> {
+    fn cg_seen(&self, flag: u16) -> bool {
+        self.read(|u| u.cg_seen(flag))
+    }
+
+    fn track_heard(&self, id: u8) -> bool {
+        self.read(|u| u.track_heard(id))
+    }
+
+    fn texture_size(&self, surface: Surface) -> Option<[f32; 2]> {
+        self.read(|u| u.texture_size(surface))
+    }
+}
+
+/// What the extras' music player asked of the music channel during a frame. The game
+/// writes the channel's fields at once, so the last request of the frame wins.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MusicRequest {
+    Play {
+        id: u8,
+        looped: bool,
+        after_fade: bool,
+    },
+    Stop {
+        fade: bool,
+    },
+}
+
+/// The music channel as the extras' player sees it during a step.
+struct Channel<'a> {
+    status: MusicStatus,
+    request: &'a mut Option<MusicRequest>,
+}
+
+impl MusicChannel for Channel<'_> {
+    fn play(&mut self, id: u8, looped: bool, after_fade: bool) {
+        *self.request = Some(MusicRequest::Play {
+            id,
+            looped,
+            after_fade,
+        });
+    }
+
+    fn stop(&mut self, fade: bool) {
+        *self.request = Some(MusicRequest::Stop { fade });
+    }
+
+    /// A track asked for this frame keeps the channel busy, and the sound before it no
+    /// longer counts as ended, as the game's request fields do at once.
+    fn status(&self) -> MusicStatus {
+        match self.request {
+            Some(MusicRequest::Play { .. }) => MusicStatus {
+                busy: true,
+                ended: false,
+                ..self.status
+            },
+            _ => self.status,
+        }
     }
 }
 
@@ -580,17 +731,18 @@ impl Strings for Texts<'_> {
     }
 }
 
-/// The VM as the title's draw sees it: script memory and the scripts' `rand()`, which it
-/// takes as two arguments. In a cell: it never holds one while using the other.
+/// The VM as the title's draw and the extras' steps see it: script memory and the
+/// scripts' `rand()`, which they take as two arguments. In a cell: no call holds one while
+/// using the other.
 struct Vars<'a>(RefCell<&'a mut Vm>);
 
-impl ScriptVars for Vars<'_> {
+impl ScriptVars for &Vars<'_> {
     fn work(&self, index: usize) -> i32 {
         read_word(&self.0.borrow(), index)
     }
 
     fn set_work(&mut self, index: usize, value: i32) {
-        let written = self.0.get_mut().put_global(index, value);
+        let written = self.0.borrow_mut().put_global(index, value);
         debug_assert!(written, "work variable {index} out of range");
     }
 
@@ -599,7 +751,7 @@ impl ScriptVars for Vars<'_> {
     }
 
     fn set_flag(&mut self, index: usize, on: bool) {
-        let written = self.0.get_mut().put_flag(index, on);
+        let written = self.0.borrow_mut().put_flag(index, on);
         debug_assert!(written, "flag {index} out of range");
     }
 }
@@ -607,5 +759,33 @@ impl ScriptVars for Vars<'_> {
 impl GameRand for &Vars<'_> {
     fn rand(&mut self) -> u32 {
         self.0.borrow_mut().rand()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_track_asked_for_holds_the_channel_until_the_sound_takes_it() {
+        let ended = MusicStatus {
+            busy: false,
+            playing: false,
+            ended: true,
+            looped: false,
+        };
+        let mut request = None;
+        let mut channel = Channel {
+            status: ended,
+            request: &mut request,
+        };
+        assert!(channel.status().ended);
+        channel.play(57, true, false);
+        // The player must not see the old track's end again and ask once more.
+        let status = channel.status();
+        assert!(status.busy && !status.ended);
+        channel.stop(true);
+        assert_eq!(channel.status(), ended);
+        assert_eq!(request, Some(MusicRequest::Stop { fade: true }));
     }
 }

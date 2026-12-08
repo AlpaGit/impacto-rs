@@ -5,6 +5,7 @@
 
 use impacto_vm::save::{SaveKind, StorageRequest};
 use impacto_vm::{DrawItem, Input, MAX_THREADS, MoviePosition, Text, Vm, VmEvent, pad, vars};
+use sg0_menus::extras::MusicStatus;
 use sg0_menus::script::{SW_SYSMENUSHOW, SW_SYSMESALPHA};
 use sg0_menus::{DrawList, Surface};
 
@@ -14,8 +15,9 @@ use crate::dialogue::{self, Dialogue, TEXT};
 use crate::font::{Font, Placed};
 use crate::hud::{self, Hud};
 use crate::layout::{DESIGN_HEIGHT, DESIGN_WIDTH};
-use crate::menu::{Painter, Surfaces};
+use crate::menu::{Backgrounds, Painter, Surfaces};
 use crate::render::{Blend, Fade, Quad, QuadBatch, TextureId};
+use crate::screens::MusicRequest;
 use crate::screens::Screens;
 use crate::sound::Sound;
 use crate::text;
@@ -33,6 +35,9 @@ const HIGHLIGHT: [u8; 4] = [255, 230, 120, 255];
 struct Layer {
     picture: Picture,
     state: BgState,
+    /// `$W[3400 + slot]`: the surface `Game.exe` keeps this background in, which `BGswap`
+    /// exchanges with the picture. The menus draw it by that number (the CG viewer).
+    surface: i32,
 }
 
 /// What the scripts set for a background this frame (`Game.exe` 0x436BF0).
@@ -75,6 +80,7 @@ enum Picture {
     Texture {
         id: i32,
         texture: TextureId,
+        size: [u32; 2],
         opaque: bool,
     },
     /// Ids with the high byte set are a plain colour (impacto's `Background2D::LoadSync`).
@@ -301,7 +307,7 @@ impl<L: Loader> Scene<L> {
     }
 
     /// A picture asked by a layer arrived.
-    pub fn picture(&mut self, id: i32, texture: TextureId, opaque: bool) -> bool {
+    pub fn picture(&mut self, id: i32, texture: TextureId, size: [u32; 2], opaque: bool) -> bool {
         match self
             .layers
             .iter_mut()
@@ -311,6 +317,7 @@ impl<L: Loader> Scene<L> {
                 layer.picture = Picture::Texture {
                     id,
                     texture,
+                    size,
                     opaque,
                 };
                 true
@@ -393,6 +400,8 @@ impl<L: Loader> Scene<L> {
             }
             changed |= layer.state != state;
             layer.state = state;
+            // A constant index below `vars::GLOBALS`: the read always answers.
+            layer.surface = vm.global(vars::SW_BG1SURF + slot).unwrap_or(-1);
         }
         // `Game.exe` 0x43F790 skips every character while this flag and this bit are set.
         let hidden = vm.flag(vars::SF_UIHIDDEN).unwrap_or(false)
@@ -602,11 +611,53 @@ impl<L: Loader> Scene<L> {
         }
     }
 
+    /// The music channel as the extras' player reads it; nothing plays without a sound
+    /// output.
+    pub fn music_status(&self) -> MusicStatus {
+        self.sound
+            .as_ref()
+            .map_or_else(MusicStatus::default, Sound::music_status)
+    }
+
+    /// Carries out what the extras' music player asked.
+    pub fn music(&mut self, request: MusicRequest) {
+        let Some(sound) = &mut self.sound else {
+            return;
+        };
+        match request {
+            MusicRequest::Play {
+                id,
+                looped,
+                after_fade,
+            } => {
+                let (loader, pending) = (&mut self.loader, &mut self.pending);
+                sound.play_music(id, looped, after_fade, |request| {
+                    *pending += 1;
+                    loader.request(request);
+                });
+            }
+            MusicRequest::Stop { fade } => sound.stop_music(fade),
+        }
+    }
+
+    /// The backgrounds' surfaces and their pictures, for the menus.
+    pub fn backgrounds(&self) -> Backgrounds {
+        self.layers.each_ref().map(|layer| {
+            let picture = match layer.picture {
+                Picture::Texture { texture, size, .. } => Some((texture, size[0], size[1])),
+                _ => None,
+            };
+            (layer.surface, picture)
+        })
+    }
+
     /// Adds what a screen drew to `batch`.
     fn paint(&mut self, list: &DrawList, batch: &mut QuadBatch, blocks: bool) {
+        let backgrounds = self.backgrounds();
         let (loader, pending) = (&mut self.loader, &mut self.pending);
         let mut painter = Painter {
             surfaces: &mut self.surfaces,
+            backgrounds,
             blocks,
             request: |request| {
                 *pending += 1;

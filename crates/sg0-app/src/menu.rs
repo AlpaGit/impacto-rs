@@ -54,6 +54,9 @@ enum Slot {
     },
 }
 
+/// The backgrounds' surfaces (`$W[3400 + slot]`) and their pictures, with their sizes.
+pub type Backgrounds = [(i32, Option<(TextureId, u32, u32)>); 8];
+
 /// The texture slots of the game.
 pub struct Surfaces {
     slots: Box<[Slot; SLOTS]>,
@@ -123,6 +126,11 @@ impl Surfaces {
             height,
         };
         old
+    }
+
+    /// No picture was put in the slot.
+    fn is_empty(&self, surface: Surface) -> bool {
+        matches!(self.slots.get(usize::from(surface.0)), Some(Slot::Empty))
     }
 
     /// The texture a slot holds, if any.
@@ -226,6 +234,7 @@ fn texture_of(slot: Slot) -> Option<TextureId> {
 /// What a draw list draws with beyond its slots.
 pub struct Painter<'a, R> {
     pub surfaces: &'a mut Surfaces,
+    pub backgrounds: Backgrounds,
     /// Sheets load as GPU blocks (the GPU samples BC).
     pub blocks: bool,
     pub request: R,
@@ -258,6 +267,12 @@ impl<R: FnMut(Request)> Painter<'_, R> {
     }
 
     fn texture(&mut self, surface: Surface) -> Option<(TextureId, u32, u32)> {
+        // `Game.exe` keeps the backgrounds among the same surfaces: `BGload` fills surface
+        // `$W[3400 + slot]`. The scene holds them apart, so a slot no picture holds shows
+        // the background whose surface it is.
+        if self.surfaces.is_empty(surface) {
+            return background(&self.backgrounds, surface);
+        }
         self.surfaces.get(surface, self.blocks, &mut self.request)
     }
 
@@ -403,6 +418,14 @@ fn blend_of(blend: MenuBlend) -> Blend {
     }
 }
 
+/// The picture of the background kept in `surface`, once loaded.
+pub fn background(backgrounds: &Backgrounds, surface: Surface) -> Option<(TextureId, u32, u32)> {
+    let &(_, picture) = backgrounds
+        .iter()
+        .find(|(s, _)| *s == i32::from(surface.0))?;
+    picture
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -412,6 +435,7 @@ mod tests {
         let mut batch = QuadBatch::with_capacity(4);
         let mut painter = Painter {
             surfaces,
+            backgrounds: [(-1, None); 8],
             blocks: false,
             request: |r| asked.push(r),
             white: TextureId(99),

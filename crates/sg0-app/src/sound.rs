@@ -10,7 +10,8 @@ use std::sync::Arc;
 
 use impacto_vm::save::config;
 use impacto_vm::{Vm, VmEvent, vars};
-use sg0_audio::{Channel, ConfigVolumes, Controller, Levels, LipSyncTable, ScriptVolumes};
+use sg0_audio::{Channel, ConfigVolumes, Controller, Fade, Levels, LipSyncTable, ScriptVolumes};
+use sg0_menus::extras::MusicStatus;
 
 use crate::assets::{Archive, FileId, Request};
 
@@ -37,13 +38,17 @@ enum Wait {
         n: u8,
         looped: bool,
     },
+    /// The extras' music player, on the music channel.
+    Music {
+        looped: bool,
+    },
 }
 
 impl Wait {
     /// Index in [`Sound::waiting`]: the music, three effects, three voices.
     fn slot(self) -> usize {
         match self {
-            Self::Bgm { .. } => 0,
+            Self::Bgm { .. } | Self::Music { .. } => 0,
             Self::Se { n, .. } => 1 + usize::from(n),
             Self::Voice { n, .. } => 4 + usize::from(n),
         }
@@ -51,7 +56,7 @@ impl Wait {
 
     fn archive(self) -> Archive {
         match self {
-            Self::Bgm { .. } => Archive::BGM,
+            Self::Bgm { .. } | Self::Music { .. } => Archive::BGM,
             Self::Se { .. } => Archive::SE,
             Self::Voice { .. } => Archive::VOICE,
         }
@@ -209,8 +214,61 @@ impl Sound {
                 .controller
                 .play_se(n, file, looped, prepare, fade, load),
             Wait::Voice { n, looped } => self.controller.play_voice(n, file, looped, load),
+            Wait::Music { looped } => {
+                if let Some(sound) = load() {
+                    let channel = self.controller.bgm_channel();
+                    self.controller.play(channel, file, sound, looped, 0, false);
+                }
+            }
         }
         true
+    }
+
+    /// The extras' music player plays track `id` of `bgm.mpk`, `looped` or once
+    /// (`sg0_menus::extras::MusicChannel::play`): with `after_fade`, what plays fades out
+    /// over 64 frames first, else over the channel's usual 16 once the track is in.
+    /// Unlike `BGMplay`, the track the channel already plays starts again.
+    pub fn play_music(
+        &mut self,
+        id: u8,
+        looped: bool,
+        after_fade: bool,
+        mut request: impl FnMut(Request),
+    ) {
+        if after_fade {
+            let channel = self.controller.bgm_channel();
+            self.controller.stop(channel, Fade::Frames(64));
+        }
+        let file = u32::from(id);
+        self.waiting[0] = Some((Wait::Music { looped }, file));
+        request(Request::Bytes(Archive::BGM, FileId(file)));
+    }
+
+    /// The extras' music player stops the music: with `fade`, over 32 frames, else over
+    /// the usual 16.
+    pub fn stop_music(&mut self, fade: bool) {
+        self.waiting[0] = None;
+        let channel = self.controller.bgm_channel();
+        let fade = if fade {
+            Fade::Frames(32)
+        } else {
+            Fade::Default
+        };
+        self.controller.stop(channel, fade);
+    }
+
+    /// The music channel as the extras' player reads it each frame (`Game.exe` 0x42E390).
+    /// A track asked for keeps the channel busy until it plays, and the sound before it no
+    /// longer counts as ended: the game's request clears that field at once.
+    pub fn music_status(&self) -> MusicStatus {
+        let channel = self.controller.bgm_channel();
+        let busy = self.waiting[0].is_some() || self.controller.is_pending(channel);
+        MusicStatus {
+            busy,
+            playing: self.controller.is_playing(channel),
+            ended: !busy && self.controller.is_ended(channel),
+            looped: self.controller.has_looped(channel),
+        }
     }
 
     /// A file asked for could not be read: its channel stops waiting.
@@ -357,5 +415,22 @@ mod tests {
                 Request::Bytes(Archive::VOICE, FileId(5)),
             ]
         );
+    }
+
+    #[test]
+    fn the_extras_track_keeps_the_music_busy_until_it_arrives() {
+        let (controller, _mixer, _decoders) = sg0_audio::engine(48_000);
+        let mut sound = Sound::new(controller);
+        let mut asked = Vec::new();
+        sound.play_music(57, true, false, |r| asked.push(r));
+        assert_eq!(asked, [Request::Bytes(Archive::BGM, FileId(57))]);
+        let status = sound.music_status();
+        assert!(status.busy && !status.ended);
+        // The file could not be read: the player is free to go on.
+        sound.failed(Archive::BGM, 57);
+        assert!(!sound.music_status().busy);
+        sound.play_music(58, false, true, |_| {});
+        sound.stop_music(true);
+        assert_eq!(sound.music_status(), MusicStatus::default());
     }
 }

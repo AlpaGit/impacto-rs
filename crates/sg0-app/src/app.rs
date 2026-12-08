@@ -251,6 +251,7 @@ impl<L: Loader> App<L> {
                 input.hud_hover = scene.hud.hover();
                 self.dirty |= scene.take_reveal_press(vm, &mut input);
                 screens.set_input(pad.menu);
+                screens.set_world(scene.backgrounds(), scene.music_status());
                 let result = vm.frame_with(
                     &input,
                     &mut self.scripts,
@@ -263,6 +264,9 @@ impl<L: Loader> App<L> {
                 if let Err(error) = result {
                     self.stop(format!("Erreur de script : {error}"));
                     return true;
+                }
+                if let Some(request) = screens.take_music() {
+                    scene.music(request);
                 }
                 if let Some(error) = scene.error.take() {
                     self.stop(format!("{error:#}"));
@@ -437,7 +441,8 @@ impl<L: Loader> App<L> {
                             // Deviation from impacto, which blends every sprite unless a call
                             // site says otherwise: opaque pictures, found at load time, are
                             // drawn without blending (less memory traffic on mobile GPUs).
-                            scene.picture(id.0 as i32, texture, image.opaque)
+                            let size = [image.width, image.height];
+                            scene.picture(id.0 as i32, texture, size, image.opaque)
                         };
                         scene.loader.recycle(image.rgba);
                     }
