@@ -32,7 +32,17 @@ type MediaStatus = i32;
 
 const AMEDIA_OK: MediaStatus = 0;
 
+const AMEDIAEXTRACTOR_SAMPLE_FLAG_SYNC: u32 = 1;
+
+const AMEDIACODEC_BUFFER_FLAG_KEY_FRAME: u32 = 1;
 const AMEDIACODEC_BUFFER_FLAG_END_OF_STREAM: u32 = 4;
+
+/// Minimum `max-input-size` requested when configuring the hardware video decoder (1 MiB).
+/// Some MediaTek/Codec2 decoders default to 256 KiB input buffers if unset or underestimated,
+/// causing `AMediaExtractor_readSampleData` to fail on large keyframes (the converted SG0 pack
+/// reaches 739,422 bytes in `anisama.mp4`, 530,323 in `end01.mp4`, 350,136 in `op.mp4`, and
+/// 342,536 in `intro.mp4`).
+const MIN_VIDEO_MAX_INPUT_SIZE: i32 = 1_048_576;
 
 const AMEDIACODEC_INFO_OUTPUT_BUFFERS_CHANGED: isize = -3;
 const AMEDIACODEC_INFO_OUTPUT_FORMAT_CHANGED: isize = -2;
@@ -187,6 +197,7 @@ struct DataSourceApi {
     set_close: unsafe extern "C" fn(*mut AMediaDataSource, AMediaDataSourceClose),
     set_data_source_custom:
         unsafe extern "C" fn(*mut AMediaExtractor, *mut AMediaDataSource) -> MediaStatus,
+    get_sample_size: Option<unsafe extern "C" fn(*mut AMediaExtractor) -> libc::ssize_t>,
 }
 
 fn data_source_api() -> Option<&'static DataSourceApi> {
@@ -216,6 +227,7 @@ fn data_source_api() -> Option<&'static DataSourceApi> {
             let p_set_get_size = lookup(c"AMediaDataSource_setGetSize");
             let p_set_close = lookup(c"AMediaDataSource_setClose");
             let p_set_custom = lookup(c"AMediaExtractor_setDataSourceCustom");
+            let p_get_sample_size = lookup(c"AMediaExtractor_getSampleSize");
 
             if p_new.is_null()
                 || p_delete.is_null()
@@ -230,6 +242,13 @@ fn data_source_api() -> Option<&'static DataSourceApi> {
                 );
                 return None;
             }
+
+            let get_sample_size = (!p_get_sample_size.is_null()).then(|| {
+                std::mem::transmute::<
+                    *mut c_void,
+                    unsafe extern "C" fn(*mut AMediaExtractor) -> libc::ssize_t,
+                >(p_get_sample_size)
+            });
 
             Some(DataSourceApi {
                 new: std::mem::transmute::<
@@ -263,6 +282,7 @@ fn data_source_api() -> Option<&'static DataSourceApi> {
                         *mut AMediaDataSource,
                     ) -> MediaStatus,
                 >(p_set_custom),
+                get_sample_size,
             })
         }
     })
@@ -843,30 +863,44 @@ impl AndroidDecoder {
                 AMediaExtractor_readSampleData(self.extractor.as_ptr(), buf_ptr, buf_cap)
             };
             if read < 0 {
-                // Queue empty buffer back with EOS on read exhaustion.
-                // SAFETY: Valid dequeued input buffer.
-                check_status("AMediaCodec_queueInputBuffer(eos)", unsafe {
-                    AMediaCodec_queueInputBuffer(
-                        codec_ptr,
-                        in_idx as usize,
-                        0,
-                        0,
-                        0,
-                        AMEDIACODEC_BUFFER_FLAG_END_OF_STREAM,
-                    )
-                })?;
-                self.extractor_eof = true;
-                if track_usize == self.video_track {
-                    self.video_eos_in = true;
-                } else {
-                    self.audio_eos_in = true;
-                }
-                break;
+                // `AMediaExtractor_getSampleTrackIndex` returned `>= 0` immediately before this
+                // call, so `read < 0` is a read failure (network/I/O error or `buf_cap` smaller
+                // than the sample), not normal end of stream. Surface an explicit error instead of
+                // silently terminating playback early.
+                // SAFETY: Valid `AMediaExtractor*`.
+                let pts_us = unsafe { AMediaExtractor_getSampleTime(self.extractor.as_ptr()) };
+                let after_track =
+                    unsafe { AMediaExtractor_getSampleTrackIndex(self.extractor.as_ptr()) };
+                let sample_size = data_source_api()
+                    .and_then(|api| api.get_sample_size)
+                    .map(|f| unsafe { f(self.extractor.as_ptr()) });
+                tracing::warn!(
+                    read,
+                    buf_cap,
+                    track,
+                    after_track,
+                    pts_us,
+                    ?sample_size,
+                    "AMediaExtractor_readSampleData failed"
+                );
+                return Err(MovieError::Platform {
+                    context: "AMediaExtractor_readSampleData",
+                    detail: format!(
+                        "read={read} buf_cap={buf_cap} track={track} after_track={after_track} pts_us={pts_us} sample_size={sample_size:?}"
+                    ),
+                });
             }
 
             // SAFETY: Valid extractor state for current sample.
             let pts_us = unsafe { AMediaExtractor_getSampleTime(self.extractor.as_ptr()) }.max(0);
             let sample_flags = unsafe { AMediaExtractor_getSampleFlags(self.extractor.as_ptr()) };
+            // Map AMediaExtractor flags explicitly: AMediaExtractor's ENCRYPTED (2) /
+            // PARTIAL_FRAME (4) collide with AMediaCodec's CODEC_CONFIG (2) / END_OF_STREAM (4).
+            let codec_flags = if (sample_flags & AMEDIAEXTRACTOR_SAMPLE_FLAG_SYNC) != 0 {
+                AMEDIACODEC_BUFFER_FLAG_KEY_FRAME
+            } else {
+                0
+            };
             // SAFETY: `in_idx` holds `read` bytes from `AMediaExtractor_readSampleData`.
             check_status("AMediaCodec_queueInputBuffer", unsafe {
                 AMediaCodec_queueInputBuffer(
@@ -875,7 +909,7 @@ impl AndroidDecoder {
                     0,
                     read as usize,
                     pts_us as u64,
-                    sample_flags,
+                    codec_flags,
                 )
             })?;
             // SAFETY: Valid extractor.
@@ -1212,6 +1246,11 @@ fn configure_and_start_video_codec(
             AMediaExtractor_getTrackFormat(extractor.as_ptr(), track_idx)
         })
         .ok_or_else(|| ndk_err("AMediaExtractor_getTrackFormat", -1))?;
+        let max_input = fmt
+            .get_i32(c"max-input-size")
+            .unwrap_or(0)
+            .max(MIN_VIDEO_MAX_INPUT_SIZE);
+        fmt.set_i32(c"max-input-size", max_input);
         if let Some(cf) = color_fmt {
             fmt.set_i32(c"color-format", cf);
         }

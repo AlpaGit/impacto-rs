@@ -24,6 +24,10 @@ const WINDOW_SIZE: usize = 512 * 1024;
 /// Chunk size used when reading HTTP bodies so cancellation is noticed promptly.
 const READ_CHUNK_SIZE: usize = 32 * 1024;
 
+/// Backoff delays (ms) after each failed Range fetch attempt (3 attempts total: 100 ms, 300 ms,
+/// then give up).
+const RANGE_RETRY_BACKOFFS_MS: [Option<u64>; 3] = [Some(100), Some(300), None];
+
 /// Builds a `ureq::Agent` using `rustls` (`ring` + `webpki-roots`, no OpenSSL or JNI).
 pub(crate) fn build_agent() -> ureq::Agent {
     #[allow(
@@ -260,16 +264,18 @@ impl HttpRangeReader {
         let end = start + (len as u64).saturating_sub(1);
         let range_hdr = format!("bytes={start}-{end}");
 
-        // Retry once on transient connection reset (e.g. server closed an idle keep-alive socket).
+        // Up to 3 attempts (initial + 2 retries at 100 ms, 300 ms) for mobile network hiccups
+        // and idle keep-alive resets, aborting immediately if the reader is closed.
         let mut last_err = None;
-        for attempt in 0..2 {
+        for (attempt, backoff_ms) in RANGE_RETRY_BACKOFFS_MS.into_iter().enumerate() {
             if self.is_closed() {
                 return Err(MovieError::Platform {
                     context: "HttpRangeReader::fetch_range",
                     detail: "reader closed".into(),
                 });
             }
-            match self
+            let can_retry = backoff_ms.is_some() && !self.is_closed();
+            let attempt_err = match self
                 .agent
                 .get(&self.url)
                 .header("Range", &range_hdr)
@@ -278,27 +284,46 @@ impl HttpRangeReader {
             {
                 Ok(resp) => {
                     let status = resp.status().as_u16();
-                    if status != 206 && !(status == 200 && start == 0) {
+                    if status == 206 || (status == 200 && start == 0) {
+                        out.clear();
+                        match read_body_into(resp.into_body(), out, len, &self.closed) {
+                            Ok(()) => return Ok(()),
+                            Err(e) => e,
+                        }
+                    } else if matches!(status, 502..=504) && can_retry {
+                        MovieError::Platform {
+                            context: "HttpRangeReader::fetch_range",
+                            detail: format!("transient HTTP {status} for Range {range_hdr}"),
+                        }
+                    } else {
                         return Err(MovieError::Platform {
                             context: "HttpRangeReader::fetch_range",
                             detail: format!("unexpected HTTP {status} for Range {range_hdr}"),
                         });
                     }
-                    out.clear();
-                    match read_body_into(resp.into_body(), out, len, &self.closed) {
-                        Ok(()) => return Ok(()),
-                        Err(e) if attempt == 0 && !self.is_closed() => {
-                            tracing::debug!(%e, range = %range_hdr, "retrying HTTP Range body read");
-                            last_err = Some(e);
-                        }
-                        Err(e) => return Err(e),
-                    }
                 }
-                Err(e) if attempt == 0 && !self.is_closed() => {
-                    tracing::debug!(%e, range = %range_hdr, "retrying HTTP Range request");
-                    last_err = Some(http_err("HttpRangeReader::fetch_range", e));
-                }
-                Err(e) => return Err(http_err("HttpRangeReader::fetch_range", e)),
+                Err(e) => http_err("HttpRangeReader::fetch_range", e),
+            };
+
+            let Some(backoff_ms) = backoff_ms else {
+                return Err(attempt_err);
+            };
+            if self.is_closed() {
+                return Err(attempt_err);
+            }
+            tracing::debug!(
+                %attempt_err,
+                attempt = attempt + 1,
+                backoff_ms,
+                range = %range_hdr,
+                "retrying HTTP Range fetch"
+            );
+            last_err = Some(attempt_err);
+            if !sleep_cancellable(backoff_ms, &self.closed) {
+                return Err(MovieError::Platform {
+                    context: "HttpRangeReader::fetch_range",
+                    detail: "reader closed".into(),
+                });
             }
         }
         Err(last_err.unwrap_or_else(|| MovieError::Platform {
@@ -417,6 +442,22 @@ pub(crate) fn parse_content_range_total(header: &str) -> Option<u64> {
     total.parse::<u64>().ok()
 }
 
+/// Sleeps up to `total_ms` milliseconds in short slices so cancellation takes effect promptly.
+/// Returns `true` if the full delay elapsed, or `false` if `cancel` became true.
+fn sleep_cancellable(total_ms: u64, cancel: &AtomicBool) -> bool {
+    const SLICE_MS: u64 = 10;
+    let mut rem = total_ms;
+    while rem > 0 {
+        if cancel.load(Ordering::Acquire) {
+            return false;
+        }
+        let step = rem.min(SLICE_MS);
+        std::thread::sleep(Duration::from_millis(step));
+        rem -= step;
+    }
+    !cancel.load(Ordering::Acquire)
+}
+
 fn http_err(context: &'static str, err: ureq::Error) -> MovieError {
     MovieError::Platform {
         context,
@@ -426,6 +467,10 @@ fn http_err(context: &'static str, err: ureq::Error) -> MovieError {
 
 #[cfg(test)]
 mod tests {
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::TcpListener;
+    use std::sync::atomic::AtomicUsize;
+
     use super::*;
 
     #[test]
@@ -437,5 +482,92 @@ mod tests {
         assert_eq!(parse_content_range_total("bytes 0-0/1"), Some(1));
         assert_eq!(parse_content_range_total("bytes 0-10/*"), None);
         assert_eq!(parse_content_range_total("invalid"), None);
+    }
+
+    #[test]
+    fn sleep_cancellable_aborts_immediately_when_cancelled() {
+        let cancel = AtomicBool::new(true);
+        let start = std::time::Instant::now();
+        assert!(!sleep_cancellable(300, &cancel));
+        assert!(start.elapsed() < Duration::from_millis(50));
+    }
+
+    #[test]
+    fn retries_transient_range_failures_up_to_three_attempts() {
+        let total = HEADER_CACHE_SIZE + 4096;
+        let payload: Vec<u8> = (0..total).map(|i| (i % 251) as u8).collect();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let req_count = Arc::new(AtomicUsize::new(0));
+        let bg_reqs = Arc::clone(&req_count);
+        let bg_payload = payload.clone();
+
+        let server = std::thread::spawn(move || {
+            // Serve 4 requests:
+            // #1: open() initial header range -> 206 OK
+            // #2: fetch_range attempt 1 -> drop connection immediately
+            // #3: fetch_range attempt 2 -> 503 Service Unavailable
+            // #4: fetch_range attempt 3 -> 206 OK
+            for _ in 0..4 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(&stream);
+                let mut range = (0usize, bg_payload.len() - 1);
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 || line.trim().is_empty() {
+                        break;
+                    }
+                    if let Some((k, v)) = line.trim().split_once(':')
+                        && k.eq_ignore_ascii_case("range")
+                        && let Some(spec) = v.trim().strip_prefix("bytes=")
+                        && let Some((s, e)) = spec.split_once('-')
+                    {
+                        let s = s.parse::<usize>().unwrap_or(0);
+                        let e = e
+                            .parse::<usize>()
+                            .unwrap_or(bg_payload.len() - 1)
+                            .min(bg_payload.len() - 1);
+                        range = (s, e);
+                    }
+                }
+                drop(reader);
+                let n = bg_reqs.fetch_add(1, Ordering::SeqCst) + 1;
+                if n == 2 {
+                    // Simulate abrupt connection reset on attempt 1.
+                    drop(stream);
+                    continue;
+                }
+                if n == 3 {
+                    // Simulate transient 503 on attempt 2.
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    );
+                    continue;
+                }
+                let slice = &bg_payload[range.0..=range.1];
+                let hdr = format!(
+                    "HTTP/1.1 206 Partial Content\r\n\
+                     Content-Range: bytes {}-{}/{}\r\n\
+                     Content-Length: {}\r\n\
+                     Connection: close\r\n\r\n",
+                    range.0,
+                    range.1,
+                    bg_payload.len(),
+                    slice.len()
+                );
+                let _ = stream.write_all(hdr.as_bytes());
+                let _ = stream.write_all(slice);
+            }
+        });
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        let reader = HttpRangeReader::open(format!("http://{addr}/test.mp4"), cancel).unwrap();
+        let mut buf = vec![0u8; 1024];
+        let off = HEADER_CACHE_SIZE as u64;
+        let got = reader.read_at(off, &mut buf).unwrap();
+        assert_eq!(got, 1024);
+        assert_eq!(buf, payload[HEADER_CACHE_SIZE..HEADER_CACHE_SIZE + 1024]);
+        assert_eq!(req_count.load(Ordering::SeqCst), 4);
+        server.join().unwrap();
     }
 }
