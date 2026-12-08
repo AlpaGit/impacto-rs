@@ -290,6 +290,16 @@ impl Controls {
         self.clear_pointer = false;
     }
 
+    /// Whether at least one touch finger is currently active.
+    pub fn touch_active(&self) -> bool {
+        self.touch.fingers.iter().any(Option::is_some)
+    }
+
+    /// Whether a primary click/tap is queued for the next frame.
+    pub fn primary_clicked(&self) -> bool {
+        self.clicked & (1 << Button::Primary as u8) != 0
+    }
+
     /// Handles a touch contact shared by Android and mobile web:
     /// - Tap on release (< [`TAP_SLOP`]): one frame with `pointer`, `click: true`,
     ///   `pointer_held: false`, then `pointer` clears on the next frame.
@@ -309,9 +319,16 @@ impl Controls {
         let primary = 1 << Button::Primary as u8;
         match phase {
             TouchPhase::Start => {
-                // Ignore a 3rd simultaneous finger.
-                if let Some(slot) = self.touch.fingers.iter_mut().find(|f| f.is_none()) {
-                    *slot = Some(Finger {
+                // Reuse an existing slot for the same finger id (guards against a missed End)
+                // or take a free slot; ignore a 3rd simultaneous finger.
+                let slot_idx = self
+                    .touch
+                    .fingers
+                    .iter()
+                    .position(|f| f.is_some_and(|f| f.id == id))
+                    .or_else(|| self.touch.fingers.iter().position(Option::is_none));
+                if let Some(idx) = slot_idx {
+                    self.touch.fingers[idx] = Some(Finger {
                         id,
                         start: design,
                         pos: design,

@@ -110,8 +110,14 @@ async function loadMovies(pack) {
 const video = document.createElement('video');
 video.crossOrigin = 'anonymous';
 video.playsInline = true;
+video.setAttribute('playsinline', '');
 video.preload = 'auto';
+// Keep the <video> attached in the DOM (1x1 near-transparent behind the canvas) so mobile
+// Chrome and Safari do not throttle or reject playback of a detached element.
+video.style.cssText = 'position:fixed;top:0;left:0;width:1px;height:1px;opacity:0.001;pointer-events:none;z-index:-1;';
+document.body.appendChild(video);
 let moviePlaying = false;
+let videoUnlocked = false;
 // The engine's number for the movie playing, which its frames carry back.
 let movieSerial = 0;
 let movieFrameHandle = null;
@@ -202,8 +208,12 @@ function stopMovie() {
   video.load();
 }
 
-video.addEventListener('ended', () => movieEnded(false));
+video.addEventListener('ended', () => {
+  if (!moviePlaying) return;
+  movieEnded(false);
+});
 video.addEventListener('error', () => {
+  if (!moviePlaying) return;
   movieEnded(true);
   stopMovie();
 });
@@ -218,7 +228,15 @@ document.addEventListener('visibilitychange', () => {
 // and its worklet, which then pulls the game's sound from the worker.
 let audio = null;
 function startAudio() {
-  if (moviePlaying && video.muted) video.muted = false;
+  if (moviePlaying) {
+    if (video.muted) video.muted = false;
+    if (video.paused) video.play().catch(() => {});
+  } else if (!videoUnlocked) {
+    videoUnlocked = true;
+    // Touch/click gesture blesses the <video> element on mobile browsers before the first movie.
+    const p = video.play();
+    if (p) p.then(() => { if (!moviePlaying) video.pause(); }, () => {});
+  }
   if (audio) return;
   try {
     // The rate the engine mixes at (AUDIO_RATE in platform/web.rs).

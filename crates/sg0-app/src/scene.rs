@@ -555,32 +555,57 @@ impl<L: Loader> Scene<L> {
         self.accept()
     }
 
+    /// Whether the game is in active dialogue reading state (no menus or message boxes up,
+    /// `Game.exe` 0x489E10).
+    pub fn is_reading_dialogue(&self, vm: &Vm) -> bool {
+        let word = |i| vm.global(i).unwrap_or(0);
+        word(vars::SW_GAMESTATE) & 5 == 1
+            && word(vars::SW_GLOBALSYSMES) == 0xFF
+            && !vm.flag(vars::SF_UIHIDDEN).unwrap_or(false)
+            && word(SW_SYSMENUSHOW) == 0
+            && word(SW_SYSMESALPHA) == 0
+    }
+
+    /// Whether a dialogue line is currently revealing glyphs in active reading state.
+    pub fn is_dialogue_revealing(&self, vm: &Vm) -> bool {
+        self.is_reading_dialogue(vm) && self.dialogue.revealing()
+    }
+
     /// The text display takes an advance while the line is still coming out: the line
     /// shows whole, and the press does not end it. The VM's message wait would take it
     /// otherwise, as it cannot see the text. Read where the game reads the message input
     /// (0x489E10: game state, no global system message, the window not hidden) and when no
-    /// menu or message box is up. Returns whether it did.
-    pub fn take_reveal_press(&mut self, vm: &Vm, input: &mut Input) -> bool {
-        let word = |i| vm.global(i).unwrap_or(0);
-        let reading = word(vars::SW_GAMESTATE) & 5 == 1
-            && word(vars::SW_GLOBALSYSMES) == 0xFF
-            && !vm.flag(vars::SF_UIHIDDEN).unwrap_or(false)
-            && word(SW_SYSMENUSHOW) == 0
-            && word(SW_SYSMESALPHA) == 0;
-        if !reading || !self.dialogue.revealing() {
+    /// menu or message box is up. Returns whether it revealed glyphs.
+    ///
+    /// When `touch_reveal_only` is set (a touch tap that started while the line was still
+    /// revealing and finished just after the last glyph reached full alpha), the tap click is
+    /// still consumed so releasing the finger does not skip the line.
+    pub fn take_reveal_press(
+        &mut self,
+        vm: &Vm,
+        input: &mut Input,
+        touch_reveal_only: bool,
+    ) -> bool {
+        if !self.is_reading_dialogue(vm) {
             return false;
         }
         let buttons = pad::CUSTOM[23] | pad::CUSTOM[40];
         let pressed = input.pressed & buttons != 0;
         let clicked = input.mouse_pressed & 1 != 0 && input.hud_hover == 0;
-        if !(pressed || clicked) || !self.dialogue.show_all() {
+        if !(pressed || clicked) {
             return false;
         }
-        input.pressed &= !buttons;
-        if clicked {
+        if self.dialogue.revealing() && self.dialogue.show_all() {
+            input.pressed &= !buttons;
+            if clicked {
+                input.mouse_pressed &= !1;
+            }
+            return true;
+        }
+        if touch_reveal_only && clicked {
             input.mouse_pressed &= !1;
         }
-        true
+        false
     }
 
     /// Moves the highlighted choice.
@@ -1016,5 +1041,55 @@ mod tests {
         assert_eq!(shown(&scene), Some(TextureId(2)));
         assert_eq!(scene.freed, [TextureId(1)]);
         assert!(!scene.loading());
+    }
+
+    #[test]
+    fn touch_reveal_only_consumes_click_after_line_finished_revealing() {
+        // Minimal valid SC3 script that just halts cleanly so Vm::new succeeds.
+        struct DummyScripts;
+        impl impacto_vm::ScriptSource for DummyScripts {
+            type Error = std::io::Error;
+            fn read(
+                &mut self,
+                _id: impacto_vm::ScriptId,
+                buf: &mut Vec<u8>,
+            ) -> Result<(), Self::Error> {
+                // Header: "SC3\0", string_table_ofs=24, return_table_ofs=24, label0=24, End=0x00
+                let mut sc3 = Vec::new();
+                sc3.extend_from_slice(b"SC3\0");
+                sc3.extend_from_slice(&24u32.to_le_bytes());
+                sc3.extend_from_slice(&24u32.to_le_bytes());
+                sc3.extend_from_slice(&24u32.to_le_bytes());
+                sc3.extend_from_slice(&24u32.to_le_bytes());
+                sc3.extend_from_slice(&24u32.to_le_bytes());
+                sc3.push(0x00);
+                buf.extend_from_slice(&sc3);
+                Ok(())
+            }
+        }
+        let mut vm = Vm::new(&mut DummyScripts, impacto_vm::ScriptId(0), 0).unwrap();
+        vm.put_global(vars::SW_GAMESTATE, 1);
+        vm.put_global(vars::SW_GLOBALSYSMES, 0xFF);
+        let mut scene = scene();
+        // Line is already fully revealed (`dialogue.revealing() == false`), simulating a short
+        // line that finished revealing between TouchPhase::Start and TouchPhase::End.
+        let mut input = Input {
+            mouse_pressed: 1,
+            hud_hover: 0,
+            ..Input::default()
+        };
+        assert!(!scene.take_reveal_press(&vm, &mut input, true));
+        assert_eq!(
+            input.mouse_pressed, 0,
+            "tap that started while revealing must not skip the line"
+        );
+        // A tap on a HUD button (hud_hover != 0) is still delivered even if touch_reveal_only.
+        let mut hud_input = Input {
+            mouse_pressed: 1,
+            hud_hover: impacto_vm::hud::AUTO,
+            ..Input::default()
+        };
+        assert!(!scene.take_reveal_press(&vm, &mut hud_input, true));
+        assert_eq!(hud_input.mouse_pressed, 1);
     }
 }

@@ -124,6 +124,11 @@ pub struct App<L> {
     language_request: Option<String>,
     /// Active while hot-reloading scripts and font sheets after a language switch in Options.
     lang_reload: Option<LangReload>,
+    /// Current touch started while a dialogue line was still revealing glyphs.
+    touch_started_revealing: bool,
+    /// Next frame's touch tap should only finish revealing (never skip a line that just
+    /// finished revealing between `TouchPhase::Start` and `TouchPhase::End`).
+    touch_reveal_only: bool,
     /// The platform plays the movies ([`Self::set_movie_player`]).
     movie_player: bool,
     dirty: bool,
@@ -183,6 +188,8 @@ impl<L: Loader> App<L> {
             language_index: 0,
             language_request: None,
             lang_reload: None,
+            touch_started_revealing: false,
+            touch_reveal_only: false,
             movie_player: false,
             dirty: true,
         };
@@ -292,7 +299,8 @@ impl<L: Loader> App<L> {
                     | screens.phone_widget_hover(pad.menu.pointer);
                 input.loading = scene.loading();
                 input.voices = scene.voices();
-                self.dirty |= scene.take_reveal_press(vm, &mut input);
+                let touch_reveal_only = std::mem::take(&mut self.touch_reveal_only);
+                self.dirty |= scene.take_reveal_press(vm, &mut input, touch_reveal_only);
                 screens.set_input(pad.menu);
                 screens.set_world(scene.backgrounds(), scene.music_status());
                 let result = vm.frame_with(
@@ -448,11 +456,31 @@ impl<L: Loader> App<L> {
             return false;
         };
         let inside = layout::to_design(view, x, y).map(|(dx, dy)| [dx, dy]);
-        if let (Some([tx, ty]), Some(State::Running(game))) = (
-            self.controls.touch(id, phase, design, inside),
-            &mut self.state,
-        ) {
-            self.dirty |= game.scene.click(tx, ty);
+        if phase == TouchPhase::Start && !self.controls.touch_active() {
+            self.touch_started_revealing = matches!(
+                &self.state,
+                Some(State::Running(game)) if game.scene.is_dialogue_revealing(&game.vm)
+            );
+        }
+        let had_click = self.controls.primary_clicked();
+        let tapped = self.controls.touch(id, phase, design, inside);
+        let picked_choice =
+            if let (Some([tx, ty]), Some(State::Running(game))) = (tapped, &mut self.state) {
+                let picked = game.scene.click(tx, ty);
+                self.dirty |= picked;
+                picked
+            } else {
+                false
+            };
+        if !had_click
+            && self.controls.primary_clicked()
+            && self.touch_started_revealing
+            && !picked_choice
+        {
+            self.touch_reveal_only = true;
+        }
+        if !self.controls.touch_active() {
+            self.touch_started_revealing = false;
         }
         self.redraw_needed()
     }

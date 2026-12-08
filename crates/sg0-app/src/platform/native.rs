@@ -231,6 +231,7 @@ pub fn run(
         movie_sample_rate,
         movie_catalog,
         movie_catalog_rx,
+        pending_movie: None,
         output,
         sound_paused: false,
         saves: saves.clone(),
@@ -272,6 +273,8 @@ struct Shell {
     movie_sample_rate: u32,
     movie_catalog: Option<MovieCatalog>,
     movie_catalog_rx: Option<mpsc::Receiver<Option<MovieCatalog>>>,
+    /// Movie requested by the VM before `movie_catalog_rx` finished resolving `movie/index-*.txt`.
+    pending_movie: Option<MovieCommand>,
     /// Plays while it lives; kept on the event loop's thread, which created it.
     output: Option<sg0_audio::Output>,
     /// The output was paused in the background; it plays from the start, so only a resume
@@ -332,7 +335,7 @@ impl Shell {
                     Some(store),
                     language,
                 );
-                if self.movie_catalog.is_some() {
+                if self.movie_catalog.is_some() || self.movie_catalog_rx.is_some() {
                     app.set_movie_player(true);
                 }
                 (&*self.app.insert(app), *self.format.insert(format))
@@ -425,15 +428,27 @@ impl Shell {
             // Check whether the background pack movie catalog resolved.
             if let Some(rx) = &self.movie_catalog_rx {
                 match rx.try_recv() {
-                    Ok(catalog) => {
+                    Ok(Some(catalog)) => {
                         self.movie_catalog_rx = None;
-                        if catalog.is_some() {
-                            self.movie_catalog = catalog;
-                            app.set_movie_player(true);
+                        self.movie_catalog = Some(catalog);
+                        if let Some(cmd) = self.pending_movie.take()
+                            && !start_native_movie(
+                                cmd,
+                                self.movie_catalog.as_ref(),
+                                self.movie_sample_rate,
+                                &mut self.movie_audio,
+                                &mut self.movie_player,
+                            )
+                        {
+                            app.movie_ended(true);
                         }
                     }
-                    Err(mpsc::TryRecvError::Disconnected) => {
+                    Ok(None) | Err(mpsc::TryRecvError::Disconnected) => {
                         self.movie_catalog_rx = None;
+                        app.set_movie_player(false);
+                        if self.pending_movie.take().is_some() {
+                            app.movie_ended(true);
+                        }
                     }
                     Err(mpsc::TryRecvError::Empty) => {}
                 }
@@ -492,50 +507,30 @@ impl Shell {
             if let Some(cmd) = app.take_movie() {
                 match cmd {
                     MovieCommand::Stop => {
+                        self.pending_movie = None;
                         if let Some(ctrl) = &mut self.movie_audio {
                             ctrl.clear();
                         }
                         self.movie_player = None;
                     }
-                    MovieCommand::Play {
-                        id,
-                        looping,
-                        gain,
-                        serial,
-                    } => {
+                    play @ MovieCommand::Play { .. } => {
+                        self.pending_movie = None;
                         if let Some(ctrl) = &mut self.movie_audio {
                             ctrl.clear();
                         }
                         self.movie_player = None;
-                        let source = self.movie_catalog.as_ref().and_then(|c| c.resolve(id));
-                        match source {
-                            Some(source) => {
-                                let opts = OpenOptions {
-                                    looping,
-                                    audio_sample_rate: self.movie_sample_rate,
-                                    decode_audio: self.movie_audio.is_some(),
-                                };
-                                match MoviePlayer::open(source, opts) {
-                                    Ok(mut player) => {
-                                        player.set_gain(gain);
-                                        if let (Some(ctrl), Some(audio)) =
-                                            (&mut self.movie_audio, player.take_audio())
-                                        {
-                                            let _ = ctrl.attach(audio, gain);
-                                        }
-                                        self.movie_player = Some(ActiveMovie {
-                                            serial,
-                                            player,
-                                            gain,
-                                        });
-                                    }
-                                    Err(error) => {
-                                        tracing::warn!(id, %error, "cannot open native movie");
-                                        app.movie_ended(true);
-                                    }
-                                }
-                            }
-                            None => app.movie_ended(true),
+                        if self.movie_catalog_rx.is_some() {
+                            // Still fetching the pack's movie index: hold the command until
+                            // the background thread delivers the catalog (VM waits cleanly).
+                            self.pending_movie = Some(play);
+                        } else if !start_native_movie(
+                            play,
+                            self.movie_catalog.as_ref(),
+                            self.movie_sample_rate,
+                            &mut self.movie_audio,
+                            &mut self.movie_player,
+                        ) {
+                            app.movie_ended(true);
                         }
                     }
                 }
@@ -592,6 +587,52 @@ impl Shell {
         if let Some(app) = &mut self.app {
             let changed = app.button(button, down);
             self.changed(changed);
+        }
+    }
+}
+
+/// Opens `cmd` on `movie_player` using `catalog`. Returns `false` if the movie is unavailable
+/// or failed to open (caller should inform `app.movie_ended(true)`).
+fn start_native_movie(
+    cmd: MovieCommand,
+    catalog: Option<&MovieCatalog>,
+    sample_rate: u32,
+    movie_audio: &mut Option<AudioControl>,
+    movie_player: &mut Option<ActiveMovie>,
+) -> bool {
+    let MovieCommand::Play {
+        id,
+        looping,
+        gain,
+        serial,
+    } = cmd
+    else {
+        return true;
+    };
+    let Some(source) = catalog.and_then(|c| c.resolve(id)) else {
+        return false;
+    };
+    let opts = OpenOptions {
+        looping,
+        audio_sample_rate: sample_rate,
+        decode_audio: movie_audio.is_some(),
+    };
+    match MoviePlayer::open(source, opts) {
+        Ok(mut player) => {
+            player.set_gain(gain);
+            if let (Some(ctrl), Some(audio)) = (movie_audio.as_mut(), player.take_audio()) {
+                let _ = ctrl.attach(audio, gain);
+            }
+            *movie_player = Some(ActiveMovie {
+                serial,
+                player,
+                gain,
+            });
+            true
+        }
+        Err(error) => {
+            tracing::warn!(id, %error, "cannot open native movie");
+            false
         }
     }
 }
