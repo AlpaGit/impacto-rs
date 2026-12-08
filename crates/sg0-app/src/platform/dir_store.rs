@@ -90,6 +90,7 @@ impl SaveStore for DirStore {
             Job::Probe => Done::Probe(self.probe()),
             Job::Read => Done::Read(self.read()),
             Job::Write(blobs) => Done::Write(self.write(blobs)),
+            Job::Keep(blobs) => Done::Kept(self.write(blobs)),
         };
         self.done.push_back(done);
     }

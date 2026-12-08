@@ -21,7 +21,7 @@ use crate::storage::SaveStore;
 
 const USAGE: &str = "usage:
   sg0-app <USRDIR> [--capture <out.png> [--size <W>x<H>] [--next <N>] [--frames <F>]
-                   [--keys <FRAME>:<CODE>,...] [--saves <DIR>] [--wav <out.wav>]]
+                   [--keys [+]<FRAME>:<CODE>,...] [--saves <DIR>] [--wav <out.wav>]]
   sg0-app pack <USRDIR> <OUT-DIR> [ARCHIVE...]   (web pack, see WEBPACK.md)";
 
 /// Ten minutes of game time.
@@ -39,14 +39,23 @@ struct Capture {
     /// Also mix the sound of every frame played into this WAV file.
     wav: Option<PathBuf>,
     /// Keys pressed at given frames (W3C codes, held for [`KEY_FRAMES`]): the title and the
-    /// menus are played this way.
-    keys: Vec<(u32, String)>,
+    /// menus are played this way. A frame is counted from the start, or from the last line
+    /// read when it is [`Frame::AfterLines`].
+    keys: Vec<(Frame, String)>,
     /// Keep the save data in this folder rather than in memory.
     saves: Option<PathBuf>,
 }
 
 /// Frames a key of `--keys` stays down.
 const KEY_FRAMES: u32 = 2;
+
+/// When a key of `--keys` goes down: `N` frames from the start, or `+N` from the last of
+/// the `--next` lines.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Frame {
+    FromStart(u32),
+    AfterLines(u32),
+}
 
 /// Entry point of the PC binary.
 ///
@@ -107,7 +116,11 @@ pub fn main() -> Result<()> {
                 let keys = &mut capture.as_mut().context(USAGE)?.keys;
                 for key in list.split(',') {
                     let (frame, code) = key.split_once(':').context(USAGE)?;
-                    keys.push((frame.parse().context(USAGE)?, code.to_owned()));
+                    let frame = match frame.strip_prefix('+') {
+                        Some(n) => Frame::AfterLines(n.parse().context(USAGE)?),
+                        None => Frame::FromStart(frame.parse().context(USAGE)?),
+                    };
+                    keys.push((frame, code.to_owned()));
                 }
             }
             Some("--frames") => {
@@ -224,10 +237,19 @@ fn capture(usrdir: PathBuf, hint: String, capture: &Capture) -> Result<()> {
             }
         }
         for (at, code) in &capture.keys {
-            if frames == *at {
-                app.key(code, true);
-            } else if frames == at + KEY_FRAMES {
-                app.key(code, false);
+            let now = match at {
+                Frame::FromStart(at) => frames.checked_sub(*at),
+                Frame::AfterLines(at) if lines == 0 => since_click.checked_sub(*at),
+                Frame::AfterLines(_) => None,
+            };
+            match now {
+                Some(0) => {
+                    app.key(code, true);
+                }
+                Some(KEY_FRAMES) => {
+                    app.key(code, false);
+                }
+                _ => {}
             }
         }
         app.tick(1);

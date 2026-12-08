@@ -20,3 +20,4 @@ mod screens;
 mod sound;
 mod storage;
 mod text;
+mod thumbnails;

@@ -3,6 +3,8 @@
 mod batch;
 
 use std::mem::size_of;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU8, Ordering};
 
 use anyhow::{Context, Result};
 pub use batch::{Blend, Fade, MaskedQuad, Quad, QuadBatch, TextureId};
@@ -536,11 +538,79 @@ impl Renderer {
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
             format: self.target_format,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::RENDER_ATTACHMENT,
+            // Read back for the save thumbnails.
+            usage: wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::RENDER_ATTACHMENT
+                | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
             texture_binding_view_dimension: None,
         });
         self.insert(texture, Filter::Linear, false)
+    }
+
+    /// Starts copying render target `id` back to the CPU; the pixels come out of
+    /// [`Readback::take`] once the GPU is done, after a few [`Self::poll`]s.
+    ///
+    /// # Panics
+    /// If `id` is no render target.
+    pub fn read_back(&mut self, id: TextureId) -> Readback {
+        let Some(Some(Texture {
+            target: Some(_),
+            texture,
+            ..
+        })) = self.textures.get(id.0 as usize)
+        else {
+            panic!("reading back {id:?}, which is no render target");
+        };
+        let size = texture.size();
+        let row = (size.width * 4).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
+        let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("read back"),
+            size: u64::from(row) * u64::from(size.height),
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+        encoder.copy_texture_to_buffer(
+            texture.as_image_copy(),
+            wgpu::TexelCopyBufferInfo {
+                buffer: &buffer,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(row),
+                    rows_per_image: None,
+                },
+            },
+            size,
+        );
+        self.queue.submit([encoder.finish()]);
+        // Shared with the mapping callback, which wgpu requires to be Send on native.
+        let state = Arc::new(AtomicU8::new(MAP_PENDING));
+        let mapped = Arc::clone(&state);
+        buffer.map_async(wgpu::MapMode::Read, .., move |result| {
+            let done = if result.is_ok() { MAP_DONE } else { MAP_FAILED };
+            mapped.store(done, Ordering::Release);
+        });
+        Readback {
+            buffer,
+            state,
+            width: size.width,
+            height: size.height,
+            row,
+            bgra: matches!(
+                texture.format(),
+                wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Bgra8UnormSrgb
+            ),
+        }
+    }
+
+    /// Lets the GPU's finished work call back (read backs). The browser does this on its own.
+    pub fn poll(&self) {
+        if let Err(error) = self.device.poll(wgpu::PollType::Poll) {
+            tracing::warn!(%error, "GPU poll");
+        }
     }
 
     /// Largest width or height a texture may have.
@@ -607,6 +677,18 @@ impl Renderer {
     /// # Panics
     /// If a quad uses a removed texture.
     pub fn draw(&mut self, batch: &QuadBatch, target: &wgpu::TextureView, width: u32, height: u32) {
+        self.draw_passes(batch, Some((target, width, height)));
+    }
+
+    /// Draws only the passes of `batch` that go into render targets.
+    ///
+    /// # Panics
+    /// As [`Self::draw`].
+    pub fn draw_targets(&mut self, batch: &QuadBatch) {
+        self.draw_passes(batch, None);
+    }
+
+    fn draw_passes(&mut self, batch: &QuadBatch, screen: Option<(&wgpu::TextureView, u32, u32)>) {
         let (quads, masked) = (batch.quads(), batch.masked());
         self.instances.write(
             &self.device,
@@ -623,7 +705,6 @@ impl Renderer {
         let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
-        let screen = layout::letterbox(width, height);
         let mut screen_cleared = false;
         for (index, pass) in batch.passes().iter().enumerate() {
             let draws = batch.pass_draws(index);
@@ -654,6 +735,9 @@ impl Renderer {
                     )
                 }
                 None => {
+                    let Some((target, width, height)) = screen else {
+                        continue;
+                    };
                     // The screen is cleared once, by its first pass.
                     let load = if screen_cleared {
                         wgpu::LoadOp::Load
@@ -661,7 +745,7 @@ impl Renderer {
                         wgpu::LoadOp::Clear(wgpu::Color::BLACK)
                     };
                     screen_cleared = true;
-                    (target, load, screen)
+                    (target, load, layout::letterbox(width, height))
                 }
             };
             let mut render = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -723,5 +807,53 @@ fn color([r, g, b, a]: [u8; 4]) -> wgpu::Color {
         g: c(g),
         b: c(b),
         a: c(a),
+    }
+}
+
+const MAP_PENDING: u8 = 0;
+const MAP_DONE: u8 = 1;
+const MAP_FAILED: u8 = 2;
+
+/// A render target on its way back to the CPU ([`Renderer::read_back`]).
+pub struct Readback {
+    buffer: wgpu::Buffer,
+    state: Arc<AtomicU8>,
+    width: u32,
+    height: u32,
+    /// Bytes per row in `buffer`, padded as copies require.
+    row: u32,
+    bgra: bool,
+}
+
+impl Readback {
+    /// The pixels as RGBA rows once the GPU is done, `Some(None)` if the copy failed, `None`
+    /// while it is not done.
+    pub fn take(&self) -> Option<Option<Vec<u8>>> {
+        match self.state.load(Ordering::Acquire) {
+            MAP_PENDING => None,
+            MAP_DONE => {
+                let view = match self.buffer.get_mapped_range(..) {
+                    Ok(view) => view,
+                    Err(error) => {
+                        tracing::warn!(%error, "read back");
+                        return Some(None);
+                    }
+                };
+                // Built once per read back: a save thumbnail, 130 KB.
+                let mut rgba = Vec::with_capacity((self.width * self.height * 4) as usize);
+                for row in view.chunks_exact(self.row as usize) {
+                    let row = &row[..(self.width * 4) as usize];
+                    if self.bgra {
+                        rgba.extend(row.chunks_exact(4).flat_map(|p| [p[2], p[1], p[0], p[3]]));
+                    } else {
+                        rgba.extend_from_slice(row);
+                    }
+                }
+                drop(view);
+                self.buffer.unmap();
+                Some(Some(rgba))
+            }
+            _ => Some(None),
+        }
     }
 }

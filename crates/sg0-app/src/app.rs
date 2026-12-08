@@ -5,7 +5,7 @@
 //!
 //! Nothing here waits for a file: requests go to a [`Loader`] and come back later.
 
-use impacto_vm::{START_SCRIPT, ScriptId, ScriptSource, Vm};
+use impacto_vm::{START_SCRIPT, ScriptId, ScriptSource, Vm, vars};
 
 use crate::assets::{Archive, Asset, Chara, EntryInfo, FileId, Loaded, Loader, Request};
 use crate::chara::Sprite;
@@ -17,8 +17,9 @@ use crate::render::{Filter, QuadBatch, Renderer};
 use crate::scene::Scene;
 use crate::screens::Screens;
 use crate::sound::Sound;
-use crate::storage::{self, SaveStore};
+use crate::storage::{self, Job, Key, SaveStore};
 use crate::text;
+use crate::thumbnails::Thumbnails;
 
 /// Quads of a typical frame; the batch grows if a scene needs more.
 const BATCH_CAPACITY: usize = 2048;
@@ -99,6 +100,7 @@ pub struct App<L> {
     controls: Controls,
     /// Where the save data is kept; `None` keeps it in memory (offline capture).
     store: Option<Box<dyn SaveStore>>,
+    thumbnails: Thumbnails,
     dirty: bool,
 }
 
@@ -147,6 +149,7 @@ impl<L: Loader> App<L> {
             sound,
             controls: Controls::default(),
             store,
+            thumbnails: Thumbnails::default(),
             dirty: true,
         };
         app.compose();
@@ -217,9 +220,12 @@ impl<L: Loader> App<L> {
             let Running { scene, vm, screens } = &mut **game;
             if let Some(store) = &mut self.store {
                 while let Some(done) = store.poll() {
-                    storage::finish(vm, done);
+                    let kept = storage::finish(vm, done);
+                    Thumbnails::load(kept, scene, &mut self.renderer);
                 }
             }
+            let store = self.store.as_deref_mut();
+            self.thumbnails.poll(scene, &mut self.renderer, store);
             for _ in 0..frames.min(MAX_CATCH_UP) {
                 // The slots' time stamps have whole seconds.
                 if let (Some(store), 0) = (&self.store, vm.frame_count() % 60) {
@@ -252,8 +258,28 @@ impl<L: Loader> App<L> {
                     self.stop(format!("{error:#}"));
                     return true;
                 }
+                // A save point: the scene's picture for the slots written from it on. The game
+                // takes it while drawing the frame and lowers the flag at the end (0x48BE50).
+                if vm.flag(vars::SF_SAVEPOINT) == Some(true) {
+                    vm.put_flag(vars::SF_SAVEPOINT, false);
+                    self.thumbnails.capture(scene, &mut self.renderer);
+                }
+                for i in 0..scene.written.len() {
+                    let (kind, slot) = scene.written[i];
+                    self.thumbnails
+                        .slot_written(kind, slot, scene, &mut self.renderer);
+                }
+                scene.written.clear();
                 if let (Some(request), Some(store)) = (scene.storage.take(), &mut self.store) {
-                    store.start(storage::job(vm, request));
+                    let job = storage::job(vm, request);
+                    if let Job::Write(blobs) = &job {
+                        for (key, bytes) in blobs {
+                            if let (Key::Thumbnail(kind, slot), None) = (key, bytes) {
+                                Thumbnails::forget(scene, *kind, *slot);
+                            }
+                        }
+                    }
+                    store.start(job);
                 }
                 self.dirty |= scene.follow(vm);
                 // The menus animate every frame they are drawn.
@@ -618,7 +644,7 @@ impl<L: Loader> App<L> {
             // Render targets the menus drew into for the first time, there from the next
             // frame on.
             while let Some(surface) = scene.surfaces.wanted_target() {
-                let (width, height) = menu::TARGET_SIZE;
+                let (width, height) = menu::target_size(surface);
                 let target = self.renderer.create_target(width, height);
                 scene.surfaces.set_target(surface, target);
                 self.dirty = true;

@@ -121,8 +121,6 @@ impl Screens {
             locks: &mut self.locks,
         };
         match read_word(vm, SW_SCREEN) {
-            // TEMP: the slots' thumbnails (waits for: their capture at save points, the
-            // next step); until then a saved slot shows an empty frame.
             0 | 3 | 4 => self.save.draw(&vars, &saves, &Texts(vm), &mut self.menus),
             // TEMP: the backlog (1), TIPS (2), options (5), the clear list (7) and the
             // extras (9 to 12) (waits for: each of those screens wired in, in turn)

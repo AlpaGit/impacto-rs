@@ -17,8 +17,21 @@ const SYSTEM_ARCHIVE: i32 = 2;
 const MASK_ARCHIVE: i32 = 4;
 /// Texture slots the game numbers, render targets (200 and up) and save thumbnails included.
 const SLOTS: usize = 320;
-/// Render targets are the size of the screen.
-pub const TARGET_SIZE: (u32, u32) = (1920, 1080);
+/// Render targets are the size of the screen, but for [`THUMBNAIL_TARGET`].
+const TARGET_SIZE: (u32, u32) = (1920, 1080);
+/// Render target 3, where the scene is captured at 1/8 for the save slots' pictures. The
+/// game makes it 256 x 135 (`Game.exe` 0x44A31C) and reads its first 240 columns.
+pub const THUMBNAIL_TARGET: Surface = Surface(203);
+pub const THUMBNAIL_SIZE: (u32, u32) = (240, 135);
+
+/// The size of the render target of `surface`.
+pub fn target_size(surface: Surface) -> (u32, u32) {
+    if surface == THUMBNAIL_TARGET {
+        THUMBNAIL_SIZE
+    } else {
+        TARGET_SIZE
+    }
+}
 
 /// One texture slot.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -86,14 +99,32 @@ impl Surfaces {
 
     /// A render target took this slot (see [`crate::render::Renderer::create_target`]).
     pub fn set_target(&mut self, surface: Surface, texture: TextureId) {
-        if let Some(slot) = self.slots.get_mut(usize::from(surface.0)) {
-            let (width, height) = TARGET_SIZE;
-            *slot = Slot::Ready {
-                texture,
-                width,
-                height,
-            };
-        }
+        let (width, height) = target_size(surface);
+        self.set_texture(surface, texture, width, height);
+    }
+
+    /// A texture the host made took this slot (a save slot's picture). Returns the texture
+    /// it held, to free unless it is `texture` itself.
+    pub fn set_texture(
+        &mut self,
+        surface: Surface,
+        texture: TextureId,
+        width: u32,
+        height: u32,
+    ) -> Option<TextureId> {
+        let slot = self.slots.get_mut(usize::from(surface.0))?;
+        let old = texture_of(*slot);
+        *slot = Slot::Ready {
+            texture,
+            width,
+            height,
+        };
+        old
+    }
+
+    /// The texture a slot holds, if any.
+    pub fn texture(&self, surface: Surface) -> Option<TextureId> {
+        texture_of(*self.slots.get(usize::from(surface.0))?)
     }
 
     /// The texture of a slot and its size, or `None` while it is empty or loading. A slot

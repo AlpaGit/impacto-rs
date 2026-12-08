@@ -64,6 +64,7 @@ async fn run(db: &RefCell<Option<IdbDatabase>>, job: Job) -> Done {
                 Job::Probe => Done::Probe(Err(error)),
                 Job::Read => Done::Read(Err(error)),
                 Job::Write(_) => Done::Write(Err(error)),
+                Job::Keep(_) => Done::Kept(Err(error)),
             };
         }
     };
@@ -71,6 +72,7 @@ async fn run(db: &RefCell<Option<IdbDatabase>>, job: Job) -> Done {
         Job::Probe => Done::Probe(probe(&db).await),
         Job::Read => Done::Read(read(&db).await),
         Job::Write(blobs) => Done::Write(write(&db, blobs).await),
+        Job::Keep(blobs) => Done::Kept(write(&db, blobs).await),
     }
 }
 

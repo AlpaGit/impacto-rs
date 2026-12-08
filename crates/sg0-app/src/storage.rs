@@ -1,6 +1,6 @@
 //! The game's save data kept by the host: the system data and the 96 slots as the VM hands
-//! them out ([`Vm::system_bytes`], [`Vm::slot_bytes`]), one blob each, in a folder on PC and
-//! Android and in IndexedDB on the web. The scripts ask for storage and wait for the answer
+//! them out ([`Vm::system_bytes`], [`Vm::slot_bytes`]), and the slots' thumbnails, one blob
+//! each, in a folder on PC and Android and in IndexedDB on the web. The scripts ask for storage and wait for the answer
 //! ([`StorageRequest`]); a store does the work, at once or later, and the app hands the
 //! result back to the VM.
 
@@ -15,6 +15,8 @@ use impacto_vm::save::{SLOTS, SaveKind, SaveTime, StorageRequest, StorageStatus}
 pub enum Key {
     System,
     Slot(SaveKind, u8),
+    /// The slot's picture, which the host keeps (see `thumbnails`).
+    Thumbnail(SaveKind, u8),
 }
 
 impl Key {
@@ -23,6 +25,10 @@ impl Key {
         if name == "system" {
             return Some(Self::System);
         }
+        let (thumbnail, name) = match name.strip_prefix("thumb-") {
+            Some(name) => (true, name),
+            None => (false, name),
+        };
         let (kind, slot) = name.split_once('-')?;
         let kind = match kind {
             "normal" => SaveKind::Normal,
@@ -30,18 +36,31 @@ impl Key {
             _ => return None,
         };
         let slot: u8 = slot.parse().ok()?;
-        (usize::from(slot) < SLOTS).then_some(Self::Slot(kind, slot))
+        if usize::from(slot) >= SLOTS {
+            return None;
+        }
+        Some(if thumbnail {
+            Self::Thumbnail(kind, slot)
+        } else {
+            Self::Slot(kind, slot)
+        })
     }
 }
 
-/// The name a store keeps the blob under: `system`, `normal-07`, `quick-12`.
+/// The name a store keeps the blob under: `system`, `normal-07`, `quick-12`,
+/// `thumb-quick-12`.
 impl fmt::Display for Key {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::System => f.write_str("system"),
-            Self::Slot(SaveKind::Normal, slot) => write!(f, "normal-{slot:02}"),
-            Self::Slot(SaveKind::Quick, slot) => write!(f, "quick-{slot:02}"),
-        }
+        let (prefix, kind, slot) = match *self {
+            Self::System => return f.write_str("system"),
+            Self::Slot(kind, slot) => ("", kind, slot),
+            Self::Thumbnail(kind, slot) => ("thumb-", kind, slot),
+        };
+        let kind = match kind {
+            SaveKind::Normal => "normal",
+            SaveKind::Quick => "quick",
+        };
+        write!(f, "{prefix}{kind}-{slot:02}")
     }
 }
 
@@ -55,6 +74,8 @@ pub enum Job {
     /// Store these blobs; `None` deletes one. The bytes are copied out of the VM because a
     /// store may finish after the next frame.
     Write(Vec<(Key, Option<Vec<u8>>)>),
+    /// The same for the host's own blobs (thumbnails): no script waits for it.
+    Keep(Vec<(Key, Option<Vec<u8>>)>),
 }
 
 /// A finished [`Job`].
@@ -63,6 +84,7 @@ pub enum Done {
     Probe(Result<bool>),
     Read(Result<Vec<(Key, Vec<u8>)>>),
     Write(Result<()>),
+    Kept(Result<()>),
 }
 
 /// Where the platform keeps save data.
@@ -92,7 +114,12 @@ pub fn job(vm: &mut Vm, request: StorageRequest) -> Job {
                 for slot in dirty.slots(kind) {
                     let bytes = vm.slot_bytes(kind, slot).map(<[u8]>::to_vec);
                     // INVARIANT: slots are below SLOTS = 48.
-                    blobs.push((Key::Slot(kind, slot as u8), bytes));
+                    let slot = slot as u8;
+                    if bytes.is_none() {
+                        // An emptied slot loses its picture too.
+                        blobs.push((Key::Thumbnail(kind, slot), None));
+                    }
+                    blobs.push((Key::Slot(kind, slot), bytes));
                 }
             }
             Job::Write(blobs)
@@ -100,8 +127,10 @@ pub fn job(vm: &mut Vm, request: StorageRequest) -> Job {
     }
 }
 
-/// Hands a finished job back to the VM, which then answers the waiting script.
-pub fn finish(vm: &mut Vm, done: Done) {
+/// Hands a finished job back to the VM, which then answers the waiting script; gives back
+/// the host's own blobs that were read (thumbnails).
+pub fn finish(vm: &mut Vm, done: Done) -> Vec<(Key, Vec<u8>)> {
+    let mut kept = Vec::new();
     let status = match done {
         Done::Probe(Ok(true)) | Done::Write(Ok(())) => StorageStatus::OK,
         Done::Probe(Ok(false)) => StorageStatus::NO_DATA,
@@ -109,6 +138,7 @@ pub fn finish(vm: &mut Vm, done: Done) {
             for (key, bytes) in blobs {
                 match key {
                     Key::System => vm.load_system_bytes(&bytes),
+                    Key::Thumbnail(..) => kept.push((key, bytes)),
                     Key::Slot(kind, slot) => {
                         // The slot is then shown as damaged, as the game does.
                         if let Err(error) = vm.load_slot_bytes(kind, usize::from(slot), &bytes) {
@@ -123,8 +153,15 @@ pub fn finish(vm: &mut Vm, done: Done) {
             tracing::warn!("save data: {error:#}");
             StorageStatus::FAILED
         }
+        Done::Kept(result) => {
+            if let Err(error) = result {
+                tracing::warn!("save picture: {error:#}");
+            }
+            return kept;
+        }
     };
     vm.storage_done(status);
+    kept
 }
 
 #[cfg(test)]
@@ -137,6 +174,7 @@ mod tests {
             Key::System,
             Key::Slot(SaveKind::Normal, 0),
             Key::Slot(SaveKind::Quick, 47),
+            Key::Thumbnail(SaveKind::Normal, 7),
         ] {
             assert_eq!(Key::parse(&key.to_string()), Some(key));
         }
@@ -151,6 +189,8 @@ mod tests {
             "other-01",
             "system.tmp",
             "normal",
+            "thumb-",
+            "thumb-system",
         ] {
             assert_eq!(Key::parse(name), None, "{name}");
         }

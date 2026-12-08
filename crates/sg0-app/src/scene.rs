@@ -3,7 +3,7 @@
 //! Layout comes from the game itself: the ADV text mode is the table `SetMesModeFormat(0,
 //! label 96)` of `_system.scx` gives, in 1280x720 units (scaled here to 1920x1080).
 
-use impacto_vm::save::StorageRequest;
+use impacto_vm::save::{SaveKind, StorageRequest};
 use impacto_vm::{DrawItem, Input, MAX_THREADS, MoviePosition, Text, Vm, VmEvent, pad, vars};
 use sg0_menus::{DrawList, Surface};
 
@@ -114,6 +114,8 @@ pub struct Scene<L> {
     pub next: Input,
     /// The scripts wait for this from the save data's store.
     pub storage: Option<StorageRequest>,
+    /// Slots written this frame, whose pictures the app takes.
+    pub written: Vec<(SaveKind, u8)>,
     /// Textures dropped this frame, freed by the owner of the renderer.
     pub freed: Vec<TextureId>,
     /// Requests in flight.
@@ -141,6 +143,8 @@ impl<L: Loader> Scene<L> {
             selected: 0,
             next: Input::default(),
             storage: None,
+            // A save and an automatic save in one frame at most.
+            written: Vec::with_capacity(2),
             freed: Vec::new(),
             pending: 0,
             error: None,
@@ -179,6 +183,8 @@ impl<L: Loader> Scene<L> {
             // The window fades with the open flag the VM sets (see `Dialogue::frame`).
             VmEvent::Window { open: false, .. } => self.dialogue.waits = false,
             VmEvent::Storage(request) => self.storage = Some(request),
+            // TEMP: the save icon of `icon` (waits for: the HUD, draw type 6).
+            VmEvent::SlotWritten { kind, slot, .. } => self.written.push((kind, slot)),
             VmEvent::Background { slot, id } => {
                 let Some(layer) = self.layers.get_mut(usize::from(slot)) else {
                     return;
@@ -550,7 +556,7 @@ impl<L: Loader> Scene<L> {
     }
 
     /// Backgrounds and characters of draw type 1 (`Game.exe` 0x43F790).
-    fn compose_layers(&mut self, batch: &mut QuadBatch) {
+    pub fn compose_layers(&mut self, batch: &mut QuadBatch) {
         // Backgrounds then characters, each slot at `PRI` then `PRI2`, layer by layer; at
         // most 26 entries, sorted without allocating.
         let mut items = [(i32::MAX, Item::Background(0), 0u8); 2 * (LAYERS + chara::SLOTS)];
