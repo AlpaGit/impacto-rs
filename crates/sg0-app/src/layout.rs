@@ -49,6 +49,15 @@ pub fn letterbox(width: u32, height: u32) -> Viewport {
 
 /// Design coordinates of the target pixel (`x`, `y`), or `None` in the black bars.
 pub fn to_design(view: Viewport, x: f32, y: f32) -> Option<(f32, f32)> {
+    let [dx, dy] = to_design_unclamped(view, x, y)?;
+    ((0.0..DESIGN_WIDTH as f32).contains(&dx) && (0.0..DESIGN_HEIGHT as f32).contains(&dy))
+        .then_some((dx, dy))
+}
+
+/// Design coordinates of target pixel (`x`, `y`) without clipping to the 16:9 viewport (so
+/// touch drags and two-finger taps work even when a finger starts in a letterbox bar).
+/// Returns `None` only when `view` is empty.
+pub fn to_design_unclamped(view: Viewport, x: f32, y: f32) -> Option<[f32; 2]> {
     if view.is_empty() {
         return None;
     }
@@ -59,9 +68,10 @@ pub fn to_design(view: Viewport, x: f32, y: f32) -> Option<(f32, f32)> {
         view.width as f32,
         view.height as f32,
     );
-    let (dx, dy) = ((x - vx) / vw, (y - vy) / vh);
-    ((0.0..1.0).contains(&dx) && (0.0..1.0).contains(&dy))
-        .then_some((dx * DESIGN_WIDTH as f32, dy * DESIGN_HEIGHT as f32))
+    Some([
+        (x - vx) / vw * DESIGN_WIDTH as f32,
+        (y - vy) / vh * DESIGN_HEIGHT as f32,
+    ])
 }
 
 #[cfg(test)]

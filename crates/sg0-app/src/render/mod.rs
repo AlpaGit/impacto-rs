@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
 
 use anyhow::{Context, Result};
-pub use batch::{Blend, Fade, MaskedQuad, Quad, QuadBatch, TextureId};
+pub use batch::{Blend, Fade, MaskedQuad, Quad, QuadBatch, TextureId, WarpedQuad};
 use wgpu::util::DeviceExt;
 
 use crate::layout::{self, DESIGN_HEIGHT, DESIGN_WIDTH};
@@ -17,6 +17,10 @@ use crate::layout::{self, DESIGN_HEIGHT, DESIGN_WIDTH};
 const INITIAL_QUADS: usize = 4096;
 /// Masked quads the second instance buffer holds before it grows: a fade draws a few.
 const INITIAL_MASKED: usize = 16;
+/// Warped quads (turning red phone screen): at most one per frame.
+const INITIAL_WARPED: usize = 4;
+/// Vertices of one warped quad: 9 x 16 cells, 2 triangles (6 vertices) per cell (`Game.exe` 0x46F630).
+const WARPED_VERTICES: u32 = 9 * 16 * 6;
 
 /// How a texture is sampled when scaled.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -97,7 +101,7 @@ pub struct Renderer {
     device: wgpu::Device,
     queue: wgpu::Queue,
     /// One pipeline per [`Blend`] mode, in [`Self::pipeline`]'s order.
-    pipelines: [wgpu::RenderPipeline; 10],
+    pipelines: [wgpu::RenderPipeline; 11],
     bind_layout: wgpu::BindGroupLayout,
     /// [`TexInfo`] for premultiplied textures, then for straight ones; shared by every bind
     /// group.
@@ -113,6 +117,7 @@ pub struct Renderer {
     textures: Vec<Option<Texture>>,
     instances: Instances,
     masked: Instances,
+    warped: Instances,
 }
 
 /// A vertex buffer of quad instances that grows when a frame needs more.
@@ -229,6 +234,12 @@ impl Renderer {
             5 => Float32x4,
             6 => Float32x2,
         ];
+        let warped_attributes = wgpu::vertex_attr_array![
+            0 => Float32x4,
+            1 => Float32x4,
+            2 => Float32x4,
+            3 => Unorm8x4,
+        ];
         let constants = [
             ("design_width", f64::from(DESIGN_WIDTH)),
             ("design_height", f64::from(DESIGN_HEIGHT)),
@@ -295,6 +306,38 @@ impl Renderer {
             color: add,
             alpha: add,
         });
+        let warped_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("vs_warped"),
+            layout: Some(&layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_warped"),
+                compilation_options: compilation_options.clone(),
+                buffers: &[Some(wgpu::VertexBufferLayout {
+                    array_stride: size_of::<WarpedQuad>() as wgpu::BufferAddress,
+                    step_mode: wgpu::VertexStepMode::Instance,
+                    attributes: &warped_attributes,
+                })],
+            },
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                ..Default::default()
+            },
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs_main"),
+                compilation_options: compilation_options.clone(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: target,
+                    blend: premultiplied,
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
         let pipelines = [
             pipeline(None, "fs_main", false),
             pipeline(premultiplied, "fs_main", false),
@@ -306,6 +349,7 @@ impl Renderer {
             pipeline(additive, "fs_main", false),
             pipeline(additive, "fs_masked", true),
             pipeline(premultiplied, "fs_masked_luma", true),
+            warped_pipeline,
         ];
         let sampler = |filter| {
             device.create_sampler(&wgpu::SamplerDescriptor {
@@ -318,6 +362,7 @@ impl Renderer {
         let nearest = sampler(wgpu::FilterMode::Nearest);
         let instances = Instances::new(&device, INITIAL_QUADS, size_of::<Quad>());
         let masked = Instances::new(&device, INITIAL_MASKED, size_of::<MaskedQuad>());
+        let warped = Instances::new(&device, INITIAL_WARPED, size_of::<WarpedQuad>());
         let texture_format = if target.has_srgb_suffix() {
             wgpu::TextureFormat::Rgba8UnormSrgb
         } else {
@@ -336,6 +381,7 @@ impl Renderer {
             textures: Vec::new(),
             instances,
             masked,
+            warped,
         }
     }
 
@@ -352,6 +398,7 @@ impl Renderer {
             Blend::Add => 7,
             Blend::MaskedAdd(_) => 8,
             Blend::MaskedLuma(_) => 9,
+            Blend::Warped => 10,
         }
     }
 
@@ -755,7 +802,7 @@ impl Renderer {
     }
 
     fn draw_passes(&mut self, batch: &QuadBatch, screen: Option<(&wgpu::TextureView, u32, u32)>) {
-        let (quads, masked) = (batch.quads(), batch.masked());
+        let (quads, masked, warped) = (batch.quads(), batch.masked(), batch.warped());
         self.instances.write(
             &self.device,
             &self.queue,
@@ -767,6 +814,12 @@ impl Renderer {
             &self.queue,
             masked.len(),
             bytemuck::cast_slice(masked),
+        );
+        self.warped.write(
+            &self.device,
+            &self.queue,
+            warped.len(),
+            bytemuck::cast_slice(warped),
         );
         let mut encoder = self
             .device
@@ -850,15 +903,16 @@ impl Renderer {
                     bound = Some(pipeline);
                 }
                 render.set_bind_group(0, self.bind_group(draw.texture), &[]);
-                let instances = match draw.blend.mask() {
-                    Some(mask) => {
-                        render.set_bind_group(1, self.bind_group(mask), &[]);
-                        &self.masked
-                    }
-                    None => &self.instances,
+                let (instances, vertices) = if let Some(mask) = draw.blend.mask() {
+                    render.set_bind_group(1, self.bind_group(mask), &[]);
+                    (&self.masked, 4)
+                } else if draw.blend == Blend::Warped {
+                    (&self.warped, WARPED_VERTICES)
+                } else {
+                    (&self.instances, 4)
                 };
                 render.set_vertex_buffer(0, instances.slice(draw.first, draw.count));
-                render.draw(0..4, 0..draw.count);
+                render.draw(0..vertices, 0..draw.count);
             }
         }
         self.queue.submit([encoder.finish()]);

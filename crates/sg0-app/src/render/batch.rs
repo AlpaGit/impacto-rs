@@ -68,6 +68,20 @@ pub struct MaskedQuad {
     pub fade: [f32; 2],
 }
 
+/// A quadrilateral warped between four arbitrary corners (top left, bottom left, top right,
+/// bottom right), tessellated in the vertex shader as a 9 x 16 bilinear grid matching
+/// `Game.exe` 0x46F630 (the phone's screen on the turning red handset).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct WarpedQuad {
+    /// Four corners in design pixels: `[tl, bl, tr, br]`.
+    pub corners: [[f32; 2]; 4],
+    /// Source in texture coordinates (0 to 1): u, v, width, height.
+    pub uv: [f32; 4],
+    /// Multiplied with the texel: RGBA, straight alpha.
+    pub color: [u8; 4],
+}
+
 /// The two constants of a mask fade, `Game.exe` 0x44C580: `base` runs from 0 (nothing
 /// shown) to `range + 256` (all shown); the mask's alpha decides where it shows first, over
 /// a soft edge of `range` steps (16 when the scripts give 0).
@@ -131,6 +145,9 @@ pub enum Blend {
     /// Through a mask texture whose red channel is the alpha: the movies with alpha, whose
     /// web pack files carry it as grey under the picture.
     MaskedLuma(TextureId),
+    /// Bilinearly warped quadrilateral ([`QuadBatch::warped`]), alpha-blended: `Game.exe`
+    /// 0x46F630's 9 x 16 tessellated grid for the turning phone handset.
+    Warped,
 }
 
 impl Blend {
@@ -169,6 +186,8 @@ pub struct QuadBatch {
     quads: Vec<Quad>,
     /// Kept apart: only fades use them, and their instances are larger.
     masked: Vec<MaskedQuad>,
+    /// Kept apart: only the turning red phone uses warped quads.
+    warped: Vec<WarpedQuad>,
     draws: Vec<Draw>,
     /// Never empty: the first pass draws to the screen.
     passes: Vec<Pass>,
@@ -185,6 +204,7 @@ impl QuadBatch {
         Self {
             quads: Vec::with_capacity(quads),
             masked: Vec::new(),
+            warped: Vec::new(),
             // A new draw starts at each texture change: far fewer than quads in practice.
             draws: Vec::with_capacity(quads / 8 + 1),
             // A screen pass and, at most, a target and the screen again.
@@ -199,6 +219,7 @@ impl QuadBatch {
     pub fn clear(&mut self) {
         self.quads.clear();
         self.masked.clear();
+        self.warped.clear();
         self.draws.clear();
         self.passes.clear();
         self.passes.push(SCREEN);
@@ -251,13 +272,21 @@ impl QuadBatch {
     /// With a masked mode, which [`Self::push_masked`] takes.
     pub fn push(&mut self, texture: TextureId, blend: Blend, quad: Quad) {
         assert!(
-            blend.mask().is_none(),
-            "masked quads go through push_masked"
+            blend.mask().is_none() && blend != Blend::Warped,
+            "masked and warped quads use push_masked / push_warped"
         );
         // INVARIANT: a frame never holds 4 billion quads, the GPU could not draw them anyway.
         let index = self.quads.len() as u32;
         self.quads.push(quad);
         self.join(texture, blend, index);
+    }
+
+    /// Adds a warped quadrilateral tessellated as a 9 x 16 grid (`Game.exe` 0x46F630).
+    pub fn push_warped(&mut self, texture: TextureId, quad: WarpedQuad) {
+        // INVARIANT: as in `push`.
+        let index = self.warped.len() as u32;
+        self.warped.push(quad);
+        self.join(texture, Blend::Warped, index);
     }
 
     /// Adds a quad drawn through `mask`, sampled at `mask_uv`, with `fade`.
@@ -306,6 +335,10 @@ impl QuadBatch {
 
     pub fn masked(&self) -> &[MaskedQuad] {
         &self.masked
+    }
+
+    pub fn warped(&self) -> &[WarpedQuad] {
+        &self.warped
     }
 
     /// Every draw of the frame; the renderer reads them pass by pass.

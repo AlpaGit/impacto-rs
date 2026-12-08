@@ -112,14 +112,23 @@ impl Hud {
         self.save_left = SAVE_SHOWN;
     }
 
-    /// The buttons under the pointer at the last draw, for the VM's message input
-    /// ([`impacto_vm::Input::hud_hover`]).
-    pub fn hover(&self) -> u8 {
-        if self.shown && self.buttons != 0 {
-            self.hover
-        } else {
-            0
+    /// The buttons under the pointer at the last draw, or under `pointer` right now (so a
+    /// touch tap without prior hover hits AUTO/SKIP on the same frame).
+    pub fn hover_at(&self, pointer: Option<[f32; 2]>) -> u8 {
+        if !(self.shown && self.buttons != 0) {
+            return 0;
         }
+        let Some(p) = pointer else {
+            return self.hover;
+        };
+        let mut bits = 0;
+        if inside(SKIP_BUTTON, p) {
+            bits |= hud::SKIP;
+        }
+        if inside(AUTO_BUTTON, p) {
+            bits |= hud::AUTO;
+        }
+        bits
     }
 
     /// One frame of the HUD (`Game.exe` 0x48ADB0). `mouse` is the game's mouse mode

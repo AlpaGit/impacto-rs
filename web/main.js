@@ -229,24 +229,56 @@ function startAudio() {
 }
 
 // The pointer in device pixels of the canvas, as the engine draws in.
-function point(event) {
+function canvasPos(event) {
   const box = canvas.getBoundingClientRect();
-  const x = (event.clientX - box.left) * devicePixelRatio;
-  const y = (event.clientY - box.top) * devicePixelRatio;
+  return {
+    x: (event.clientX - box.left) * devicePixelRatio,
+    y: (event.clientY - box.top) * devicePixelRatio,
+  };
+}
+function point(event) {
+  const { x, y } = canvasPos(event);
   worker.postMessage({ type: 'point', x, y });
+}
+function sendTouch(event, phase) {
+  event.preventDefault();
+  const { x, y } = canvasPos(event);
+  worker.postMessage({ type: 'touch', id: event.pointerId, phase, x, y });
 }
 canvas.addEventListener('pointerdown', (event) => {
   startAudio();
+  if (event.pointerType === 'touch') {
+    try { canvas.setPointerCapture(event.pointerId); } catch {}
+    sendTouch(event, 0);
+    return;
+  }
   point(event);
   worker.postMessage({ type: 'button', button: event.button, down: true });
 });
 canvas.addEventListener('pointerup', (event) => {
+  if (event.pointerType === 'touch') {
+    sendTouch(event, 2);
+    return;
+  }
   point(event);
   worker.postMessage({ type: 'button', button: event.button, down: false });
 });
-canvas.addEventListener('pointermove', point);
-canvas.addEventListener('pointerleave', () => worker.postMessage({ type: 'leave' }));
+canvas.addEventListener('pointermove', (event) => {
+  if (event.pointerType === 'touch') {
+    sendTouch(event, 1);
+    return;
+  }
+  point(event);
+});
+canvas.addEventListener('pointerleave', (event) => {
+  if (event.pointerType === 'touch') return;
+  worker.postMessage({ type: 'leave' });
+});
 canvas.addEventListener('pointercancel', (event) => {
+  if (event.pointerType === 'touch') {
+    sendTouch(event, 3);
+    return;
+  }
   worker.postMessage({ type: 'button', button: event.button, down: false });
   worker.postMessage({ type: 'leave' });
 });

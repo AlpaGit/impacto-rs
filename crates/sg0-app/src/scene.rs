@@ -21,7 +21,7 @@ use crate::menu::{Backgrounds, Painter, Surfaces};
 use crate::movie::Movies;
 use crate::render::{Blend, Fade, Quad, QuadBatch, TextureId};
 use crate::screens::Screens;
-use crate::screens::{MusicRequest, RevRequest};
+use crate::screens::{MusicRequest, PhoneRingRequest, RevRequest};
 use crate::sound::Sound;
 use crate::text;
 
@@ -598,14 +598,18 @@ impl<L: Loader> Scene<L> {
             batch.begin_target(target, Some([0, 0, 0, 255]));
             capturing = true;
         }
+        let mut phone_drawn = false;
         for i in 0..self.draw_count {
             let item = self.draws[i];
             match item.kind {
                 DRAW_WINDOW => self.compose_window(batch, blocks),
                 DRAW_SCENE if !self.layers_hidden && self.fill_alpha != 256 => {
                     self.compose_layers(batch);
+                    self.paint(screens.phone_widget(), batch, blocks);
                 }
-                DRAW_SCENE => {}
+                DRAW_SCENE => {
+                    self.paint(screens.phone_widget(), batch, blocks);
+                }
                 DRAW_FILL => {
                     let [_, r, g, b] = item.colour.to_be_bytes();
                     let alpha = self.fill_alpha.clamp(0, 255) as u8;
@@ -613,6 +617,10 @@ impl<L: Loader> Scene<L> {
                     self.debug.rect(batch, full, [r, g, b, alpha]);
                 }
                 DRAW_MENUS => {
+                    if !phone_drawn {
+                        self.paint(screens.phone(), batch, blocks);
+                        phone_drawn = true;
+                    }
                     if capturing {
                         batch.end_target();
                         capturing = false;
@@ -622,7 +630,13 @@ impl<L: Loader> Scene<L> {
                         self.movies.draw(batch, 255);
                     }
                 }
-                DRAW_MESSAGE_BOX => self.paint(screens.message_box(), batch, blocks),
+                DRAW_MESSAGE_BOX => {
+                    if !phone_drawn {
+                        self.paint(screens.phone(), batch, blocks);
+                        phone_drawn = true;
+                    }
+                    self.paint(screens.message_box(), batch, blocks);
+                }
                 DRAW_HUD => {
                     let (loader, pending) = (&mut self.loader, &mut self.pending);
                     let mut request = |request| {
@@ -637,6 +651,9 @@ impl<L: Loader> Scene<L> {
                 // (waits for: each of those ported)
                 _ => {}
             }
+        }
+        if !phone_drawn {
+            self.paint(screens.phone(), batch, blocks);
         }
         if capturing {
             batch.end_target();
@@ -654,6 +671,23 @@ impl<L: Loader> Scene<L> {
         self.sound
             .as_ref()
             .map_or_else(MusicStatus::default, Sound::music_status)
+    }
+
+    /// Carries out what the phone's ringtone picker asked.
+    pub fn phone_ring(&mut self, request: PhoneRingRequest) {
+        let Some(sound) = &mut self.sound else {
+            return;
+        };
+        match request {
+            PhoneRingRequest::Ring(id) => {
+                let (loader, pending) = (&mut self.loader, &mut self.pending);
+                sound.play_ringtone(id, |request| {
+                    *pending += 1;
+                    loader.request(request);
+                });
+            }
+            PhoneRingRequest::Stop => sound.stop_ringtone(),
+        }
     }
 
     /// Carries out what the backlog asked of its voice channel.

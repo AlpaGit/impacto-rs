@@ -155,3 +155,30 @@ fn fs_masked_luma(in: MaskedVaryings) -> @location(0) vec4f {
     let alpha = saturate(m * in.fade.x + in.fade.y);
     return texel(in.uv) * in.color * alpha;
 }
+
+// Bilinearly warped quad (Game.exe 0x46F630): a 9 x 16 grid of cells (2 triangles each,
+// 864 vertices total) interpolated between tl, bl, tr, br.
+@vertex
+fn vs_warped(
+    @builtin(vertex_index) index: u32,
+    @location(0) tl_bl: vec4f,
+    @location(1) tr_br: vec4f,
+    @location(2) uv: vec4f,
+    @location(3) color: vec4f,
+) -> Varyings {
+    let cell = index / 6u;
+    let tri_v = index % 6u;
+    let cx = cell % 9u;
+    let cy = cell / 9u;
+    let dx = select(0u, 1u, tri_v == 1u || tri_v == 3u || tri_v == 4u);
+    let dy = select(0u, 1u, tri_v == 2u || tri_v == 4u || tri_v == 5u);
+    let u = f32(cx + dx) / 9.0;
+    let v = f32(cy + dy) / 16.0;
+    let top = mix(tl_bl.xy, tr_br.xy, u);
+    let bot = mix(tl_bl.zw, tr_br.zw, u);
+    var out: Varyings;
+    out.position = clip(mix(top, bot, v));
+    out.uv = uv.xy + vec2f(u, v) * uv.zw;
+    out.color = color;
+    return out;
+}

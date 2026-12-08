@@ -92,6 +92,9 @@ self.addEventListener('message', async ({ data }) => {
     case 'point':
       app?.point(data.x, data.y);
       break;
+    case 'touch':
+      app?.touch(data.id, data.phase, data.x, data.y);
+      break;
     case 'leave':
       app?.leave();
       break;

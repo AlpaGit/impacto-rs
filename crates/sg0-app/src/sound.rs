@@ -44,23 +44,26 @@ enum Wait {
     },
     /// A voice the backlog replays.
     Rev,
+    /// The phone's ringtone picker, on the secondary BGM channel (`Game.exe` `[0xDDE0F0]`).
+    Ring,
 }
 
 impl Wait {
     /// Index in [`Sound::waiting`]: the music, three effects, three voices, the backlog's
-    /// voice.
+    /// voice, and the phone's ringtone.
     fn slot(self) -> usize {
         match self {
             Self::Bgm { .. } | Self::Music { .. } => 0,
             Self::Se { n, .. } => 1 + usize::from(n),
             Self::Voice { n, .. } => 4 + usize::from(n),
             Self::Rev => 7,
+            Self::Ring => 8,
         }
     }
 
     fn archive(self) -> Archive {
         match self {
-            Self::Bgm { .. } | Self::Music { .. } => Archive::BGM,
+            Self::Bgm { .. } | Self::Music { .. } | Self::Ring => Archive::BGM,
             Self::Se { .. } => Archive::SE,
             Self::Voice { .. } | Self::Rev => Archive::VOICE,
         }
@@ -78,7 +81,7 @@ pub struct Sound {
     /// `wavtable.dat`, once loaded: the mouths of the characters speaking.
     table: Option<LipSyncTable>,
     /// The request each slot of [`Wait::slot`] waits for, with its file.
-    waiting: [Option<(Wait, u32)>; 8],
+    waiting: [Option<(Wait, u32)>; 9],
     /// The character speaking on each voice channel, then on the backlog's; [`NO_SPEAKER`]
     /// before any line.
     speakers: [i32; 4],
@@ -92,7 +95,7 @@ impl Sound {
         Self {
             controller,
             table: None,
-            waiting: [None; 8],
+            waiting: [None; 9],
             speakers: [NO_SPEAKER; 4],
         }
     }
@@ -199,7 +202,7 @@ impl Sound {
                 }
             }
             VmEvent::SoundReset => {
-                self.waiting = [None; 8];
+                self.waiting = [None; 9];
                 self.controller.reset();
             }
             _ => {}
@@ -247,6 +250,12 @@ impl Sound {
                     self.controller.play(channel, file, sound, looped, 0, false);
                 }
             }
+            Wait::Ring => {
+                if let Some(sound) = load() {
+                    let channel = self.ring_channel();
+                    self.controller.play(channel, file, sound, true, 0, false);
+                }
+            }
         }
         true
     }
@@ -269,6 +278,29 @@ impl Sound {
     pub fn stop_backlog_voice(&mut self) {
         self.waiting[Wait::Rev.slot()] = None;
         self.controller.stop(Channel::Rev, Fade::Default);
+    }
+
+    /// The secondary BGM channel (`Game.exe` `[0xDDE0F0]`), opposite the active BGM channel.
+    fn ring_channel(&self) -> Channel {
+        if self.controller.bgm_channel() == Channel::Bgm0 {
+            Channel::Bgm1
+        } else {
+            Channel::Bgm0
+        }
+    }
+
+    /// Plays phone ringtone `id` from `bgm.mpk` looping on the secondary BGM channel
+    /// (`Game.exe` `[0xDDE0F0]`).
+    pub fn play_ringtone(&mut self, id: u16, mut request: impl FnMut(Request)) {
+        let file = u32::from(id);
+        self.waiting[Wait::Ring.slot()] = Some((Wait::Ring, file));
+        request(Request::Bytes(Archive::BGM, FileId(file)));
+    }
+
+    /// Stops the phone ringtone channel with the default 16-frame fade.
+    pub fn stop_ringtone(&mut self) {
+        self.waiting[Wait::Ring.slot()] = None;
+        self.controller.stop(self.ring_channel(), Fade::Default);
     }
 
     /// Voice channels whose voice still loads or plays, bit `n` for channel `n`

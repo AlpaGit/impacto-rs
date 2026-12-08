@@ -210,7 +210,10 @@ sg0 verify  <USRDIR>                           # decompress every archive and ve
    (with persistent PC disk, Android app storage, and Web IndexedDB storage), options, the clear
    list, help, the extras (CG album, sound library with its music player, movie library), TIPS,
    and the backlog (with voice replay), both laid out by a port of `Game.exe`'s message layout,
-   are wired into `sg0-app`; phone wiring is in progress. The app reads no pad yet, so help's controller page shows an XInput pad with
+   are wired into `sg0-app`, along with the phone screens (`Phone(2)`, `Phone(4)`, over-scene
+   widget, and 9x16 GPU-tessellated handset animation) and smartphone touch gestures (tap on
+   release, vertical drag scroll, two-finger right-click tap, pinch zoom, and Android Back).
+   The app reads no pad yet, so help's controller page shows an XInput pad with
    `Game.exe`'s default button mapping.
 7. **Movies (`sg0-movies`, `sg0-movie-convert`)**: `Game.exe` movie table, VM integration,
    32-bit `.bk2` to `.mp4` converter, and web `<video>` playback (regular and alpha-stacked

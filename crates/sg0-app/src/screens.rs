@@ -8,13 +8,15 @@
 use std::cell::RefCell;
 
 use impacto_vm::save::{SaveKind as VmKind, SlotStatus as VmStatus};
-use impacto_vm::{Native, NativeCall, NativeHost, Op, Vm};
+use impacto_vm::{Input, Native, NativeCall, NativeHost, Op, Vm, hud};
 use sg0_menus::backlog::{Backlog, BacklogGlyph, LineVoice};
 use sg0_menus::clearlist::ClearList;
 use sg0_menus::extras::album::seen_progress;
 use sg0_menus::extras::{ExtrasData, ExtrasMenu, MusicChannel, MusicStatus};
 use sg0_menus::help::{HelpMenu, PadNames};
 use sg0_menus::options::{Config, OptionsMenu};
+use sg0_menus::phone::widget::{self as phone_widget, PhoneWidget};
+use sg0_menus::phone::{PhoneRequest, PhoneScreen, PhoneSound};
 use sg0_menus::save::{SaveData, SaveKind, SaveMenu, SaveMode, SlotInfo, SlotStatus};
 use sg0_menus::script::{SW_SCREENCT, SW_SYSMENUCT, SW_SYSMENUSHOW, SW_TITLEMODE};
 use sg0_menus::sysmenu::{SaveState, SystemMenu};
@@ -96,12 +98,21 @@ pub struct Screens {
     shows_scene: bool,
     /// The extras were drawn this frame: the gallery's movie goes over them.
     shows_extras: bool,
+    /// The clear list was drawn this frame: a tap on its footer "back" hint becomes a right
+    /// click for its script's `Unk0058(1, 2)`.
+    shows_clear_list: bool,
+    phone: PhoneScreen,
+    phone_widget: PhoneWidget,
+    phone_widget_hovered: bool,
+    phone_ring: Option<PhoneRingRequest>,
     /// This frame's input for the menus; the steps clear what they act on.
     input: MenuInput,
-    /// What the menus and the message box drew this frame; their hit rectangles are what
-    /// the next frame's steps test the pointer against, as the game does.
+    /// What the menus, message box, phone handset, and over-scene phone widget drew this
+    /// frame; their hit rectangles are what the next frame's steps test the pointer against.
     menus: DrawList,
     message_box: DrawList,
+    phone_list: DrawList,
+    phone_widget_list: DrawList,
     /// A step's writes to script memory and to the slots' protection, applied when it
     /// is over.
     writes: Vec<Write>,
@@ -141,9 +152,16 @@ impl Default for Screens {
             request: None,
             shows_scene: false,
             shows_extras: false,
+            shows_clear_list: false,
+            phone: PhoneScreen::new(Language::English),
+            phone_widget: PhoneWidget::default(),
+            phone_widget_hovered: false,
+            phone_ring: None,
             input: MenuInput::default(),
             menus: DrawList::with_capacity(LIST_CAPACITY),
             message_box: DrawList::with_capacity(SYSMES_CAPACITY),
+            phone_list: DrawList::with_capacity(LIST_CAPACITY),
+            phone_widget_list: DrawList::with_capacity(32),
             writes: Vec::with_capacity(WRITES_CAPACITY),
             // A step changes one protection at most.
             locks: Vec::with_capacity(1),
@@ -155,6 +173,58 @@ impl Screens {
     /// The input the next frame's steps read.
     pub fn set_input(&mut self, input: MenuInput) {
         self.input = input;
+    }
+
+    /// Applies touch footer-back taps for screens without their own `update` step (currently
+    /// the clear list, whose script reads `Unk0058(1, 2)` for right-click).
+    pub fn prepare_input(&mut self, vm_input: &mut Input, menu: &mut MenuInput) {
+        if self.shows_clear_list {
+            let had_right = menu.right_click;
+            menu.tap_footer_back(self.menus.hits());
+            if !had_right && menu.right_click {
+                vm_input.mouse_pressed = (vm_input.mouse_pressed & !1) | 2;
+            }
+        }
+    }
+
+    /// Returns [`hud::PHONE`] if `pointer` is over the over-scene phone widget's hit area.
+    pub fn phone_widget_hover(&self, pointer: Option<[f32; 2]>) -> u8 {
+        let probe = MenuInput {
+            pointer,
+            ..MenuInput::default()
+        };
+        if probe.over(
+            self.phone_widget_list.hits(),
+            phone_widget::LAYER,
+            phone_widget::INDEX,
+        ) {
+            hud::PHONE
+        } else {
+            0
+        }
+    }
+
+    /// What the phone's ringtone picker asked of the sound channel since the last call.
+    pub fn take_phone_ring(&mut self) -> Option<PhoneRingRequest> {
+        self.phone_ring.take()
+    }
+
+    /// Remeasures RINE messages and offered replies after loading a save (`Game.exe` 0x470900).
+    pub fn on_save_loaded(&mut self, vm: &mut Vm) {
+        let Self { phone, writes, .. } = self;
+        let mut vars = Staged { vm, writes };
+        phone.measure_loaded(&mut vars, vm.phone(), &Texts(vm));
+        self.flush_writes(vm);
+    }
+
+    fn flush_writes(&mut self, vm: &mut Vm) {
+        for write in self.writes.drain(..) {
+            let done = match write {
+                Write::Work(index, value) => vm.put_global(index, value),
+                Write::Flag(index, on) => vm.put_flag(index, on),
+            };
+            debug_assert!(done, "{write:?} out of range");
+        }
     }
 
     /// The backgrounds and the music channel as the next frame's steps see them.
@@ -201,6 +271,7 @@ impl Screens {
         self.menus.clear();
         self.shows_scene = false;
         self.shows_extras = false;
+        self.shows_clear_list = false;
         let shown = read_word(vm, SW_SYSMENUSHOW);
         let count = read_word(vm, SW_SYSMENUCT);
         let title = read_flag(vm, SF_TITLE);
@@ -258,7 +329,10 @@ impl Screens {
                         .draw(&vars, table, &strings, &mut state, &body, &mut self.menus);
                 }
             }
-            7 => self.clear_list.draw(&vars, &Texts(vm), &mut self.menus),
+            7 => {
+                self.clear_list.draw(&vars, &Texts(vm), &mut self.menus);
+                self.shows_clear_list = true;
+            }
             11 => self.help.draw(&vars, &HELP_PAD, &mut self.menus),
             12 => {
                 let data = Unlocks {
@@ -295,6 +369,54 @@ impl Screens {
         &self.menus
     }
 
+    /// Draws the over-scene phone widget (`Game.exe` 0x475860) and the phone handset
+    /// (`Game.exe` 0x46BC00). Returns whether the screen should be redrawn.
+    pub fn draw_phone(&mut self, vm: &mut Vm, pointer: Option<[f32; 2]>) -> bool {
+        let was_widget = !self.phone_widget_list.cmds().is_empty();
+        let was_phone = !self.phone_list.cmds().is_empty();
+        let hovered = self.phone_widget_hover(pointer) != 0;
+        let hover_changed = hovered != self.phone_widget_hovered;
+        self.phone_widget_hovered = hovered;
+        let skipping = vm.play_mode() & 3 != 0;
+
+        self.phone_widget_list.clear();
+        self.phone_list.clear();
+        let (widget_anim, phone_anim) = {
+            let Self {
+                phone,
+                phone_widget,
+                phone_list,
+                phone_widget_list,
+                writes,
+                ..
+            } = self;
+            let mut vars = Staged { vm, writes };
+            phone_widget.draw(&mut vars, skipping, hovered, phone_widget_list);
+            phone.draw(&mut vars, vm.phone(), &Texts(vm), phone_list);
+            (phone_widget.is_animating(&vars), phone.is_animating(&vars))
+        };
+        self.flush_writes(vm);
+
+        let now_widget = !self.phone_widget_list.cmds().is_empty();
+        let now_phone = !self.phone_list.cmds().is_empty();
+        widget_anim
+            || phone_anim
+            || hover_changed
+            || was_widget != now_widget
+            || was_phone != now_phone
+            || now_phone
+    }
+
+    /// What the phone handset drew this frame.
+    pub fn phone(&self) -> &DrawList {
+        &self.phone_list
+    }
+
+    /// What the over-scene phone widget drew this frame.
+    pub fn phone_widget(&self) -> &DrawList {
+        &self.phone_widget_list
+    }
+
     /// What the message box drew this frame.
     pub fn message_box(&self) -> &DrawList {
         &self.message_box
@@ -304,7 +426,6 @@ impl Screens {
 impl NativeHost for Screens {
     fn handles(&self, op: Op, _kind: u8) -> bool {
         // `SoundMenu` and `MovieMode` never run (see `draw_menus`).
-        // TEMP: the phone's screens, `Phone(2)` and `Phone(4)` (waits for: the phone wired in)
         matches!(
             op,
             Op::TitleMenuNew
@@ -317,11 +438,20 @@ impl NativeHost for Screens {
                 | Op::Album
                 | Op::Tips
                 | Op::MesRev
+                | Op::Phone
         )
+    }
+
+    fn phone_layout(&mut self, vm: &mut Vm, call: &NativeCall<'_>) {
+        let Self { phone, writes, .. } = self;
+        let mut vars = Staged { vm, writes };
+        phone.measure(&mut vars, vm.phone(), &Texts(vm), call);
+        self.flush_writes(vm);
     }
 
     fn native(&mut self, vm: &mut Vm, call: &NativeCall<'_>) -> Native {
         let before = self.input;
+        let mut phone_request: Option<PhoneRequest> = None;
         let Self {
             title,
             system,
@@ -329,6 +459,9 @@ impl NativeHost for Screens {
             input,
             menus,
             message_box,
+            phone,
+            phone_list,
+            phone_ring,
             save,
             options,
             config,
@@ -446,6 +579,7 @@ impl NativeHost for Screens {
                 Native::Done
             }
             (Op::Help, 1) => {
+                input.tap_footer_back(menus.hits());
                 help.update(&mut vars, input);
                 Native::Done
             }
@@ -528,6 +662,16 @@ impl NativeHost for Screens {
                 }
                 Native::Done
             }
+            (Op::Phone, 2) => {
+                let mut ring = RingSink { out: phone_ring };
+                phone_request =
+                    phone.update(&mut vars, vm.phone(), &mut ring, input, phone_list.hits());
+                Native::Done
+            }
+            (Op::Phone, 4) => {
+                phone.scroll_rine(&mut vars, input);
+                Native::Done
+            }
             // `Game.exe` 0x482DA0, 0x457B40, 0x485F10, 0x4858C0, 0x485B80, 0x485A40,
             // 0x485B00 and 0x486540 do nothing for the other types. `MesRev(2)` clears a
             // page of the message window (0x468E80) from an argument the call never sets;
@@ -556,15 +700,37 @@ impl NativeHost for Screens {
         for lock in self.locks.drain(..) {
             vm.set_slot_locked(vm_kind(lock.kind), lock.slot, lock.locked);
         }
-        for write in self.writes.drain(..) {
-            let done = match write {
-                Write::Work(index, value) => vm.put_global(index, value),
-                Write::Flag(index, on) => vm.put_flag(index, on),
+        self.flush_writes(vm);
+        if let Some(req) = phone_request {
+            let res = match req {
+                PhoneRequest::Select(k) => vm.phone_select_reply(k),
+                PhoneRequest::Pick(k) => vm.phone_pick_reply(k),
+                PhoneRequest::Step { accept } => vm.phone_conversation_step(accept),
             };
-            debug_assert!(done, "{write:?} out of range");
+            if let Err(error) = res {
+                tracing::warn!(%error, ?req, "phone request failed");
+            }
+            let Self { phone, writes, .. } = self;
+            let mut vars = Staged { vm, writes };
+            phone.measure_after(&mut vars, vm.phone(), &Texts(vm), req);
+            self.flush_writes(vm);
         }
-        // The scripts after the step do not see what it acted on (`Game.exe` 0x45C477).
-        vm.input_mut().pressed &= !(before.pressed & !self.input.pressed);
+        // Propagate both cleared and added pressed/mouse bits back to the VM:
+        // - Cleared bits keep scripts from acting twice (`Game.exe` 0x45C477) and let the
+        //   phone handset swallow clicks on it.
+        // - Added bits deliver touch actions (options' "defaults" -> RESET, footer back ->
+        //   CANCEL / right_click) to the scripts that follow.
+        let cleared = before.pressed & !self.input.pressed;
+        let added = self.input.pressed & !before.pressed;
+        let vm_input = vm.input_mut();
+        vm_input.pressed = (vm_input.pressed & !cleared) | added;
+        let mouse_bits = |m: &MenuInput| {
+            u8::from(m.click) | (u8::from(m.right_click) << 1) | (u8::from(m.middle_click) << 2)
+        };
+        let before_mouse = mouse_bits(&before);
+        let after_mouse = mouse_bits(&self.input);
+        vm_input.mouse_pressed = (vm_input.mouse_pressed & !(before_mouse & !after_mouse))
+            | (after_mouse & !before_mouse);
         step
     }
 }
@@ -967,6 +1133,27 @@ impl ScriptVars for &Vars<'_> {
 impl GameRand for &Vars<'_> {
     fn rand(&mut self) -> u32 {
         self.0.borrow_mut().rand()
+    }
+}
+
+/// What the phone's ringtone picker asked of the secondary BGM channel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PhoneRingRequest {
+    Ring(u16),
+    Stop,
+}
+
+struct RingSink<'a> {
+    out: &'a mut Option<PhoneRingRequest>,
+}
+
+impl PhoneSound for RingSink<'_> {
+    fn ring(&mut self, id: u16) {
+        *self.out = Some(PhoneRingRequest::Ring(id));
+    }
+
+    fn stop_ring(&mut self) {
+        *self.out = Some(PhoneRingRequest::Stop);
     }
 }
 

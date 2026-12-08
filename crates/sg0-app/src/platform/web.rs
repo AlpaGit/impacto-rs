@@ -20,7 +20,7 @@ use crate::app::App;
 use crate::assets::http::PackSource;
 use crate::assets::range::{RangeRead, RangeSource};
 use crate::assets::{Archive, EntryInfo, FileId, Loaded, Loader, Request, RgbaImage, Source};
-use crate::controls::Button;
+use crate::controls::{Button, TouchPhase};
 use crate::movie::MovieCommand;
 use crate::render;
 use crate::scene::{Display, HostRequest};
@@ -270,6 +270,20 @@ impl WebApp {
     pub fn point(&mut self, x: f32, y: f32) {
         let (width, height) = (self.config.width, self.config.height);
         self.app.point(Some((x, y)), width, height);
+    }
+
+    /// A touch contact (`phase`: 0 start, 1 move, 2 end, 3 cancel) in canvas device pixels.
+    pub fn touch(&mut self, id: u32, phase: u8, x: f32, y: f32) {
+        let phase = match phase {
+            0 => TouchPhase::Start,
+            1 => TouchPhase::Move,
+            2 => TouchPhase::End,
+            _ => TouchPhase::Cancel,
+        };
+        let (width, height) = (self.config.width, self.config.height);
+        if self.app.touch(u64::from(id), phase, x, y, width, height) {
+            self.render();
+        }
     }
 
     /// The pointer left the canvas.

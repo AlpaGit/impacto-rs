@@ -9,7 +9,7 @@ use sg0_menus::draw::{Blend as MenuBlend, opacity};
 use sg0_menus::{DrawCmd, DrawList, Rect, Surface};
 
 use crate::assets::{Archive, FileId, Request};
-use crate::render::{Blend, Fade, Quad, QuadBatch, TextureId};
+use crate::render::{Blend, Fade, Quad, QuadBatch, TextureId, WarpedQuad};
 
 /// `LoadPic`'s archive number for `system.mpk` (`_system.scx` loads every menu sheet so).
 const SYSTEM_ARCHIVE: i32 = 2;
@@ -376,10 +376,23 @@ impl<R: FnMut(Request)> Painter<'_, R> {
                     fade,
                 );
             }
-            // TEMP: draw it as `Game.exe` 0x46F630 does, a 9 x 16 grid of cells between its
-            // corners, each cell two triangles (waits for: the phone drawn by the app, to
-            // check it on screen)
-            DrawCmd::Quad { .. } => {}
+            DrawCmd::Quad {
+                surface,
+                src,
+                corners,
+                color,
+                alpha,
+            } => {
+                let Some((texture, w, h)) = self.texture(surface) else {
+                    return;
+                };
+                let quad = WarpedQuad {
+                    corners,
+                    uv: uv(src, w, h),
+                    color: rgba(color, opacity(alpha)),
+                };
+                batch.push_warped(texture, quad);
+            }
             DrawCmd::Fill { dst, color, alpha } => {
                 let quad = Quad::rect(rect(dst), self.white_uv, rgba(color, opacity(alpha)));
                 batch.push(self.white, Blend::Alpha, quad);

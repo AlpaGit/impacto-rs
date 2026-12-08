@@ -9,7 +9,7 @@ use impacto_vm::{START_SCRIPT, ScriptId, ScriptSource, Vm, vars};
 
 use crate::assets::{Archive, Asset, Chara, EntryInfo, FileId, Loaded, Loader, Request};
 use crate::chara::Sprite;
-use crate::controls::{Action, Button, Controls};
+use crate::controls::{Action, Button, Controls, TouchPhase};
 use crate::font::{self, Font, Sheet};
 use crate::layout;
 use crate::menu;
@@ -233,6 +233,7 @@ impl<L: Loader> App<L> {
             if let Some(store) = &mut self.store {
                 while let Some(done) = store.poll() {
                     let kept = storage::finish(vm, done);
+                    screens.on_save_loaded(vm);
                     Thumbnails::load(kept, scene, &mut self.renderer);
                 }
             }
@@ -245,14 +246,16 @@ impl<L: Loader> App<L> {
                 }
                 let mut input = std::mem::take(&mut scene.next);
                 input.movie = scene.movies.position();
-                let pad = self.controls.frame();
+                let mut pad = self.controls.frame();
                 input.held |= pad.held;
                 input.pressed |= pad.pressed;
                 input.keys_held = pad.keys_held.into();
                 input.keys_pressed = pad.keys_pressed.into();
                 input.mouse_pressed = pad.mouse_pressed;
                 input.wheel = pad.menu.wheel;
-                input.hud_hover = scene.hud.hover();
+                screens.prepare_input(&mut input, &mut pad.menu);
+                input.hud_hover = scene.hud.hover_at(pad.menu.pointer)
+                    | screens.phone_widget_hover(pad.menu.pointer);
                 input.loading = scene.loading();
                 input.voices = scene.voices();
                 self.dirty |= scene.take_reveal_press(vm, &mut input);
@@ -273,6 +276,9 @@ impl<L: Loader> App<L> {
                 }
                 if let Some(request) = screens.take_music() {
                     scene.music(request);
+                }
+                if let Some(request) = screens.take_phone_ring() {
+                    scene.phone_ring(request);
                 }
                 screens.take_backlog(vm, &mut scene.backlog);
                 if let Some(request) = screens.take_rev() {
@@ -307,6 +313,7 @@ impl<L: Loader> App<L> {
                 }
                 scene.mouse = (self.controls.mouse_mode(), self.controls.pointer());
                 self.dirty |= scene.follow(vm);
+                self.dirty |= screens.draw_phone(vm, self.controls.pointer());
                 // The menus animate every frame they are drawn.
                 if scene.draws_menus() {
                     screens.draw_menus(vm);
@@ -358,8 +365,8 @@ impl<L: Loader> App<L> {
         self.controls.point(design);
     }
 
-    /// A mouse button or a finger went down or up where [`Self::point`] last put the
-    /// pointer. A click on a choice picks it; the VM takes the others.
+    /// A mouse button went down or up where [`Self::point`] last put the pointer. A click on
+    /// a choice picks it; the VM takes the others.
     pub fn button(&mut self, button: Button, down: bool) -> bool {
         self.controls.button(button, down);
         if let (Button::Primary, true, Some(State::Running(game)), Some([x, y])) =
@@ -367,6 +374,40 @@ impl<L: Loader> App<L> {
         {
             self.dirty |= game.scene.click(x, y);
         }
+        self.redraw_needed()
+    }
+
+    /// A touch contact (`id`, `phase`) at target pixels (`x`, `y`) of a `width` x `height`
+    /// surface. Recognizes tap-on-release, vertical scroll drags, horizontal slider drags,
+    /// two-finger right-click taps, and pinch zoom.
+    pub fn touch(
+        &mut self,
+        id: u64,
+        phase: TouchPhase,
+        x: f32,
+        y: f32,
+        width: u32,
+        height: u32,
+    ) -> bool {
+        let view = layout::letterbox(width, height);
+        let Some(design) = layout::to_design_unclamped(view, x, y) else {
+            return false;
+        };
+        let inside = layout::to_design(view, x, y).map(|(dx, dy)| [dx, dy]);
+        if let (Some([tx, ty]), Some(State::Running(game))) = (
+            self.controls.touch(id, phase, design, inside),
+            &mut self.state,
+        ) {
+            self.dirty |= game.scene.click(tx, ty);
+        }
+        self.redraw_needed()
+    }
+
+    /// Secondary tap without a pointer (Android Back button / gesture): cancels or opens the
+    /// system menu.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn touch_back(&mut self) -> bool {
+        self.controls.secondary_tap();
         self.redraw_needed()
     }
 

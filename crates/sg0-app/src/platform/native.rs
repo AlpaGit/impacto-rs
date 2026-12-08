@@ -12,10 +12,11 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 use winit::application::ApplicationHandler;
 use winit::event::{
-    ElementState, MouseButton, MouseScrollDelta, StartCause, TouchPhase, WindowEvent,
+    ElementState, MouseButton, MouseScrollDelta, StartCause, TouchPhase as WinitTouchPhase,
+    WindowEvent,
 };
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
-use winit::keyboard::{KeyCode, PhysicalKey};
+use winit::keyboard::{Key, KeyCode, NamedKey, PhysicalKey};
 use winit::window::{Fullscreen, Window, WindowId};
 
 use crate::app::App;
@@ -23,7 +24,7 @@ use crate::assets::Loaded;
 use crate::assets::file::FileSource;
 use crate::assets::pack_http::PackSource;
 use crate::assets::thread::ThreadLoader;
-use crate::controls::Button;
+use crate::controls::{Button, TouchPhase};
 use crate::render;
 use crate::scene::{Display, HostRequest};
 
@@ -401,19 +402,23 @@ impl ApplicationHandler<Loaded> for Shell {
                     app.wheel(notches);
                 }
             }
-            // A finger is the primary button where it touches.
             WindowEvent::Touch(touch) => {
-                let at = (touch.location.x, touch.location.y);
-                match touch.phase {
-                    TouchPhase::Started => {
-                        self.point(Some(at));
-                        self.button(Button::Primary, true);
-                    }
-                    TouchPhase::Moved => self.point(Some(at)),
-                    TouchPhase::Ended | TouchPhase::Cancelled => {
-                        self.button(Button::Primary, false);
-                        self.point(None);
-                    }
+                let phase = match touch.phase {
+                    WinitTouchPhase::Started => TouchPhase::Start,
+                    WinitTouchPhase::Moved => TouchPhase::Move,
+                    WinitTouchPhase::Ended => TouchPhase::End,
+                    WinitTouchPhase::Cancelled => TouchPhase::Cancel,
+                };
+                if let (Some(app), Some((_, config))) = (&mut self.app, &self.surface) {
+                    let changed = app.touch(
+                        touch.id,
+                        phase,
+                        touch.location.x as f32,
+                        touch.location.y as f32,
+                        config.width,
+                        config.height,
+                    );
+                    self.changed(changed);
                 }
             }
             WindowEvent::Focused(false) => {
@@ -422,10 +427,22 @@ impl ApplicationHandler<Loaded> for Shell {
                 }
             }
             WindowEvent::KeyboardInput { event, .. } if !event.repeat => {
+                let down = event.state == ElementState::Pressed;
+                // Android system Back button / edge-swipe Back arrives as BrowserBack with an
+                // unidentified physical key: map it to right-click / Cancel / System Menu.
+                if matches!(
+                    event.logical_key,
+                    Key::Named(NamedKey::BrowserBack | NamedKey::GoBack)
+                ) {
+                    if down && let Some(app) = &mut self.app {
+                        let changed = app.touch_back();
+                        self.changed(changed);
+                    }
+                    return;
+                }
                 let PhysicalKey::Code(code) = event.physical_key else {
                     return;
                 };
-                let down = event.state == ElementState::Pressed;
                 if let (Some(app), Some(name)) = (&mut self.app, code_name(code)) {
                     let changed = app.key(name, down);
                     self.changed(changed);

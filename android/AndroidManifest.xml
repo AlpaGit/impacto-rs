@@ -13,11 +13,14 @@
         android:required="true" />
 
     <!-- extractNativeLibs="false": the library stays stored (uncompressed, 16 KiB-aligned) in
-         the APK and is mapped from there, instead of being copied out at install. -->
+         the APK and is mapped from there, instead of being copied out at install.
+         enableOnBackInvokedCallback="false": keep delivering edge-swipe Back as KEYCODE_BACK
+         to NativeActivity so the game maps it to Cancel / System Menu instead of exiting. -->
     <application
         android:label="STEINS;GATE 0"
         android:hasCode="false"
         android:extractNativeLibs="false"
+        android:enableOnBackInvokedCallback="false"
         android:appCategory="game">
         <activity
             android:name="android.app.NativeActivity"
