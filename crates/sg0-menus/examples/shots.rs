@@ -270,6 +270,22 @@ fn main() -> Result<()> {
     options.draw(&vars, &config, &mut list);
     shots.save("options-changing-page", &list)?;
 
+    // Page 0 with two languages offered (this port's row), the cursor on it.
+    let mut options = OptionsMenu::default();
+    options.set_languages(&["ENGLISH", "FRANÇAIS"], 1);
+    options.init(&mut vars, &mut config);
+    for frame in 0..40 {
+        let mut input = MenuInput::default();
+        if frame == 34 {
+            input.repeated = sg0_menus::input::UP;
+        }
+        options.update(&mut vars, &mut config, &mut input, list.hits());
+        list.clear();
+        menu.draw(&vars, &mut list);
+        options.draw(&vars, &config, &mut list);
+    }
+    shots.save("options-lang", &list)?;
+
     // The backlog, with the first lines of SG0_A01_02.scx laid out simply.
     let story = load_script(usrdir, "SG0_A01_02.scx")?;
     let lines = Lines::lay_out(&story, 40);

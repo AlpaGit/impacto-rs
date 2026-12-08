@@ -20,6 +20,8 @@ use crate::input::{
     ACCEPT, CANCEL, DOWN, LEFT, LOCK, MenuInput, NEXT_PAGE, RIGHT, SHOULDERS, UP, X,
 };
 use crate::script::{SW_SCREENCT, ScriptVars};
+use crate::text;
+use impacto_vm::charset::Glyph;
 use impacto_vm::save::{ConfigBytes, config};
 
 /// Characters with a voice setting.
@@ -407,6 +409,26 @@ const SLIDER_FILL: [f32; 3] = [2436.0, 120.0, 66.0];
 const SLIDER_LENGTH: f32 = 474.0;
 const SLIDER_START: f32 = 1356.0;
 
+/// The language row this port adds at the bottom of page 0 when the host offers two
+/// languages or more (not in `Game.exe`): its place, the page's rows then 120 pixels apart
+/// instead of 144 so the six clear the footer, its hit layer, and the label and names'
+/// size in the 1280x720 space.
+const LANGUAGE_ROW: usize = 5;
+const COMPACT_STEP: f32 = 120.0;
+const LANGUAGE_LAYER: u8 = 10 + LANGUAGE_ROW as u8;
+const LANGUAGE_SIZE: u32 = 24;
+const LANGUAGE_LABEL: &str = "LANGUE / LANGUAGE";
+/// The right end of the names, where the other rows' last choices end.
+const LANGUAGE_RIGHT: f32 = ROW_X + 1090.0;
+const LANGUAGE_GAP: f32 = 60.0;
+/// The font's full stop, drawn small for the leader.
+const LEADER_DOT: u16 = 0xC1;
+/// The font's space, which also stands for a character it lacks.
+const SPACE_GLYPH: u16 = 0x3F;
+/// Cells the French patch fills with its letters: another glyph of the same character is
+/// preferred, as the unpatched font draws it too.
+const PATCH_CELLS: std::ops::RangeInclusive<u16> = 0x118..=0x138;
+
 /// Set by the screen when the player leaves it.
 const SF_OPTIONSCLOSE: usize = 1830;
 /// The page shown, for the script.
@@ -434,6 +456,14 @@ pub struct OptionsMenu {
     /// Voices offered (not locked).
     voice_unlocked: [bool; VOICES],
     emblem: Emblem,
+    /// The languages the host offers, as glyphs of the main font (built once in
+    /// [`OptionsMenu::set_languages`]), the label, the one in use, a change the host has
+    /// not taken yet, and the row's highlight.
+    languages: Vec<Vec<u16>>,
+    language_label: Vec<u16>,
+    language: usize,
+    language_changed: Option<usize>,
+    language_highlight: i32,
 }
 
 impl Default for OptionsMenu {
@@ -451,6 +481,11 @@ impl Default for OptionsMenu {
             voice_hover: None,
             voice_unlocked: [true; VOICES],
             emblem: Emblem::default(),
+            languages: Vec::new(),
+            language_label: Vec::new(),
+            language: 0,
+            language_changed: None,
+            language_highlight: 256,
         }
     }
 }
@@ -484,6 +519,66 @@ impl OptionsMenu {
         config.reset_page(self.page);
     }
 
+    /// The languages the host can switch between and the one in use. With two or more,
+    /// page 0 gets a language row at its bottom; with one or none, the screen is the game's.
+    pub fn set_languages(&mut self, names: &[&str], current: usize) {
+        if names.len() < 2 {
+            self.languages.clear();
+            self.language_label.clear();
+            self.language = 0;
+            if self.cursor[0] >= PAGE_ROWS[0] {
+                self.cursor[0] = 0;
+                self.shown[0] = 0;
+            }
+            return;
+        }
+        // Built once per call: the names drawn every frame are these glyphs.
+        self.languages = names.iter().map(|n| glyphs_of(n)).collect();
+        self.language_label = glyphs_of(LANGUAGE_LABEL);
+        self.language = current.min(names.len() - 1);
+        self.language_changed = None;
+    }
+
+    /// The language the player picked since the last call, if any: the host switches to
+    /// it.
+    pub fn take_language_change(&mut self) -> Option<usize> {
+        self.language_changed.take()
+    }
+
+    fn has_languages(&self) -> bool {
+        self.languages.len() > 1
+    }
+
+    /// Rows of `page`, and how many show at once.
+    fn page_rows(&self, page: usize) -> (usize, usize) {
+        if page == 0 && self.has_languages() {
+            (PAGE_ROWS[0] + 1, SHOWN_ROWS[0] + 1)
+        } else {
+            (PAGE_ROWS[page], SHOWN_ROWS[page])
+        }
+    }
+
+    /// Left and right on the language row: names wrap around, as the game's choices do.
+    fn adjust_language(&mut self, input: &MenuInput) {
+        let n = self.languages.len();
+        let mut next = self.language;
+        if input.pressed & LEFT != 0 {
+            next = (next + n - 1) % n;
+        }
+        if input.pressed & RIGHT != 0 {
+            next = (next + 1) % n;
+        }
+        self.choose_language(next);
+    }
+
+    fn choose_language(&mut self, k: usize) {
+        if k != self.language {
+            self.language = k;
+            self.language_changed = Some(k);
+            self.language_highlight = 0;
+        }
+    }
+
     /// The first shown row of the page.
     fn top(&self) -> usize {
         self.cursor[self.page] - self.shown[self.page]
@@ -504,6 +599,7 @@ impl OptionsMenu {
         for h in &mut self.highlight {
             *h = (*h + 16).min(256);
         }
+        self.language_highlight = (self.language_highlight + 16).min(256);
         if self.slide != 0 {
             self.slide += self.slide.signum();
             if self.slide.abs() == 32 {
@@ -516,7 +612,8 @@ impl OptionsMenu {
         }
         let page = self.page;
         let top = self.top();
-        let rows = PAGE_ROWS[page].min(SHOWN_ROWS[page]);
+        let (page_rows, shown_rows) = self.page_rows(page);
+        let rows = page_rows.min(shown_rows);
         self.voice_hover = None;
         if page == 3 {
             self.voice_hover = (0..rows).find(|&r| over(input, hits, 3, r));
@@ -589,8 +686,8 @@ impl OptionsMenu {
         if input.repeated & UP != 0 {
             if *cursor == 0 {
                 if page != 3 {
-                    *cursor = PAGE_ROWS[page] - 1;
-                    *shown = SHOWN_ROWS[page] - 1;
+                    *cursor = page_rows - 1;
+                    *shown = shown_rows - 1;
                 }
             } else {
                 *cursor -= 1;
@@ -599,17 +696,23 @@ impl OptionsMenu {
             return;
         }
         if input.repeated & DOWN != 0 {
-            if *cursor >= PAGE_ROWS[page] - 1 {
+            if *cursor >= page_rows - 1 {
                 if page != 3 {
                     *cursor = 0;
                     *shown = 0;
                 }
             } else {
                 *cursor += 1;
-                if *shown < SHOWN_ROWS[page] - 1 {
+                if *shown < shown_rows - 1 {
                     *shown += 1;
                 }
             }
+            return;
+        }
+        if page == 0 && self.cursor[0] == LANGUAGE_ROW && self.has_languages() {
+            self.adjust_language(input);
+            config.full_screen = config.full_screen_applied;
+            config.resolution = config.resolution_applied;
             return;
         }
         let item = PAGE_FIRST[page] + self.cursor[page];
@@ -643,7 +746,20 @@ impl OptionsMenu {
             self.slide = 1;
             return true;
         }
+        if page == 0 && self.has_languages() {
+            let picked =
+                (0..self.languages.len()).find(|&k| over(input, hits, LANGUAGE_ROW + 10, k));
+            if let Some(k) = picked {
+                self.shown[0] = LANGUAGE_ROW;
+                self.cursor[0] = LANGUAGE_ROW;
+                self.choose_language(k);
+                return true;
+            }
+        }
         for r in 0..rows {
+            if page == 0 && r == LANGUAGE_ROW {
+                continue;
+            }
             for (choice, &quick_save) in QUICK_SAVE_VALUES.iter().enumerate() {
                 if !over(input, hits, 10 + r, choice) {
                     continue;
@@ -860,6 +976,9 @@ impl OptionsMenu {
                 self.row(out, 2, 2, alpha, choice, 0.0, false);
                 self.row(out, 3, 3, alpha, 1 - config.full_screen, 0.0, false);
                 self.row(out, 4, 4, alpha, config.resolution, 0.0, false);
+                if self.has_languages() {
+                    self.language_row(out, alpha);
+                }
             }
             1 => {
                 let speed = slider(config.text_speed, 256.0, 3840.0);
@@ -907,7 +1026,11 @@ impl OptionsMenu {
         } else {
             self.pulse
         };
-        let step = if page < 2 { 144.0 } else { 114.0 };
+        let step = match page {
+            0 if self.has_languages() => COMPACT_STEP,
+            0 | 1 => 144.0,
+            _ => 114.0,
+        };
         let bar = Rect::new(2424.0, 0.0, 558.0, 48.0);
         let y = self.shown[page] as f32 * step + 264.0;
         out.sprite(
@@ -934,7 +1057,12 @@ impl OptionsMenu {
         let color = if off { 0x66_6666 } else { 0xFF_FFFF };
         let (label, y, choices) = if item < 15 {
             let row = &ROWS[item];
-            (row.label.map(f32::from), f32::from(row.y), row.choices)
+            let y = if item < LANGUAGE_ROW && self.has_languages() {
+                ROWS[0].y as f32 + COMPACT_STEP * item as f32
+            } else {
+                f32::from(row.y)
+            };
+            (row.label.map(f32::from), y, row.choices)
         } else {
             let y = VOICE_ROW_Y + VOICE_ROW_STEP * r as f32;
             (voice_label(item - 15), y, &[][..])
@@ -1006,6 +1134,58 @@ impl OptionsMenu {
         }
     }
 
+    /// The language row, laid out as the choice rows are: the label on the left in the
+    /// game's font, the names ending where the other rows' choices end, the oval over the
+    /// one in use, a hit rectangle for the row and each name.
+    fn language_row(&self, out: &mut DrawList, alpha: Alpha) {
+        let y = ROWS[0].y as f32 + COMPACT_STEP * LANGUAGE_ROW as f32;
+        // Text in the 1280x720 space, a 36-pixel line centred in the 72-pixel row.
+        let text_y = ((y + 18.0) / 1.5) as i32;
+        let at = |x: f32| [(x / 1.5) as i32, text_y];
+        // The labels of `config` start 14 pixels into their row.
+        let label_end = text::draw_glyphs(
+            out,
+            &self.language_label,
+            at(ROW_X + 14.0),
+            LANGUAGE_SIZE,
+            0xFF_FFFF,
+            alpha,
+        );
+        let mut right = LANGUAGE_RIGHT;
+        for (k, name) in self.languages.iter().enumerate().rev() {
+            let w = glyphs_width(name) as f32 * 1.5;
+            let left = right - w;
+            if k == self.language {
+                out.push(DrawCmd::Masked {
+                    surface: Surface::CONFIG,
+                    src: Rect::new(2424.0, 192.0, 168.0, 120.0),
+                    mask: Surface::CONFIG,
+                    mask_at: [2592.0, 192.0],
+                    dst: [left + w / 2.0 - 84.0, y - 18.0],
+                    color: 0xFF_FFFF,
+                    level: self.language_highlight + 16,
+                    range: 16,
+                    blend: Blend::Alpha,
+                });
+            }
+            text::draw_glyphs(out, name, at(left), LANGUAGE_SIZE, 0xFF_FFFF, alpha);
+            // INVARIANT: a handful of languages.
+            let hit = Rect::new(left - 12.0, y + 6.0, w + 24.0, 60.0);
+            out.hit(LANGUAGE_LAYER, k as u16, hit);
+            right = left - LANGUAGE_GAP;
+        }
+        // The dotted leader up to the names, as the other labels draw it.
+        let names_left = ((right + LANGUAGE_GAP) / 1.5) as i32;
+        let mut dot = label_end + 8;
+        while dot + 6 < names_left - 12 {
+            let at = [dot, text_y + LANGUAGE_SIZE as i32 - 13];
+            text::draw_glyphs(out, &[LEADER_DOT], at, 11, 0xFF_FFFF, alpha);
+            dot += 6;
+        }
+        let row = Rect::new(ROW_X, y + 6.0, 1126.0, 60.0);
+        out.hit(2, LANGUAGE_ROW as u16, row);
+    }
+
     /// The cursor bar pulses and the emblem turns.
     pub fn is_animating(&self) -> bool {
         true
@@ -1016,6 +1196,34 @@ impl OptionsMenu {
 fn apply_display(config: &mut Config) {
     config.full_screen_applied = config.full_screen;
     config.resolution_applied = config.resolution;
+}
+
+/// `name` in glyphs of the main font, as the scripts write Latin text: fullwidth cells from
+/// 0x80, the space 0x3F. A character the font lacks draws as a space.
+fn glyphs_of(name: &str) -> Vec<u16> {
+    name.chars()
+        .map(|c| {
+            if c == ' ' {
+                return SPACE_GLYPH;
+            }
+            let cells = || {
+                (0x80..impacto_vm::charset::GLYPH_COUNT as u16)
+                    .filter(move |&g| impacto_vm::charset::glyph(g) == Some(Glyph::Char(c)))
+            };
+            cells()
+                .find(|g| !PATCH_CELLS.contains(g))
+                .or_else(|| cells().next())
+                .unwrap_or(SPACE_GLYPH)
+        })
+        .collect()
+}
+
+/// The width of `glyphs` at the language row's size, in the 1280x720 space.
+fn glyphs_width(glyphs: &[u16]) -> u32 {
+    glyphs
+        .iter()
+        .map(|&g| (text::glyph_width(g) * LANGUAGE_SIZE) >> 5)
+        .sum()
 }
 
 fn over(input: &MenuInput, hits: &[HitRect], layer: usize, index: usize) -> bool {
@@ -1075,6 +1283,72 @@ mod tests {
             repeated: bits,
             ..MenuInput::default()
         }
+    }
+
+    fn drawn(menu: &mut OptionsMenu, vars: &mut Vars, config: &Config) -> DrawList {
+        vars.set_work(SW_SCREENCT, 32);
+        let mut list = DrawList::with_capacity(256);
+        menu.draw(vars, config, &mut list);
+        list
+    }
+
+    #[test]
+    fn one_language_leaves_the_games_screen() {
+        let (mut game, mut vars, config) = open();
+        let (mut one, ..) = open();
+        one.set_languages(&["ENGLISH"], 0);
+        let (a, b) = (
+            drawn(&mut game, &mut vars, &config),
+            drawn(&mut one, &mut vars, &config),
+        );
+        assert_eq!(a.cmds(), b.cmds());
+        assert_eq!(a.hits(), b.hits());
+        keys(&mut one, &mut vars, &mut config.clone(), pressed(UP));
+        assert_eq!(
+            one.cursor[0],
+            PAGE_ROWS[0] - 1,
+            "up wraps to the game's last row"
+        );
+    }
+
+    #[test]
+    fn the_language_row_picks_with_left_right_and_clicks() {
+        let (mut menu, mut vars, mut config) = open();
+        menu.set_languages(&["ENGLISH", "FRANÇAIS"], 0);
+        for _ in 0..LANGUAGE_ROW {
+            keys(&mut menu, &mut vars, &mut config, pressed(DOWN));
+        }
+        let before = config.clone();
+        keys(&mut menu, &mut vars, &mut config, pressed(LEFT));
+        assert_eq!(menu.take_language_change(), Some(1), "wraps");
+        assert_eq!(menu.take_language_change(), None, "taken once");
+        assert_eq!(config, before, "no setting moves");
+        let list = drawn(&mut menu, &mut vars, &config);
+        let english = list
+            .hits()
+            .iter()
+            .find(|h| h.layer == LANGUAGE_LAYER && h.index == 0);
+        let r = english.expect("each name has a hit rectangle").rect;
+        let mut click = MenuInput {
+            click: true,
+            pointer: Some([r.x + 1.0, r.y + 1.0]),
+            ..MenuInput::default()
+        };
+        menu.update(&mut vars, &mut config, &mut click, list.hits());
+        assert_eq!(menu.take_language_change(), Some(0));
+    }
+
+    #[test]
+    fn language_names_take_the_fonts_latin_cells() {
+        let text: String = glyphs_of("FRANÇAIS ok")
+            .iter()
+            .map(|&g| match impacto_vm::charset::glyph(g) {
+                Some(Glyph::Char(c)) => c,
+                _ => '?',
+            })
+            .collect();
+        assert_eq!(text, "FRANÇAIS ok");
+        assert!(glyphs_of("Ç").iter().all(|g| !PATCH_CELLS.contains(g)));
     }
 
     #[test]
