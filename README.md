@@ -200,8 +200,10 @@ sg0 verify  <USRDIR>                           # decompress every archive and ve
 6. **Menus and phone (`sg0-menus`)**: all screens ported from `Game.exe` (title, system menu,
    message boxes, save/load/quick load, options, backlog, help, TIPS, clear list, CG/sound/movie
    extras, and phone screens). Title screen, system menu, message boxes, and save/load screens
-   (with persistent PC disk, Android app storage, and Web IndexedDB storage) are wired into
-   `sg0-app`; options, backlog, TIPS, extras, and phone wiring are in progress.
+   (with persistent PC disk, Android app storage, and Web IndexedDB storage), options, the clear
+   list, and help are wired into `sg0-app`; backlog, TIPS, extras, and phone wiring are in
+   progress. The app reads no pad yet, so help's controller page shows an XInput pad with
+   `Game.exe`'s default button mapping.
 7. **Movies (`sg0-movies`, `sg0-movie-convert`)**: `Game.exe` movie table, VM integration, and
    32-bit `.bk2` to `.mp4` converter are complete; in-app `<video>` playback is next.
 8. **Android**: arm64 APK builds and boots with 48 kHz audio and touch input.

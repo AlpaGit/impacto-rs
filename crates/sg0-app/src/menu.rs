@@ -15,6 +15,10 @@ use crate::render::{Blend, Fade, Quad, QuadBatch, TextureId};
 const SYSTEM_ARCHIVE: i32 = 2;
 /// `LoadPic`'s archive number for `mask.mpk`: `_system.scx` puts mask n in slot 100 + n.
 const MASK_ARCHIVE: i32 = 4;
+/// `LoadPic`'s archive number for `manual.mpk`, the help's pages. `Game.exe` 0x449AB0
+/// mounts the archives into objects 0x3A8 bytes apart from 0x2EE76D8, which the number
+/// picks: bg 0, chara 1, system 2, script 3, mask 4, voice 5, se 6, bgm 7, manual 12.
+const MANUAL_ARCHIVE: i32 = 12;
 /// Texture slots the game numbers, render targets (200 and up) and save thumbnails included.
 const SLOTS: usize = 320;
 /// Render targets are the size of the screen, but for [`THUMBNAIL_TARGET`].
@@ -68,11 +72,10 @@ impl Surfaces {
     pub fn assign(&mut self, surface: i32, archive: i32, file: i32) -> Option<TextureId> {
         let slot = self.slot_mut(surface)?;
         let old = texture_of(*slot);
-        // TEMP: archive 12 of `LoadPic` (the startup logos) (waits for: its numbering in
-        // `Game.exe`, asked to the VM worker).
         *slot = match (archive, u32::try_from(file)) {
             (SYSTEM_ARCHIVE, Ok(file)) => Slot::Assigned(Archive::SYSTEM, FileId(file)),
             (MASK_ARCHIVE, Ok(file)) => Slot::Assigned(Archive::MASK, FileId(file)),
+            (MANUAL_ARCHIVE, Ok(file)) => Slot::Assigned(Archive::MANUAL, FileId(file)),
             _ => {
                 tracing::warn!(surface, archive, file, "picture of an unknown archive");
                 Slot::Empty

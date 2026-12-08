@@ -12,6 +12,7 @@ use impacto_vm::{Native, NativeCall, NativeHost, Op, Vm};
 use sg0_menus::clearlist::ClearList;
 use sg0_menus::extras::ExtrasData;
 use sg0_menus::extras::album::seen_progress;
+use sg0_menus::help::{HelpMenu, PadNames};
 use sg0_menus::options::{Config, OptionsMenu};
 use sg0_menus::save::{SaveData, SaveKind, SaveMenu, SaveMode, SlotInfo, SlotStatus};
 use sg0_menus::script::{SW_SCREENCT, SW_SYSMENUCT, SW_SYSMENUSHOW, SW_TITLEMODE};
@@ -23,6 +24,12 @@ use sg0_menus::title::TitleMenu;
 use sg0_menus::{DrawList, GameRand, Language, MenuInput, ScriptVars, Surface};
 
 use crate::scene::{Display, HostRequest};
+
+/// The buttons the help's second page names. The app reads no pad yet, so it shows an
+/// XInput pad's pictures (the pad's flag, 0x3DE, starts at 1 in `Game.exe` 0x4CA3F0) with
+/// the game's default mapping: 0x490E80's bytes at 0x2EE5434, which the launcher's config
+/// may replace, put in the pad by 0x4CB120 and read by 0x451940 in the rows' order.
+const HELP_PAD: PadNames = PadNames::Xinput([3, 2, 0, 1, 7, 9, 10, 6, 4, 5, 11]);
 
 /// The title screen is up (`Game.exe` 0x4579E0 draws it rather than the system menu); our
 /// name.
@@ -50,6 +57,7 @@ pub struct Screens {
     save: SaveMenu,
     options: OptionsMenu,
     clear_list: ClearList,
+    help: HelpMenu,
     /// The settings while the options screen is open; written back to the VM after each
     /// step.
     config: Config,
@@ -82,6 +90,7 @@ impl Default for Screens {
             // The Steam build runs in English, which the French patch keeps (`launcher.exe
             // EN`): the screens that differ take the English layout.
             clear_list: ClearList::new(Language::English),
+            help: HelpMenu::default(),
             config: Config::default(),
             display: Display {
                 full_screen: false,
@@ -160,7 +169,8 @@ impl Screens {
             0 | 3 | 4 => self.save.draw(&vars, &saves, &Texts(vm), &mut self.menus),
             5 => self.options.draw(&vars, &self.config, &mut self.menus),
             7 => self.clear_list.draw(&vars, &Texts(vm), &mut self.menus),
-            // TEMP: the backlog (1), TIPS (2) and the extras (9 to 12) (waits for: each of
+            11 => self.help.draw(&vars, &HELP_PAD, &mut self.menus),
+            // TEMP: the backlog (1), TIPS (2) and the extras (9, 10, 12) (waits for: each of
             // those screens wired in, in turn)
             _ => {}
         }
@@ -204,6 +214,7 @@ impl NativeHost for Screens {
                 | Op::SaveMenu
                 | Op::Option
                 | Op::ClistInit
+                | Op::Help
         )
     }
 
@@ -220,6 +231,7 @@ impl NativeHost for Screens {
             options,
             config,
             display,
+            help,
             writes,
             locks,
             ..
@@ -310,8 +322,17 @@ impl NativeHost for Screens {
                 self.clear_list.init(seen_progress(&Unlocks(vm)), tips);
                 Native::Done
             }
-            // `Game.exe` 0x482DA0, 0x457B40, 0x485F10, 0x4858C0 and 0x485B80 do nothing
-            // for the other types.
+            // `Game.exe` 0x485A40.
+            (Op::Help, 0) => {
+                help.open(&mut vars);
+                Native::Done
+            }
+            (Op::Help, 1) => {
+                help.update(&mut vars, input);
+                Native::Done
+            }
+            // `Game.exe` 0x482DA0, 0x457B40, 0x485F10, 0x4858C0, 0x485B80 and 0x485A40 do
+            // nothing for the other types.
             _ => Native::Done,
         };
         if call.op == Op::Option {

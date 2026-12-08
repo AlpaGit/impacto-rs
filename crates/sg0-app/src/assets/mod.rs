@@ -42,6 +42,7 @@ impl Archive {
     pub const BG: Self = Self("bg");
     pub const BGM: Self = Self("bgm");
     pub const CHARA: Self = Self("chara");
+    pub const MANUAL: Self = Self("manual");
     pub const MASK: Self = Self("mask");
     pub const SCRIPT: Self = Self("script");
     pub const SE: Self = Self("se");
@@ -49,10 +50,11 @@ impl Archive {
     pub const VOICE: Self = Self("voice");
 
     /// Archives the engine knows; a source maps other names to nothing.
-    pub const KNOWN: [Self; 8] = [
+    pub const KNOWN: [Self; 9] = [
         Self::BG,
         Self::BGM,
         Self::CHARA,
+        Self::MANUAL,
         Self::MASK,
         Self::SCRIPT,
         Self::SE,
