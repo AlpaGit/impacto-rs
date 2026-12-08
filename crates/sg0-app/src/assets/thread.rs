@@ -14,6 +14,7 @@ type LanguageHook = Box<dyn Fn(Option<&str>) + Send>;
 enum Job {
     Request(Request),
     SetLanguage(Option<String>),
+    SetVoiceLanguage(Option<String>),
 }
 
 /// Sends requests to one or more worker threads, which hand each result to `deliver`
@@ -24,6 +25,8 @@ pub struct ThreadLoader {
     /// For multi-worker pools sharing one `Sync` source, updates the language synchronously
     /// before subsequent requests are queued; `None` for single-thread sources (sent via `Job`).
     on_language: Option<LanguageHook>,
+    /// Synchronously updates the active voice language on multi-worker `Sync` sources.
+    on_voice_language: Option<LanguageHook>,
     /// Recycled RGBA buffers shared with workers to avoid reallocating 8 MB full-screen images.
     recycled: Arc<Mutex<Vec<RgbaImage>>>,
     max_recycled: usize,
@@ -54,12 +57,14 @@ impl ThreadLoader {
                             deliver(pollster::block_on(load(&source, request, &mut buf, image)));
                         }
                         Job::SetLanguage(code) => source.set_language(code.as_deref()),
+                        Job::SetVoiceLanguage(code) => source.set_voice_language(code.as_deref()),
                     }
                 }
             })?;
         Ok(Self {
             jobs,
             on_language: None,
+            on_voice_language: None,
             recycled,
             max_recycled: MAX_RECYCLED_PER_WORKER,
         })
@@ -84,6 +89,7 @@ impl ThreadLoader {
         // the lock during I/O or decoding.
         let source = Arc::new(source);
         let source_lang = Arc::clone(&source);
+        let source_voice = Arc::clone(&source);
         let queue = Arc::new(Mutex::new(queue));
         let deliver = Arc::new(deliver);
         let recycled: Arc<Mutex<Vec<RgbaImage>>> = Arc::new(Mutex::new(Vec::new()));
@@ -114,6 +120,9 @@ impl ThreadLoader {
                                 )));
                             }
                             Job::SetLanguage(code) => source.set_language(code.as_deref()),
+                            Job::SetVoiceLanguage(code) => {
+                                source.set_voice_language(code.as_deref())
+                            }
                         }
                     }
                 })?;
@@ -122,6 +131,7 @@ impl ThreadLoader {
             jobs,
             // Box: erases `S` so ThreadLoader stays non-generic.
             on_language: Some(Box::new(move |code| source_lang.set_language(code))),
+            on_voice_language: Some(Box::new(move |code| source_voice.set_voice_language(code))),
             recycled,
             max_recycled: workers * MAX_RECYCLED_PER_WORKER,
         })
@@ -147,6 +157,14 @@ impl Loader for ThreadLoader {
         if let Some(on_language) = &self.on_language {
             on_language(code.as_deref());
         } else if self.jobs.send(Job::SetLanguage(code)).is_err() {
+            tracing::error!("the loading thread is gone");
+        }
+    }
+
+    fn set_voice_language(&mut self, code: Option<String>) {
+        if let Some(on_voice_language) = &self.on_voice_language {
+            on_voice_language(code.as_deref());
+        } else if self.jobs.send(Job::SetVoiceLanguage(code)).is_err() {
             tracing::error!("the loading thread is gone");
         }
     }

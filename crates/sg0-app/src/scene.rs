@@ -966,6 +966,8 @@ pub enum HostRequest {
     Display(Display),
     /// The player picked a different language in Options; persist this code in host settings.
     Language(String),
+    /// The player picked a different voice language in Options; persist this code in host settings.
+    VoiceLanguage(String),
 }
 
 /// Full screen or a window, and the window's size: the options' display settings.

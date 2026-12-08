@@ -11,9 +11,9 @@
 
 use std::fs::{self, File};
 use std::io::{self, BufReader, Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use flate2::Compression;
 use flate2::write::GzEncoder;
 use impacto_io::MpkArchive;
@@ -28,32 +28,50 @@ use crate::assets::pack::{
 /// the text/UI archives differ between translations, sharing 99.5% of the pack.
 const DEFAULT_OVERLAY_ARCHIVES: &[&str] = &["script", "system", "manual"];
 
-/// Language overlay target for `sg0-app pack --lang <code> [--label <name>]`.
-pub struct LangOverlay {
-    pub code: String,
-    pub label: Option<String>,
+/// Overlay target for `sg0-app pack --lang <code>` or `--voice-lang <code>` (with optional
+/// `--label <name>`). Mutually exclusive by construction.
+pub enum OverlayTarget {
+    Lang { code: String, label: Option<String> },
+    Voice { code: String, label: Option<String> },
 }
 
-/// Packs `archives` (names without `.mpk`; all the archives of `usrdir` if empty, or the
-/// existing subset of `script`/`system`/`manual` when `lang` is set) into `out`, keeping the
-/// other archives and language overlays already listed in its manifest.
+impl OverlayTarget {
+    fn code(&self) -> &str {
+        match self {
+            Self::Lang { code, .. } | Self::Voice { code, .. } => code,
+        }
+    }
+
+    fn label(&self) -> Option<&str> {
+        match self {
+            Self::Lang { label, .. } | Self::Voice { label, .. } => label.as_deref(),
+        }
+    }
+}
+
+/// Packs `archives` (names without `.mpk`; all the archives of `input` if empty, `script`/
+/// `system`/`manual` for `--lang`, or `voice` for `--voice-lang`) into `out`, keeping the
+/// other archives and language/voice overlays already listed in its manifest.
+///
+/// `input` may be a `USRDIR` folder or a single `.mpk` file (useful for packing a standalone
+/// `voice.mpk` / `voice_vf_full.mpk` directly as a `--voice-lang` overlay or base archive).
 ///
 /// # Errors
 /// An archive is missing or invalid, a language code/label is malformed, or the pack cannot
 /// be written.
 pub fn write(
-    usrdir: &Path,
+    input: &Path,
     out: &Path,
     archives: &[String],
-    lang: Option<&LangOverlay>,
+    overlay: Option<&OverlayTarget>,
 ) -> Result<()> {
-    if let Some(overlay) = lang {
+    if let Some(target) = overlay {
         ensure!(
-            is_plain_name(&overlay.code),
+            is_plain_name(target.code()),
             "language code {:?} is not a plain lowercase name",
-            overlay.code
+            target.code()
         );
-        if let Some(label) = &overlay.label {
+        if let Some(label) = target.label() {
             let trimmed = label.trim();
             ensure!(
                 !trimmed.is_empty() && !trimmed.contains(['\t', '\r', '\n']),
@@ -61,13 +79,7 @@ pub fn write(
             );
         }
     }
-    let names = if !archives.is_empty() {
-        archives.to_vec()
-    } else if lang.is_some() {
-        overlay_archives(usrdir)?
-    } else {
-        all_archives(usrdir)?
-    };
+    let sources = resolve_sources(input, archives, overlay)?;
     fs::create_dir_all(out).with_context(|| format!("cannot create {}", out.display()))?;
     let manifest_path = out.join(MANIFEST);
     let mut manifest = match fs::read_to_string(&manifest_path) {
@@ -81,58 +93,35 @@ pub fn write(
     // The largest entry's bytes and its compressed copy, reused for every entry.
     let mut buf = Vec::new();
     let mut gz = Vec::new();
-    let mut packed = Vec::with_capacity(names.len());
-    for name in &names {
-        let index = pack_archive(usrdir, out, name, &mut buf, &mut gz)?;
+    let mut packed = Vec::with_capacity(sources.len());
+    for (name, mpk_path) in &sources {
+        let index = pack_archive(mpk_path, out, name, &mut buf, &mut gz)?;
         packed.push(ArchiveIndex {
             archive: name.clone(),
             index,
         });
     }
-    if let Some(overlay) = lang {
-        let entry = match manifest
-            .languages
-            .iter_mut()
-            .find(|l| l.code == overlay.code)
-        {
-            Some(existing) => {
-                if let Some(label) = &overlay.label {
-                    existing.label = label.trim().to_owned();
-                }
-                existing
-            }
-            None => {
-                manifest.languages.push(LanguageOverlay {
-                    code: overlay.code.clone(),
-                    label: overlay
-                        .label
-                        .as_deref()
-                        .map(|s| s.trim().to_owned())
-                        .unwrap_or_else(|| default_language_label(&overlay.code)),
-                    overrides: Vec::new(),
-                });
-                // INVARIANT: just pushed above.
-                manifest.languages.last_mut().expect("overlay just pushed")
-            }
-        };
-        for item in packed {
-            entry.overrides.retain(|a| a.archive != item.archive);
-            entry.overrides.push(item);
+    match overlay {
+        Some(OverlayTarget::Lang { code, label }) => {
+            upsert_overlay(&mut manifest.languages, code, label.as_deref(), packed);
         }
-        entry
-            .overrides
-            .sort_unstable_by(|a, b| a.archive.cmp(&b.archive));
-        manifest
-            .languages
-            .sort_unstable_by(|a, b| a.code.cmp(&b.code));
-    } else {
-        for item in packed {
-            manifest.archives.retain(|a| a.archive != item.archive);
-            manifest.archives.push(item);
+        Some(OverlayTarget::Voice { code, label }) => {
+            upsert_overlay(
+                &mut manifest.voice_languages,
+                code,
+                label.as_deref(),
+                packed,
+            );
         }
-        manifest
-            .archives
-            .sort_unstable_by(|a, b| a.archive.cmp(&b.archive));
+        None => {
+            for item in packed {
+                manifest.archives.retain(|a| a.archive != item.archive);
+                manifest.archives.push(item);
+            }
+            manifest
+                .archives
+                .sort_unstable_by(|a, b| a.archive.cmp(&b.archive));
+        }
     }
     // Written last: until then the pack still serves its previous, complete state.
     write_atomic(&manifest_path, format_manifest(&manifest).as_bytes())?;
@@ -140,9 +129,94 @@ pub fn write(
         pack = %out.display(),
         archives = manifest.archives.len(),
         languages = manifest.languages.len(),
+        voice_languages = manifest.voice_languages.len(),
         "pack written"
     );
     Ok(())
+}
+
+fn upsert_overlay(
+    overlays: &mut Vec<LanguageOverlay>,
+    code: &str,
+    label: Option<&str>,
+    packed: Vec<ArchiveIndex>,
+) {
+    let entry = match overlays.iter_mut().find(|l| l.code == code) {
+        Some(existing) => {
+            if let Some(label) = label {
+                existing.label = label.trim().to_owned();
+            }
+            existing
+        }
+        None => {
+            overlays.push(LanguageOverlay {
+                code: code.to_owned(),
+                label: label
+                    .map(|s| s.trim().to_owned())
+                    .unwrap_or_else(|| default_language_label(code)),
+                overrides: Vec::new(),
+            });
+            // INVARIANT: just pushed above.
+            overlays.last_mut().expect("overlay just pushed")
+        }
+    };
+    for item in packed {
+        entry.overrides.retain(|a| a.archive != item.archive);
+        entry.overrides.push(item);
+    }
+    entry
+        .overrides
+        .sort_unstable_by(|a, b| a.archive.cmp(&b.archive));
+    overlays.sort_unstable_by(|a, b| a.code.cmp(&b.code));
+}
+
+/// Resolves `(archive_name, mpk_path)` pairs from either a single `.mpk` file or a `USRDIR`
+/// directory.
+fn resolve_sources(
+    input: &Path,
+    archives: &[String],
+    overlay: Option<&OverlayTarget>,
+) -> Result<Vec<(String, PathBuf)>> {
+    if input.is_file() {
+        let name = match (overlay, archives) {
+            (Some(OverlayTarget::Voice { .. }), []) => "voice".to_owned(),
+            (_, [single]) => single.to_ascii_lowercase(),
+            (_, []) => input
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .map(str::to_ascii_lowercase)
+                .with_context(|| format!("cannot infer archive name from {}", input.display()))?,
+            _ => bail!(
+                "single file {} can only pack one archive, got {} names",
+                input.display(),
+                archives.len()
+            ),
+        };
+        return Ok(vec![(name, input.to_path_buf())]);
+    }
+    let names = if !archives.is_empty() {
+        archives.iter().map(|a| a.to_ascii_lowercase()).collect()
+    } else {
+        match overlay {
+            Some(OverlayTarget::Voice { .. }) => {
+                ensure!(
+                    input.join("voice.mpk").is_file(),
+                    "no voice.mpk in {}",
+                    input.display()
+                );
+                vec!["voice".to_owned()]
+            }
+            Some(OverlayTarget::Lang { .. }) => overlay_archives(input)?,
+            None => all_archives(input)?,
+        }
+    };
+    Ok(names
+        .into_iter()
+        .map(|name| {
+            let path = input.join(format!("{name}.mpk"));
+            (name, path)
+        })
+        .collect())
 }
 
 /// Default archives to pack for `--lang`: whichever of `script`, `system`, `manual` exist as
@@ -184,7 +258,7 @@ fn all_archives(usrdir: &Path) -> Result<Vec<String>> {
 
 /// Writes the entries and the index of one archive; returns the index path for the manifest.
 fn pack_archive(
-    usrdir: &Path,
+    path: &Path,
     out: &Path,
     name: &str,
     buf: &mut Vec<u8>,
@@ -194,8 +268,7 @@ fn pack_archive(
         is_plain_name(name),
         "archive name {name:?} is not a plain lowercase name"
     );
-    let path = usrdir.join(format!("{name}.mpk"));
-    let file = File::open(&path).with_context(|| format!("cannot open {}", path.display()))?;
+    let file = File::open(path).with_context(|| format!("cannot open {}", path.display()))?;
     let mut mpk = MpkArchive::open(BufReader::new(file))
         .with_context(|| format!("invalid archive {}", path.display()))?;
     let dir = out.join(name);
@@ -327,5 +400,85 @@ mod tests {
         assert_eq!(extension("README"), "bin");
         assert_eq!(extension("a.b/c"), "bin");
         assert_eq!(extension("x.verylongext"), "bin");
+    }
+
+    fn write_test_mpk(path: &Path, entries: &[(u32, &str, &[u8])]) {
+        let count = entries.len() as u32;
+        let mut data = vec![0u8; 0x40 + entries.len() * 0x100];
+        data[0..4].copy_from_slice(b"MPK\0");
+        data[4..6].copy_from_slice(&0u16.to_le_bytes()); // minor = 0
+        data[6..8].copy_from_slice(&2u16.to_le_bytes()); // major = 2
+        data[8..12].copy_from_slice(&count.to_le_bytes());
+        for (i, &(id, name, payload)) in entries.iter().enumerate() {
+            let offset = data.len() as u64;
+            let len = payload.len() as u64;
+            data.extend_from_slice(payload);
+            let toc = 0x40 + i * 0x100;
+            data[toc..toc + 4].copy_from_slice(&0u32.to_le_bytes()); // uncompressed
+            data[toc + 4..toc + 8].copy_from_slice(&id.to_le_bytes());
+            data[toc + 8..toc + 16].copy_from_slice(&offset.to_le_bytes());
+            data[toc + 16..toc + 24].copy_from_slice(&len.to_le_bytes());
+            data[toc + 24..toc + 32].copy_from_slice(&len.to_le_bytes());
+            let name_bytes = name.as_bytes();
+            data[toc + 0x20..toc + 0x20 + name_bytes.len()].copy_from_slice(name_bytes);
+        }
+        fs::write(path, data).unwrap();
+    }
+
+    #[test]
+    fn packs_standalone_voice_mpks_and_deduplicates_identical_entries() {
+        let root = std::env::temp_dir().join(format!("sg0-pack-voice-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let out = root.join("pack");
+        fs::create_dir_all(&root).unwrap();
+
+        let jp_mpk = root.join("voice_jp.mpk");
+        let fr_mpk = root.join("voice_vf_full.mpk");
+        write_test_mpk(
+            &jp_mpk,
+            &[
+                (0, "00000.ogg", b"shared-ogg"),
+                (1, "00001.ogg", b"jp-line"),
+            ],
+        );
+        write_test_mpk(
+            &fr_mpk,
+            &[
+                (0, "00000.ogg", b"shared-ogg"),
+                (1, "00001.ogg", b"fr-line"),
+            ],
+        );
+
+        let jp = OverlayTarget::Voice {
+            code: "jp".into(),
+            label: Some("JAPONAIS".into()),
+        };
+        let fr = OverlayTarget::Voice {
+            code: "fr".into(),
+            label: Some("FRANCAIS".into()),
+        };
+        write(&jp_mpk, &out, &[], Some(&jp)).unwrap();
+        write(&fr_mpk, &out, &[], Some(&fr)).unwrap();
+        // Update base `voice` archive directly from the FR MPK file.
+        write(&fr_mpk, &out, &["voice".into()], None).unwrap();
+
+        let manifest = parse_manifest(&fs::read_to_string(out.join(MANIFEST)).unwrap()).unwrap();
+        let voices = manifest.voice_language_infos();
+        assert_eq!(voices.len(), 2);
+        // Base `voice` matches FR, so FR comes first.
+        assert_eq!(voices[0].code, "fr");
+        assert_eq!(voices[0].label, "FRANCAIS");
+        assert_eq!(voices[1].code, "jp");
+        assert_eq!(voices[1].label, "JAPONAIS");
+
+        // Shared entry (id 0) was written once; 2 distinct entries for id 1 -> 3 .ogg files total.
+        let ogg_count = fs::read_dir(out.join("voice"))
+            .unwrap()
+            .flatten()
+            .filter(|e| e.path().extension().is_some_and(|ext| ext == "ogg"))
+            .count();
+        assert_eq!(ogg_count, 3);
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

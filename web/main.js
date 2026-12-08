@@ -2,12 +2,14 @@
 // worker, and forwards input and size changes. Nothing heavy runs here.
 //
 // Parameters of the page address:
-//   ?pack=<url>  base address of the web pack (default: ./pack/ on this server)
-//   ?lang=<code> language overlay code (default: saved choice or pack default)
-//   ?folder      read a USRDIR folder picked on this computer instead
-//   ?webgl       skip WebGPU
+//   ?pack=<url>   base address of the web pack (default: ./pack/ on this server)
+//   ?lang=<code>  language overlay code (default: saved choice or pack default)
+//   ?voice=<code> voice language overlay code (default: saved choice or pack default)
+//   ?folder       read a USRDIR folder picked on this computer instead
+//   ?webgl        skip WebGPU
 
 const LANG_KEY = 'sg0-lang';
+const VOICE_KEY = 'sg0-voice';
 const params = new URLSearchParams(location.search);
 const canvas = document.getElementById('screen');
 const picker = document.getElementById('usrdir');
@@ -26,6 +28,16 @@ function preferredLanguage() {
   }
 }
 
+function preferredVoiceLanguage() {
+  const fromUrl = params.get('voice')?.trim().toLowerCase();
+  if (fromUrl) return fromUrl;
+  try {
+    return localStorage.getItem(VOICE_KEY) || undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 function pixelSize() {
   const box = canvas.getBoundingClientRect();
   return {
@@ -37,7 +49,8 @@ function pixelSize() {
 function start(source) {
   const offscreen = canvas.transferControlToOffscreen();
   const lang = preferredLanguage();
-  worker.postMessage({ type: 'start', canvas: offscreen, webgl, lang, ...source, ...pixelSize() }, [offscreen]);
+  const voice = preferredVoiceLanguage();
+  worker.postMessage({ type: 'start', canvas: offscreen, webgl, lang, voice, ...source, ...pixelSize() }, [offscreen]);
   started = true;
   // Until the engine is up; then it draws the loading progress itself.
   status.textContent = 'Chargement…';
@@ -357,6 +370,9 @@ worker.addEventListener('message', ({ data }) => {
     } else if (data.request.startsWith('lang:')) {
       const code = data.request.slice('lang:'.length);
       try { localStorage.setItem(LANG_KEY, code); } catch {}
+    } else if (data.request.startsWith('voice:')) {
+      const code = data.request.slice('voice:'.length);
+      try { localStorage.setItem(VOICE_KEY, code); } catch {}
     } else if (data.request.startsWith('fullscreen')) {
       const on = data.request === 'fullscreen' ? !document.fullscreenElement
         : data.request === 'fullscreen-on';

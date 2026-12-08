@@ -102,6 +102,17 @@ pub trait Source {
         let _ = code;
     }
 
+    /// Voice languages offered by this source; empty when there are no voice overlays.
+    fn voice_languages(&self) -> impl Future<Output = Result<Vec<LanguageInfo>>> {
+        async { Ok(Vec::new()) }
+    }
+
+    /// Selects the active voice language overlay (`None` for the base `voice` archive) and
+    /// clears cached `Archive::VOICE` indexes/handles.
+    fn set_voice_language(&self, code: Option<&str>) {
+        let _ = code;
+    }
+
     /// The entries of `archive`, sorted by id.
     fn index(&self, archive: Archive) -> impl Future<Output = Result<Vec<EntryInfo>>>;
 
@@ -122,6 +133,14 @@ impl<S: Source> Source for std::sync::Arc<S> {
 
     fn set_language(&self, code: Option<&str>) {
         (**self).set_language(code);
+    }
+
+    fn voice_languages(&self) -> impl Future<Output = Result<Vec<LanguageInfo>>> {
+        (**self).voice_languages()
+    }
+
+    fn set_voice_language(&self, code: Option<&str>) {
+        (**self).set_voice_language(code);
     }
 
     fn index(&self, archive: Archive) -> impl Future<Output = Result<Vec<EntryInfo>>> {
@@ -146,6 +165,8 @@ pub type Rect = [u32; 4];
 pub enum Request {
     /// Available language overlays of the source.
     Languages,
+    /// Available voice language overlays of the source.
+    VoiceLanguages,
     Index(Archive),
     /// An entry as it is (scripts).
     Bytes(Archive, FileId),
@@ -168,6 +189,7 @@ pub enum Request {
 #[derive(Debug)]
 pub enum Asset {
     Languages(Vec<LanguageInfo>),
+    VoiceLanguages(Vec<LanguageInfo>),
     Index(Vec<EntryInfo>),
     Bytes(Vec<u8>),
     Image(Image),
@@ -235,6 +257,11 @@ pub trait Loader {
         let _ = code;
     }
 
+    /// Switches the source's active voice language overlay for subsequent requests.
+    fn set_voice_language(&mut self, code: Option<String>) {
+        let _ = code;
+    }
+
     /// Gives back an image the engine is done with, so its buffer is reused.
     fn recycle(&mut self, image: RgbaImage);
 }
@@ -257,6 +284,10 @@ pub async fn load<S: Source>(
     let (archive, id, decode) = match request {
         Request::Languages => {
             let result = source.languages().await.map(Asset::Languages);
+            return Loaded { request, result };
+        }
+        Request::VoiceLanguages => {
+            let result = source.voice_languages().await.map(Asset::VoiceLanguages);
             return Loaded { request, result };
         }
         Request::Index(archive) => {

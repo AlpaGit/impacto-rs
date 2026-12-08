@@ -177,15 +177,17 @@ impl DataSource {
     }
 }
 
-/// File inside the saves folder storing the player's chosen language overlay code.
+/// Files inside the saves folder storing the player's chosen language and voice overlay codes.
 const LANGUAGE_FILE: &str = "language.txt";
+const VOICE_LANGUAGE_FILE: &str = "voice_language.txt";
 
 /// Runs the app on `source` until its window closes, keeping the save data in `saves`. `hint`
 /// is shown if the game files are missing; `seed` drives the scripts' random numbers;
-/// `language` overrides the saved language preference when given.
+/// `language` and `voice_language` override the saved preferences when given.
 ///
 /// # Errors
 /// The event loop fails, the source cannot be set up, or the GPU cannot be set up.
+#[allow(clippy::too_many_arguments)]
 pub fn run(
     event_loop: EventLoop<Loaded>,
     source: DataSource,
@@ -193,6 +195,7 @@ pub fn run(
     hint: String,
     seed: u32,
     language: Option<String>,
+    voice_language: Option<String>,
 ) -> Result<()> {
     event_loop.set_control_flow(ControlFlow::Wait);
     let proxy = event_loop.create_proxy();
@@ -242,6 +245,7 @@ pub fn run(
             sound,
             saves,
             language,
+            voice_language,
         }),
         window: None,
         clock: None,
@@ -262,6 +266,7 @@ struct Pending {
     sound: Option<sg0_audio::Controller>,
     saves: PathBuf,
     language: Option<String>,
+    voice_language: Option<String>,
 }
 
 struct Shell {
@@ -322,7 +327,12 @@ impl Shell {
                     render::pick_surface_format(&surface.get_capabilities(&adapter).formats)
                         .context("the GPU cannot draw to this window")?;
                 let p = self.pending.take().context("the app was started twice")?;
-                let language = p.language.or_else(|| read_language(&p.saves));
+                let language = p
+                    .language
+                    .or_else(|| read_preference(&p.saves, LANGUAGE_FILE));
+                let voice_language = p
+                    .voice_language
+                    .or_else(|| read_preference(&p.saves, VOICE_LANGUAGE_FILE));
                 let store = Box::new(DirStore::new(p.saves));
                 let mut app = App::new(
                     device,
@@ -334,6 +344,7 @@ impl Shell {
                     p.sound,
                     Some(store),
                     language,
+                    voice_language,
                 );
                 if self.movie_catalog.is_some() || self.movie_catalog_rx.is_some() {
                     app.set_movie_player(true);
@@ -537,26 +548,33 @@ impl Shell {
             }
             // Android is always full screen, in the device's size.
             let windowed = !cfg!(target_os = "android");
-            match app.take_request() {
-                Some(HostRequest::Exit) => event_loop.exit(),
-                Some(HostRequest::ToggleFullScreen) if windowed => {
-                    let full = window
-                        .fullscreen()
-                        .is_none()
-                        .then_some(Fullscreen::Borderless(None));
-                    window.set_fullscreen(full);
-                }
-                Some(HostRequest::Display(display)) if windowed => {
-                    let full = display.full_screen.then_some(Fullscreen::Borderless(None));
-                    window.set_fullscreen(full);
-                    if !display.full_screen {
-                        let (width, height) = window_size(display.resolution);
-                        let _ =
-                            window.request_inner_size(winit::dpi::LogicalSize::new(width, height));
+            while let Some(request) = app.take_request() {
+                match request {
+                    HostRequest::Exit => event_loop.exit(),
+                    HostRequest::ToggleFullScreen if windowed => {
+                        let full = window
+                            .fullscreen()
+                            .is_none()
+                            .then_some(Fullscreen::Borderless(None));
+                        window.set_fullscreen(full);
                     }
+                    HostRequest::Display(display) if windowed => {
+                        let full = display.full_screen.then_some(Fullscreen::Borderless(None));
+                        window.set_fullscreen(full);
+                        if !display.full_screen {
+                            let (width, height) = window_size(display.resolution);
+                            let _ = window
+                                .request_inner_size(winit::dpi::LogicalSize::new(width, height));
+                        }
+                    }
+                    HostRequest::Language(code) => {
+                        write_preference(&self.saves, LANGUAGE_FILE, &code);
+                    }
+                    HostRequest::VoiceLanguage(code) => {
+                        write_preference(&self.saves, VOICE_LANGUAGE_FILE, &code);
+                    }
+                    _ => {}
                 }
-                Some(HostRequest::Language(code)) => write_language(&self.saves, &code),
-                _ => {}
             }
             app.set_display(Display {
                 full_screen: !windowed || window.fullscreen().is_some(),
@@ -637,8 +655,8 @@ fn start_native_movie(
     }
 }
 
-fn read_language(saves: &Path) -> Option<String> {
-    let text = std::fs::read_to_string(saves.join(LANGUAGE_FILE)).ok()?;
+fn read_preference(saves: &Path, filename: &str) -> Option<String> {
+    let text = std::fs::read_to_string(saves.join(filename)).ok()?;
     let code = text.lines().next()?.trim();
     if code.is_empty() {
         None
@@ -647,11 +665,11 @@ fn read_language(saves: &Path) -> Option<String> {
     }
 }
 
-fn write_language(saves: &Path, code: &str) {
+fn write_preference(saves: &Path, filename: &str, code: &str) {
     if let Err(error) = std::fs::create_dir_all(saves)
-        .and_then(|()| std::fs::write(saves.join(LANGUAGE_FILE), format!("{code}\n")))
+        .and_then(|()| std::fs::write(saves.join(filename), format!("{code}\n")))
     {
-        tracing::warn!(%error, "cannot save language preference");
+        tracing::warn!(%error, filename, "cannot save preference");
     }
 }
 

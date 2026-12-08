@@ -57,6 +57,37 @@ Sur PC et Android avec un `USRDIR` local, on obtient le même sélecteur en pla�
 dossiers `USRDIR/lang/<code>/` contenant uniquement les `.mpk` de la langue (`script.mpk`,
 `system.mpk` et éventuellement `manual.mpk`, plus un fichier `label.txt` facultatif).
 
+### Pistes de voix multi-langues (`--voice-lang`)
+
+De manière indépendante de la langue du texte, plusieurs pistes vocales (par exemple VO japonaise
+et doublage français) peuvent coexister dans le même paquet :
+
+```sh
+sg0-app pack --voice-lang jp --label JAPONAIS <voice-jp.mpk> <dossier-du-paquet>
+sg0-app pack --voice-lang fr --label FRANCAIS <voice-fr.mpk> <dossier-du-paquet>
+# Pour définir une piste comme voix par défaut du paquet de base :
+sg0-app pack <voice-fr.mpk> <dossier-du-paquet> voice
+```
+
+`--voice-lang <code>` (incompatible avec `--lang`) accepte soit un dossier `USRDIR` contenant
+`voice.mpk`, soit directement le chemin d'un fichier `.mpk`. Les fichiers `.ogg` sont stockés et
+dédupliqués par empreinte XXH3-128 dans `voice/`, et le manifeste ajoute :
+
+```text
+voice.fr FRANCAIS
+voice.fr.voice voice/index-cccc...txt
+voice.jp JAPONAIS
+voice.jp.voice voice/index-dddd...txt
+```
+
+Dès que deux pistes vocales ou plus sont présentes, la page 0 des Options affiche la ligne
+`VOIX / VOICE` sous `LANGUE / LANGUAGE` ; changer de voix coupe immédiatement les répliques en
+cours sans interrompre la musique ni recharger les scripts, et mémorise le choix (`sg0-voice`
+dans `localStorage` ou `?voice=<code>` sur le web, `voice_language.txt` ou `--voice-lang <code>`
+sur PC et Android). La piste dont l'index correspond à l'archive `voice` de base est sélectionnée
+par défaut. En local sans paquet web, placez les archives sous `USRDIR/voice_lang/<code>/voice.mpk`
+(avec `label.txt` facultatif).
+
 ## Format (version 1)
 
 ```text
@@ -92,7 +123,8 @@ L'icône de la page vient du `Game.exe` de l'utilisateur, jamais de ce dépôt :
 ### `manifest.txt`
 
 Texte UTF-8, une ligne par archive (triées par nom), suivie des éventuelles surcouches de
-langues (`lang.<code> <libellé>` et `lang.<code>.<archive> <archive/index-<hash>.txt>`) :
+langues (`lang.<code> <libellé>` et `lang.<code>.<archive> <archive/index-<hash>.txt>`) et de
+voix (`voice.<code> <libellé>` et `voice.<code>.<archive> <archive/index-<hash>.txt>`) :
 
 ```text
 sg0-pack 1

@@ -19,10 +19,11 @@ use crate::render;
 use crate::storage::SaveStore;
 
 const USAGE: &str = "usage:
-  sg0-app <USRDIR|PACK-URL> [--lang <CODE>] [--capture <out.png> [--size <W>x<H>] [--next <N>]
-                            [--frames <F>] [--keys [+]<FRAME>:<CODE>,...] [--pointer <X>,<Y>]
+  sg0-app <USRDIR|PACK-URL> [--lang <CODE>] [--voice-lang <CODE>] [--capture <out.png>
+                            [--size <W>x<H>] [--next <N>] [--frames <F>]
+                            [--keys [+]<FRAME>:<CODE>,...] [--pointer <X>,<Y>]
                             [--flags <N>,...] [--saves <DIR>] [--wav <out.wav>]]
-  sg0-app pack [--lang <CODE> [--label <NAME>]] <USRDIR> <OUT-DIR> [ARCHIVE...]";
+  sg0-app pack [--lang <CODE> | --voice-lang <CODE>] [--label <NAME>] <USRDIR|FILE.mpk> <OUT-DIR> [ARCHIVE...]";
 
 /// Ten minutes of game time.
 const MAX_CAPTURE_FRAMES: u32 = 60 * 60 * 10;
@@ -71,7 +72,8 @@ pub fn main() -> Result<()> {
     if args.peek().is_some_and(|a| a == "pack") {
         args.next();
         let mut lang_code: Option<String> = None;
-        let mut lang_label: Option<String> = None;
+        let mut voice_lang_code: Option<String> = None;
+        let mut label: Option<String> = None;
         let mut positional = Vec::new();
         while let Some(arg) = args.next() {
             match arg.to_str() {
@@ -83,31 +85,43 @@ pub fn main() -> Result<()> {
                         .map_err(|_| anyhow::anyhow!(USAGE))?;
                     lang_code = Some(code.to_ascii_lowercase());
                 }
-                Some("--label") => {
-                    let label = args
+                Some("--voice-lang") => {
+                    let code = args
                         .next()
                         .context(USAGE)?
                         .into_string()
                         .map_err(|_| anyhow::anyhow!(USAGE))?;
-                    lang_label = Some(label);
+                    voice_lang_code = Some(code.to_ascii_lowercase());
+                }
+                Some("--label") => {
+                    let value = args
+                        .next()
+                        .context(USAGE)?
+                        .into_string()
+                        .map_err(|_| anyhow::anyhow!(USAGE))?;
+                    label = Some(value);
                 }
                 _ => positional.push(arg),
             }
         }
-        if lang_label.is_some() && lang_code.is_none() {
-            bail!(USAGE);
-        }
+        let overlay = match (lang_code, voice_lang_code) {
+            (Some(_), Some(_)) => bail!("--lang and --voice-lang cannot be combined\n\n{USAGE}"),
+            (Some(code), None) => Some(pack::OverlayTarget::Lang { code, label }),
+            (None, Some(code)) => Some(pack::OverlayTarget::Voice { code, label }),
+            (None, None) => {
+                if label.is_some() {
+                    bail!(USAGE);
+                }
+                None
+            }
+        };
         let mut pos = positional.into_iter();
-        let usrdir = PathBuf::from(pos.next().context(USAGE)?);
+        let input = PathBuf::from(pos.next().context(USAGE)?);
         let out = PathBuf::from(pos.next().context(USAGE)?);
         let archives = pos
             .map(|a| a.into_string().map_err(|_| anyhow::anyhow!(USAGE)))
             .collect::<Result<Vec<_>>>()?;
-        let overlay = lang_code.map(|code| pack::LangOverlay {
-            code,
-            label: lang_label,
-        });
-        return pack::write(&usrdir, &out, &archives, overlay.as_ref());
+        return pack::write(&input, &out, &archives, overlay.as_ref());
     }
     let target = args.next().context(USAGE)?;
     let (source, hint) = match target.to_str() {
@@ -135,12 +149,17 @@ pub fn main() -> Result<()> {
     };
     let mut capture: Option<Capture> = None;
     let mut language: Option<String> = None;
+    let mut voice_language: Option<String> = None;
     while let Some(flag) = args.next() {
         let mut value = || args.next().context(USAGE);
         match flag.to_str() {
             Some("--lang") => {
                 let code = value()?.into_string().map_err(|_| anyhow::anyhow!(USAGE))?;
                 language = Some(code.to_ascii_lowercase());
+            }
+            Some("--voice-lang") => {
+                let code = value()?.into_string().map_err(|_| anyhow::anyhow!(USAGE))?;
+                voice_language = Some(code.to_ascii_lowercase());
             }
             Some("--capture") => {
                 capture = Some(Capture {
@@ -211,7 +230,7 @@ pub fn main() -> Result<()> {
         }
     }
     match capture {
-        Some(capture) => self::capture(source, hint, &capture, language),
+        Some(capture) => self::capture(source, hint, &capture, language, voice_language),
         None => {
             // Any varying number will do: the scripts' dice.
             let seed = std::time::SystemTime::now()
@@ -226,6 +245,7 @@ pub fn main() -> Result<()> {
                 hint,
                 seed,
                 language,
+                voice_language,
             )
         }
     }
@@ -286,6 +306,7 @@ fn capture(
     hint: String,
     capture: &Capture,
     language: Option<String>,
+    voice_language: Option<String>,
 ) -> Result<()> {
     let instance =
         wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
@@ -314,7 +335,16 @@ fn capture(
         .clone()
         .map(|dir| Box::new(DirStore::new(dir)) as Box<dyn SaveStore>);
     let mut app = App::new(
-        device, queue, format, loader, hint, 0, sound, store, language,
+        device,
+        queue,
+        format,
+        loader,
+        hint,
+        0,
+        sound,
+        store,
+        language,
+        voice_language,
     );
     let mut lines = capture.next;
     let mut frames = 0u32;

@@ -1,5 +1,5 @@
 //! The `.mpk` files of a local `USRDIR` (PC and Android), with optional language overlay
-//! folders under `USRDIR/lang/<code>/`.
+//! folders under `USRDIR/lang/<code>/` and voice overlay folders under `USRDIR/voice_lang/<code>/`.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -25,6 +25,9 @@ pub struct FileSource {
     usrdir: PathBuf,
     /// Active overlay subfolder under `usrdir/lang/`, or `None` / `"default"` for base `.mpk`s.
     language: RefCell<Option<String>>,
+    /// Active voice overlay subfolder under `usrdir/voice_lang/`, or `None` / `"default"` for
+    /// base `voice.mpk`.
+    voice_language: RefCell<Option<String>>,
     // A RefCell: the trait reads through `&self`, and only the loader thread touches it.
     archives: RefCell<HashMap<Archive, Mpk>>,
 }
@@ -34,12 +37,22 @@ impl FileSource {
         Self {
             usrdir,
             language: RefCell::new(None),
+            voice_language: RefCell::new(None),
             archives: RefCell::new(HashMap::new()),
         }
     }
 
     fn archive_path(&self, archive: Archive) -> PathBuf {
         let filename = format!("{}.mpk", archive.0);
+        if archive == Archive::VOICE
+            && let Some(code) = self.voice_language.borrow().as_deref()
+            && code != BASE_CODE
+        {
+            let overlay = self.usrdir.join("voice_lang").join(code).join(&filename);
+            if overlay.is_file() {
+                return overlay;
+            }
+        }
         if let Some(code) = self.language.borrow().as_deref()
             && code != BASE_CODE
         {
@@ -76,8 +89,26 @@ impl FileSource {
 /// Lists language overlay directories under `usrdir/lang/`. Each valid overlay is a subfolder
 /// with a plain lowercase name containing at least one `.mpk` file (plus an optional `label.txt`).
 fn scan_local_languages(usrdir: &Path) -> Vec<LanguageInfo> {
-    let lang_dir = usrdir.join("lang");
-    let Ok(entries) = fs::read_dir(&lang_dir) else {
+    scan_overlay_dir(&usrdir.join("lang"), has_mpk, true)
+}
+
+/// Lists voice overlay directories under `usrdir/voice_lang/`. Each valid overlay is a subfolder
+/// with a plain lowercase name containing `voice.mpk` (plus an optional `label.txt`).
+fn scan_local_voice_languages(usrdir: &Path) -> Vec<LanguageInfo> {
+    let has_base_voice = usrdir.join("voice.mpk").is_file();
+    scan_overlay_dir(
+        &usrdir.join("voice_lang"),
+        |dir| dir.join("voice.mpk").is_file(),
+        has_base_voice,
+    )
+}
+
+fn scan_overlay_dir(
+    overlay_dir: &Path,
+    valid_dir: impl Fn(&Path) -> bool,
+    has_base: bool,
+) -> Vec<LanguageInfo> {
+    let Ok(entries) = fs::read_dir(overlay_dir) else {
         return Vec::new();
     };
     let mut overlays = Vec::new();
@@ -89,7 +120,7 @@ fn scan_local_languages(usrdir: &Path) -> Vec<LanguageInfo> {
         let Some(name) = entry.file_name().to_str().map(str::to_ascii_lowercase) else {
             continue;
         };
-        if !is_plain_name(&name) || name == BASE_CODE || !has_mpk(&path) {
+        if !is_plain_name(&name) || name == BASE_CODE || !valid_dir(&path) {
             continue;
         }
         let label =
@@ -100,10 +131,10 @@ fn scan_local_languages(usrdir: &Path) -> Vec<LanguageInfo> {
         return overlays;
     }
     overlays.sort_unstable_by(|a, b| a.code.cmp(&b.code));
-    // When there is a single overlay folder (or an explicit `lang/base.txt`), include the base
-    // USRDIR so the user can switch between the installed base files and the overlay.
-    let base_label = read_label(&lang_dir.join("base.txt"));
-    if overlays.len() == 1 || base_label.is_some() {
+    // When there is a single overlay folder (or an explicit `base.txt`) and the base file
+    // exists, include the base USRDIR so the user can switch back to the installed base files.
+    let base_label = read_label(&overlay_dir.join("base.txt"));
+    if has_base && (overlays.len() == 1 || base_label.is_some()) {
         overlays.insert(
             0,
             LanguageInfo {
@@ -146,6 +177,17 @@ impl Source for FileSource {
         // Owned: persists on the loader thread across archive reads.
         *self.language.borrow_mut() = code.map(str::to_owned);
         self.archives.borrow_mut().clear();
+    }
+
+    async fn voice_languages(&self) -> Result<Vec<LanguageInfo>> {
+        Ok(scan_local_voice_languages(&self.usrdir))
+    }
+
+    fn set_voice_language(&self, code: Option<&str>) {
+        // Owned: persists on the loader thread across archive reads.
+        *self.voice_language.borrow_mut() = code.map(str::to_owned);
+        // Only the voice archive changes; keep every other open MPK handle intact.
+        self.archives.borrow_mut().remove(&Archive::VOICE);
     }
 
     async fn index(&self, archive: Archive) -> Result<Vec<EntryInfo>> {
@@ -243,6 +285,72 @@ mod tests {
                 LanguageInfo {
                     code: "fr".into(),
                     label: "FRANCAIS".into(),
+                },
+            ]
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn scans_local_voice_language_overlays_and_resolves_voice_path() {
+        let root = temp_dir("voice-langs");
+        fs::write(root.join("voice.mpk"), b"base-voice").unwrap();
+        fs::write(root.join("script.mpk"), b"base-script").unwrap();
+
+        let source = FileSource::new(root.clone());
+        assert!(
+            pollster::block_on(source.voice_languages())
+                .unwrap()
+                .is_empty()
+        );
+
+        // One voice overlay folder: base USRDIR/voice.mpk is exposed first as "default".
+        let jp = root.join("voice_lang").join("jp");
+        fs::create_dir_all(&jp).unwrap();
+        fs::write(jp.join("voice.mpk"), b"jp-voice").unwrap();
+        fs::write(jp.join("label.txt"), "JAPONAIS\n").unwrap();
+        let voices = pollster::block_on(source.voice_languages()).unwrap();
+        assert_eq!(
+            voices,
+            vec![
+                LanguageInfo {
+                    code: "default".into(),
+                    label: "ORIGINAL".into(),
+                },
+                LanguageInfo {
+                    code: "jp".into(),
+                    label: "JAPONAIS".into(),
+                },
+            ]
+        );
+
+        source.set_voice_language(Some("jp"));
+        assert_eq!(source.archive_path(Archive::VOICE), jp.join("voice.mpk"));
+        assert_eq!(
+            source.archive_path(Archive::SCRIPT),
+            root.join("script.mpk"),
+            "voice overlay never alters non-voice archives"
+        );
+
+        source.set_voice_language(Some("default"));
+        assert_eq!(source.archive_path(Archive::VOICE), root.join("voice.mpk"));
+
+        // Second voice overlay folder: lists both overlays sorted by code.
+        let fr = root.join("voice_lang").join("fr");
+        fs::create_dir_all(&fr).unwrap();
+        fs::write(fr.join("voice.mpk"), b"fr-voice").unwrap();
+        let voices = pollster::block_on(source.voice_languages()).unwrap();
+        assert_eq!(
+            voices,
+            vec![
+                LanguageInfo {
+                    code: "fr".into(),
+                    label: "FRANCAIS".into(),
+                },
+                LanguageInfo {
+                    code: "jp".into(),
+                    label: "JAPONAIS".into(),
                 },
             ]
         );

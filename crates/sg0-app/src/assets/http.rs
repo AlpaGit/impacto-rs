@@ -22,8 +22,12 @@ pub struct PackSource {
     manifest: RefCell<Option<Rc<Manifest>>>,
     /// Active language overlay code, or `None` for base archives.
     language: RefCell<Option<String>>,
+    /// Active voice language overlay code, or `None` for base `voice` archive.
+    voice_language: RefCell<Option<String>>,
     /// Incremented on language switch so stale in-flight index fetches are not cached.
     lang_gen: Cell<u32>,
+    /// Incremented on voice language switch so stale in-flight `voice` index fetches are not cached.
+    voice_gen: Cell<u32>,
     // Rc: a read holds its archive's index across awaits without holding the RefCell.
     indexes: RefCell<HashMap<Archive, Rc<Vec<PackEntry>>>>,
 }
@@ -37,7 +41,9 @@ impl PackSource {
             base,
             manifest: RefCell::new(None),
             language: RefCell::new(None),
+            voice_language: RefCell::new(None),
             lang_gen: Cell::new(0),
+            voice_gen: Cell::new(0),
             indexes: RefCell::new(HashMap::new()),
         }
     }
@@ -61,16 +67,20 @@ impl PackSource {
         if let Some(index) = self.indexes.borrow().get(&archive) {
             return Ok(Rc::clone(index));
         }
-        let generation = self.lang_gen.get();
+        let lang_gen = self.lang_gen.get();
+        let voice_gen = self.voice_gen.get();
         let manifest = self.manifest().await?;
         let url = {
             let lang = self.language.borrow();
-            let path = manifest.lookup_index(lang.as_deref(), archive)?;
+            let voice = self.voice_language.borrow();
+            let path = manifest.lookup_index(lang.as_deref(), voice.as_deref(), archive)?;
             format!("{}{path}", self.base)
         };
         let text = fetch_text(&url, RequestCache::Default).await?;
         let index = Rc::new(pack::parse_index(&text).with_context(|| url.clone())?);
-        if self.lang_gen.get() == generation {
+        if self.lang_gen.get() == lang_gen
+            && (archive != Archive::VOICE || self.voice_gen.get() == voice_gen)
+        {
             self.indexes.borrow_mut().insert(archive, Rc::clone(&index));
         }
         Ok(index)
@@ -88,6 +98,18 @@ impl Source for PackSource {
         *self.language.borrow_mut() = code.map(str::to_owned);
         self.lang_gen.set(self.lang_gen.get().wrapping_add(1));
         self.indexes.borrow_mut().clear();
+    }
+
+    async fn voice_languages(&self) -> Result<Vec<LanguageInfo>> {
+        let manifest = self.manifest().await?;
+        Ok(manifest.voice_language_infos())
+    }
+
+    fn set_voice_language(&self, code: Option<&str>) {
+        // Owned: persists across asynchronous fetch calls.
+        *self.voice_language.borrow_mut() = code.map(str::to_owned);
+        self.voice_gen.set(self.voice_gen.get().wrapping_add(1));
+        self.indexes.borrow_mut().remove(&Archive::VOICE);
     }
 
     async fn index(&self, archive: Archive) -> Result<Vec<EntryInfo>> {

@@ -41,7 +41,7 @@ fn run(app: AndroidApp) -> Result<()> {
     let seed = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |t| t.subsec_nanos());
-    native::run(event_loop, source, saves, hint, seed, None)
+    native::run(event_loop, source, saves, hint, seed, None, None)
 }
 
 fn select_source(files: Option<&Path>) -> (DataSource, PathBuf, String) {

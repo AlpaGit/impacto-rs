@@ -86,6 +86,19 @@ impl Source for WebSource {
         }
     }
 
+    async fn voice_languages(&self) -> Result<Vec<LanguageInfo>> {
+        match self {
+            Self::Pack(source) => source.voice_languages().await,
+            Self::Folder(_) => Ok(Vec::new()),
+        }
+    }
+
+    fn set_voice_language(&self, code: Option<&str>) {
+        if let Self::Pack(source) = self {
+            source.set_voice_language(code);
+        }
+    }
+
     async fn index(&self, archive: Archive) -> Result<Vec<EntryInfo>> {
         match self {
             Self::Pack(source) => source.index(archive).await,
@@ -135,6 +148,10 @@ impl Loader for WebLoader {
         self.source.set_language(code.as_deref());
     }
 
+    fn set_voice_language(&mut self, code: Option<String>) {
+        self.source.set_voice_language(code.as_deref());
+    }
+
     fn recycle(&mut self, image: RgbaImage) {
         self.images.borrow_mut().push(image);
     }
@@ -178,10 +195,13 @@ impl WebApp {
         wake: js_sys::Function,
         seed: u32,
         lang: Option<String>,
+        voice_lang: Option<String>,
     ) -> Result<WebApp, JsError> {
-        start(canvas, pack, files, webgl, width, height, wake, seed, lang)
-            .await
-            .map_err(|e| JsError::new(&format!("{e:#}")))
+        start(
+            canvas, pack, files, webgl, width, height, wake, seed, lang, voice_lang,
+        )
+        .await
+        .map_err(|e| JsError::new(&format!("{e:#}")))
     }
 
     /// "WebGPU" or "WebGL", for the page to show.
@@ -211,7 +231,7 @@ impl WebApp {
     }
 
     /// What the scripts asked of the page since the last call: "exit", "fullscreen",
-    /// "fullscreen-on", "fullscreen-off", or "lang:<code>".
+    /// "fullscreen-on", "fullscreen-off", "lang:<code>", or "voice:<code>".
     #[wasm_bindgen(js_name = takeRequest)]
     pub fn take_request(&mut self) -> Option<String> {
         let request = match self.app.take_request()? {
@@ -221,6 +241,7 @@ impl WebApp {
             HostRequest::Display(display) if display.full_screen => "fullscreen-on",
             HostRequest::Display(_) => "fullscreen-off",
             HostRequest::Language(code) => return Some(format!("lang:{code}")),
+            HostRequest::VoiceLanguage(code) => return Some(format!("voice:{code}")),
         };
         Some(request.to_owned())
     }
@@ -425,6 +446,7 @@ async fn start(
     wake: js_sys::Function,
     seed: u32,
     lang: Option<String>,
+    voice_lang: Option<String>,
 ) -> Result<WebApp> {
     let (width, height) = (width.max(1), height.max(1));
     canvas.set_width(width);
@@ -481,6 +503,7 @@ async fn start(
         Some(controller),
         Some(store),
         lang,
+        voice_lang,
     );
     let config = wgpu::SurfaceConfiguration {
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT,

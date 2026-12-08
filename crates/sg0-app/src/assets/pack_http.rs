@@ -41,8 +41,12 @@ pub struct PackSource {
     manifest: Mutex<Option<Arc<Manifest>>>,
     /// Active language overlay code, or `None` for base archives.
     language: RwLock<Option<String>>,
+    /// Active voice language overlay code, or `None` for base `voice` archive.
+    voice_language: RwLock<Option<String>>,
     /// Incremented on language switch so stale in-flight index fetches are not cached.
     lang_gen: AtomicU64,
+    /// Incremented on voice language switch so stale in-flight `voice` index fetches are not cached.
+    voice_gen: AtomicU64,
     /// Cached parsed archive indexes; read lock only for lookups, never held across I/O.
     indexes: RwLock<HashMap<Archive, Arc<Vec<PackEntry>>>>,
 }
@@ -84,7 +88,9 @@ impl PackSource {
             agent: config.into(),
             manifest: Mutex::new(None),
             language: RwLock::new(None),
+            voice_language: RwLock::new(None),
             lang_gen: AtomicU64::new(0),
+            voice_gen: AtomicU64::new(0),
             indexes: RwLock::new(HashMap::new()),
         })
     }
@@ -166,7 +172,8 @@ impl PackSource {
     }
 
     fn index_of(&self, archive: Archive) -> Result<Arc<Vec<PackEntry>>> {
-        let generation = self.lang_gen.load(Ordering::Acquire);
+        let lang_gen = self.lang_gen.load(Ordering::Acquire);
+        let voice_gen = self.voice_gen.load(Ordering::Acquire);
         {
             let guard = self
                 .indexes
@@ -182,17 +189,28 @@ impl PackSource {
                 .language
                 .read()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            // Owned: releases the read lock before network/disk I/O in `load_index`.
-            manifest.lookup_index(lang.as_deref(), archive)?.to_owned()
+            let voice = self
+                .voice_language
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            // Owned: releases the read locks before network/disk I/O in `load_index`.
+            manifest
+                .lookup_index(lang.as_deref(), voice.as_deref(), archive)?
+                .to_owned()
         };
         let parsed = self.load_index(&rel)?;
         let index = Arc::new(parsed);
-        if self.lang_gen.load(Ordering::Acquire) == generation {
+        let same_gen = || {
+            self.lang_gen.load(Ordering::Acquire) == lang_gen
+                && (archive != Archive::VOICE
+                    || self.voice_gen.load(Ordering::Acquire) == voice_gen)
+        };
+        if same_gen() {
             let mut guard = self
                 .indexes
                 .write()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if self.lang_gen.load(Ordering::Acquire) == generation {
+            if same_gen() {
                 let entry = guard.entry(archive).or_insert_with(|| Arc::clone(&index));
                 return Ok(Arc::clone(entry));
             }
@@ -267,6 +285,27 @@ impl Source for PackSource {
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clear();
+    }
+
+    async fn voice_languages(&self) -> Result<Vec<LanguageInfo>> {
+        let manifest = self.manifest()?;
+        Ok(manifest.voice_language_infos())
+    }
+
+    fn set_voice_language(&self, code: Option<&str>) {
+        {
+            let mut voice = self
+                .voice_language
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            // Owned: shared across worker threads after the caller returns.
+            *voice = code.map(str::to_owned);
+        }
+        self.voice_gen.fetch_add(1, Ordering::Release);
+        self.indexes
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&Archive::VOICE);
     }
 
     async fn index(&self, archive: Archive) -> Result<Vec<EntryInfo>> {
@@ -646,6 +685,90 @@ lang.fr.script script/index-fr.txt
             pollster::block_on(source.read(Archive::BG, FileId(0), Vec::new())).unwrap(),
             shared_bg
         );
+
+        let _ = fs::remove_dir_all(&cache);
+    }
+
+    #[test]
+    fn voice_language_overlay_switches_voice_independently_of_text_language() {
+        let fr_script = b"script-fr".to_vec();
+        let fr_voice = b"voice-fr-ogg-bytes".to_vec();
+        let jp_voice = b"voice-jp-ogg-bytes!".to_vec();
+        let manifest = "\
+sg0-pack 1
+script script/index-fr.txt
+voice voice/index-fr.txt
+lang.fr FRANCAIS
+lang.fr.script script/index-fr.txt
+voice.fr FRANCAIS
+voice.fr.voice voice/index-fr.txt
+voice.jp JAPONAIS
+voice.jp.voice voice/index-jp.txt
+"
+        .as_bytes()
+        .to_vec();
+        let idx_script = format!(
+            "sg0-pack-index 1\n0\t{}\torig\tfr0.scx\t_startup.scx\n",
+            fr_script.len()
+        )
+        .into_bytes();
+        let idx_vfr = format!(
+            "sg0-pack-index 1\n0\t{}\torig\tvfr0.ogg\t00000.ogg\n",
+            fr_voice.len()
+        )
+        .into_bytes();
+        let idx_vjp = format!(
+            "sg0-pack-index 1\n0\t{}\torig\tvjp0.ogg\t00000.ogg\n",
+            jp_voice.len()
+        )
+        .into_bytes();
+        let mut routes = HashMap::new();
+        routes.insert("/pack/manifest.txt".into(), (manifest, false));
+        routes.insert("/pack/script/index-fr.txt".into(), (idx_script, false));
+        routes.insert("/pack/script/fr0.scx".into(), (fr_script.clone(), false));
+        routes.insert("/pack/voice/index-fr.txt".into(), (idx_vfr, false));
+        routes.insert("/pack/voice/vfr0.ogg".into(), (fr_voice.clone(), false));
+        routes.insert("/pack/voice/index-jp.txt".into(), (idx_vjp, false));
+        routes.insert("/pack/voice/vjp0.ogg".into(), (jp_voice.clone(), false));
+
+        let server = TestServer::start(routes);
+        let cache = temp_cache_dir("voice-lang");
+        let source = PackSource::new(server.base.clone(), Some(cache.clone())).unwrap();
+
+        let voices = pollster::block_on(source.voice_languages()).unwrap();
+        assert_eq!(voices.len(), 2);
+        assert_eq!(voices[0].code, "fr");
+        assert_eq!(voices[1].code, "jp");
+
+        source.set_language(Some("fr"));
+        source.set_voice_language(Some("fr"));
+        assert_eq!(
+            pollster::block_on(source.read(Archive::VOICE, FileId(0), Vec::new())).unwrap(),
+            fr_voice
+        );
+        assert_eq!(
+            pollster::block_on(source.read(Archive::SCRIPT, FileId(0), Vec::new())).unwrap(),
+            fr_script
+        );
+
+        let hits_before_voice_switch = server.hits.load(Ordering::Relaxed);
+        source.set_voice_language(Some("jp"));
+        assert_eq!(
+            pollster::block_on(source.read(Archive::VOICE, FileId(0), Vec::new())).unwrap(),
+            jp_voice
+        );
+        // Script index stayed cached across the voice-only switch.
+        let hits_after_voice = server.hits.load(Ordering::Relaxed);
+        assert_eq!(
+            pollster::block_on(source.read(Archive::SCRIPT, FileId(0), Vec::new())).unwrap(),
+            fr_script
+        );
+        assert_eq!(
+            server.hits.load(Ordering::Relaxed),
+            hits_after_voice,
+            "voice switch must not invalidate non-voice caches"
+        );
+        assert!(hits_after_voice > hits_before_voice_switch);
 
         let _ = fs::remove_dir_all(&cache);
     }

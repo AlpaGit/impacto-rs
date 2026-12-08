@@ -66,6 +66,7 @@ impl ScriptSource for Scripts {
 /// What is still loading before the game can start.
 struct Startup {
     scripts_listed: bool,
+    voice_languages_listed: bool,
     /// The first font sheet to arrive, kept until the other one gives the texture's size.
     sheet: Option<Sheet>,
     /// The font once both sheets are on the GPU.
@@ -122,6 +123,15 @@ pub struct App<L> {
     language_index: usize,
     /// Pending `HostRequest::Language` to persist on the host.
     language_request: Option<String>,
+    /// Preferred voice language code from host settings (or CLI `--voice-lang`), applied once
+    /// the source reports its available voice tracks.
+    preferred_voice_language: Option<String>,
+    /// Voice languages offered by the active source.
+    voice_languages: Vec<LanguageInfo>,
+    /// Index of the active voice language in `voice_languages`.
+    voice_language_index: usize,
+    /// Pending `HostRequest::VoiceLanguage` to persist on the host.
+    voice_language_request: Option<String>,
     /// Active while hot-reloading scripts and font sheets after a language switch in Options.
     lang_reload: Option<LangReload>,
     /// Current touch started while a dialogue line was still revealing glyphs.
@@ -151,6 +161,7 @@ impl<L: Loader> App<L> {
         sound: Option<sg0_audio::Controller>,
         store: Option<Box<dyn SaveStore>>,
         preferred_language: Option<String>,
+        preferred_voice_language: Option<String>,
     ) -> Self {
         let mut renderer = Renderer::new(device, queue, target);
         let debug = text::Font {
@@ -167,6 +178,7 @@ impl<L: Loader> App<L> {
         loader.request(Request::Languages);
         let startup = Startup {
             scripts_listed: false,
+            voice_languages_listed: false,
             sheet: None,
             font: None,
             wavtable: None,
@@ -187,6 +199,10 @@ impl<L: Loader> App<L> {
             languages: Vec::new(),
             language_index: 0,
             language_request: None,
+            preferred_voice_language,
+            voice_languages: Vec::new(),
+            voice_language_index: 0,
+            voice_language_request: None,
             lang_reload: None,
             touch_started_revealing: false,
             touch_reveal_only: false,
@@ -315,6 +331,19 @@ impl<L: Loader> App<L> {
                 if let Err(error) = result {
                     self.stop(format!("Erreur de script : {error}"));
                     return true;
+                }
+                if let Some(new_index) = screens.take_voice_language_change()
+                    && new_index < self.voice_languages.len()
+                    && new_index != self.voice_language_index
+                {
+                    self.voice_language_index = new_index;
+                    let code = self.voice_languages[new_index].code.clone();
+                    tracing::info!(%code, "switching voice language");
+                    self.voice_language_request = Some(code.clone());
+                    scene.loader.set_voice_language(Some(code));
+                    if let Some(sound) = &mut scene.sound {
+                        sound.stop_voices();
+                    }
                 }
                 if let Some(new_index) = screens.take_language_change()
                     && new_index < self.languages.len()
@@ -578,10 +607,13 @@ impl<L: Loader> App<L> {
     }
 
     /// What the scripts asked of the platform since the last call: quit, swap full screen
-    /// and window, or persist the chosen language.
+    /// and window, or persist the chosen language / voice language.
     pub fn take_request(&mut self) -> Option<HostRequest> {
         if let Some(code) = self.language_request.take() {
             return Some(HostRequest::Language(code));
+        }
+        if let Some(code) = self.voice_language_request.take() {
+            return Some(HostRequest::VoiceLanguage(code));
         }
         match &mut self.state {
             Some(State::Running(game)) => game
@@ -896,8 +928,28 @@ impl<L: Loader> App<L> {
                 }
                 self.languages = langs;
                 self.language_index = index;
+                // Asked after `Languages` so pack sources reuse the already-cached manifest.
+                loader.request(Request::VoiceLanguages);
                 loader.request(Request::Index(Archive::SCRIPT));
                 loader.request(Request::Index(Archive::SYSTEM));
+            }
+            (Request::VoiceLanguages, Asset::VoiceLanguages(voices)) => {
+                let index = self
+                    .preferred_voice_language
+                    .as_deref()
+                    .and_then(|pref| voices.iter().position(|l| l.code == pref))
+                    .unwrap_or(0);
+                if let Some(chosen) = voices.get(index) {
+                    tracing::info!(
+                        code = %chosen.code,
+                        label = %chosen.label,
+                        "selected voice language"
+                    );
+                    loader.set_voice_language(Some(chosen.code.clone()));
+                }
+                self.voice_languages = voices;
+                self.voice_language_index = index;
+                startup.voice_languages_listed = true;
             }
             (Request::Index(archive), Asset::Index(entries)) if archive == Archive::SCRIPT => {
                 let count = entries
@@ -948,6 +1000,7 @@ impl<L: Loader> App<L> {
         match startup {
             Startup {
                 scripts_listed: true,
+                voice_languages_listed: true,
                 font: Some(font),
                 ..
             } if self.scripts.missing == 0 => {
@@ -968,6 +1021,8 @@ impl<L: Loader> App<L> {
                         }
                         let mut screens = Screens::default();
                         screens.set_languages(&self.languages, self.language_index);
+                        screens
+                            .set_voice_languages(&self.voice_languages, self.voice_language_index);
                         State::Running(Box::new(Running { scene, vm, screens }))
                     }
                     Err(error) => State::Message(format!("Erreur de script : {error}")),

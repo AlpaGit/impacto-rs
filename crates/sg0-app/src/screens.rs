@@ -230,6 +230,18 @@ impl Screens {
         self.options.take_language_change()
     }
 
+    /// Configures the Options voice language selector when two or more voice tracks are available.
+    pub fn set_voice_languages(&mut self, languages: &[LanguageInfo], current: usize) {
+        // Temporary slice of borrowed labels, built once at startup.
+        let labels: Vec<&str> = languages.iter().map(|l| l.label.as_str()).collect();
+        self.options.set_voice_languages(&labels, current);
+    }
+
+    /// Returns the newly chosen voice language index if the player switched voices in Options.
+    pub fn take_voice_language_change(&mut self) -> Option<usize> {
+        self.options.take_voice_language_change()
+    }
+
     /// Refreshes cached script-derived tables and layouts after hot-reloading a new language.
     pub fn on_language_reloaded(&mut self, vm: &mut Vm) {
         self.tips_table = None;

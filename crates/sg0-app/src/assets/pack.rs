@@ -68,17 +68,31 @@ pub struct LanguageOverlay {
     pub overrides: Vec<ArchiveIndex>,
 }
 
-/// Parsed `manifest.txt`: base archives plus optional language overlays.
+/// Parsed `manifest.txt`: base archives plus optional language and voice language overlays.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Manifest {
     pub archives: Vec<ArchiveIndex>,
     pub languages: Vec<LanguageOverlay>,
+    pub voice_languages: Vec<LanguageOverlay>,
 }
 
 impl Manifest {
-    /// Looks up `archive`'s index path, checking `lang`'s overlay first when active, then
-    /// falling back to the base archives.
-    pub fn lookup_index(&self, lang: Option<&str>, archive: Archive) -> Result<&str> {
+    /// Looks up `archive`'s index path. For `Archive::VOICE`, checks `voice_lang` in
+    /// `voice_languages` first when active; otherwise checks `lang` in `languages`, then falls
+    /// back to the base archives.
+    pub fn lookup_index(
+        &self,
+        lang: Option<&str>,
+        voice_lang: Option<&str>,
+        archive: Archive,
+    ) -> Result<&str> {
+        if archive == Archive::VOICE
+            && let Some(code) = voice_lang
+            && let Some(overlay) = self.voice_languages.iter().find(|l| l.code == code)
+            && let Some(found) = overlay.overrides.iter().find(|a| a.archive == archive.0)
+        {
+            return Ok(found.index.as_str());
+        }
         if let Some(code) = lang
             && let Some(overlay) = self.languages.iter().find(|l| l.code == code)
             && let Some(found) = overlay.overrides.iter().find(|a| a.archive == archive.0)
@@ -91,33 +105,45 @@ impl Manifest {
     /// Languages offered by this pack, with the one matching the base `script` archive first
     /// (so a first-time player starts in the pack's primary language), then the rest by code.
     pub fn language_infos(&self) -> Vec<LanguageInfo> {
-        let base_script = self
-            .archives
-            .iter()
-            .find(|a| a.archive == Archive::SCRIPT.0)
-            .map(|a| a.index.as_str());
-        // Built once at startup when the manifest loads.
-        let mut infos: Vec<LanguageInfo> = self
-            .languages
-            .iter()
-            .map(|l| LanguageInfo {
-                code: l.code.clone(),
-                label: l.label.clone(),
-            })
-            .collect();
-        if let Some(base_idx) = base_script
-            && let Some(pos) = self.languages.iter().position(|l| {
-                l.overrides
-                    .iter()
-                    .any(|a| a.archive == Archive::SCRIPT.0 && a.index == base_idx)
-            })
-            && pos > 0
-        {
-            let primary = infos.remove(pos);
-            infos.insert(0, primary);
-        }
-        infos
+        ordered_language_infos(&self.archives, &self.languages, Archive::SCRIPT)
     }
+
+    /// Voice languages offered by this pack, with the one matching the base `voice` archive first
+    /// (so a first-time player starts with the pack's default voice track), then the rest by code.
+    pub fn voice_language_infos(&self) -> Vec<LanguageInfo> {
+        ordered_language_infos(&self.archives, &self.voice_languages, Archive::VOICE)
+    }
+}
+
+fn ordered_language_infos(
+    archives: &[ArchiveIndex],
+    overlays: &[LanguageOverlay],
+    primary_archive: Archive,
+) -> Vec<LanguageInfo> {
+    let base = archives
+        .iter()
+        .find(|a| a.archive == primary_archive.0)
+        .map(|a| a.index.as_str());
+    // Built once at startup when the manifest loads.
+    let mut infos: Vec<LanguageInfo> = overlays
+        .iter()
+        .map(|l| LanguageInfo {
+            code: l.code.clone(),
+            label: l.label.clone(),
+        })
+        .collect();
+    if let Some(base_idx) = base
+        && let Some(pos) = overlays.iter().position(|l| {
+            l.overrides
+                .iter()
+                .any(|a| a.archive == primary_archive.0 && a.index == base_idx)
+        })
+        && pos > 0
+    {
+        let primary = infos.remove(pos);
+        infos.insert(0, primary);
+    }
+    infos
 }
 
 /// Default ASCII display label for a language code when no explicit label is provided.
@@ -163,42 +189,15 @@ pub fn parse_manifest(text: &str) -> Result<Manifest> {
     );
     let mut archives = Vec::new();
     let mut languages: Vec<LanguageOverlay> = Vec::new();
-    let find_or_add = |languages: &mut Vec<LanguageOverlay>, code: &str| -> usize {
-        if let Some(i) = languages.iter().position(|l| l.code == code) {
-            return i;
-        }
-        languages.push(LanguageOverlay {
-            code: code.to_owned(),
-            label: default_language_label(code),
-            overrides: Vec::new(),
-        });
-        languages.len() - 1
-    };
+    let mut voice_languages: Vec<LanguageOverlay> = Vec::new();
     for line in lines.filter(|line| !line.is_empty()) {
         let (key, value) = line
             .split_once(' ')
             .with_context(|| format!("malformed manifest line {line:?}"))?;
         if let Some(rest) = key.strip_prefix("lang.") {
-            if let Some((code, archive)) = rest.split_once('.') {
-                ensure!(
-                    is_plain_name(code) && is_plain_name(archive) && is_plain_path(value),
-                    "malformed manifest line {line:?}"
-                );
-                let i = find_or_add(&mut languages, code);
-                languages[i].overrides.retain(|a| a.archive != archive);
-                languages[i].overrides.push(ArchiveIndex {
-                    archive: archive.to_owned(),
-                    index: value.to_owned(),
-                });
-            } else {
-                let label = value.trim();
-                ensure!(
-                    is_plain_name(rest) && !label.is_empty() && !label.contains(['\t', '\r', '\n']),
-                    "malformed manifest line {line:?}"
-                );
-                let i = find_or_add(&mut languages, rest);
-                languages[i].label = label.to_owned();
-            }
+            parse_overlay_line(&mut languages, rest, value, line)?;
+        } else if let Some(rest) = key.strip_prefix("voice.") {
+            parse_overlay_line(&mut voice_languages, rest, value, line)?;
         } else {
             ensure!(
                 is_plain_name(key) && is_plain_path(value),
@@ -210,15 +209,61 @@ pub fn parse_manifest(text: &str) -> Result<Manifest> {
             });
         }
     }
-    languages.sort_unstable_by(|a, b| a.code.cmp(&b.code));
-    for l in &mut languages {
-        l.overrides
-            .sort_unstable_by(|a, b| a.archive.cmp(&b.archive));
-    }
+    sort_overlays(&mut languages);
+    sort_overlays(&mut voice_languages);
     Ok(Manifest {
         archives,
         languages,
+        voice_languages,
     })
+}
+
+fn parse_overlay_line(
+    overlays: &mut Vec<LanguageOverlay>,
+    rest: &str,
+    value: &str,
+    line: &str,
+) -> Result<()> {
+    let find_or_add = |overlays: &mut Vec<LanguageOverlay>, code: &str| -> usize {
+        if let Some(i) = overlays.iter().position(|l| l.code == code) {
+            return i;
+        }
+        overlays.push(LanguageOverlay {
+            code: code.to_owned(),
+            label: default_language_label(code),
+            overrides: Vec::new(),
+        });
+        overlays.len() - 1
+    };
+    if let Some((code, archive)) = rest.split_once('.') {
+        ensure!(
+            is_plain_name(code) && is_plain_name(archive) && is_plain_path(value),
+            "malformed manifest line {line:?}"
+        );
+        let i = find_or_add(overlays, code);
+        overlays[i].overrides.retain(|a| a.archive != archive);
+        overlays[i].overrides.push(ArchiveIndex {
+            archive: archive.to_owned(),
+            index: value.to_owned(),
+        });
+    } else {
+        let label = value.trim();
+        ensure!(
+            is_plain_name(rest) && !label.is_empty() && !label.contains(['\t', '\r', '\n']),
+            "malformed manifest line {line:?}"
+        );
+        let i = find_or_add(overlays, rest);
+        overlays[i].label = label.to_owned();
+    }
+    Ok(())
+}
+
+fn sort_overlays(overlays: &mut [LanguageOverlay]) {
+    overlays.sort_unstable_by(|a, b| a.code.cmp(&b.code));
+    for l in overlays {
+        l.overrides
+            .sort_unstable_by(|a, b| a.archive.cmp(&b.archive));
+    }
 }
 
 /// Looks up `archive`'s index path in a parsed manifest.
@@ -271,6 +316,12 @@ pub fn format_manifest(manifest: &Manifest) -> String {
         let _ = writeln!(text, "lang.{} {}", l.code, l.label);
         for a in &l.overrides {
             let _ = writeln!(text, "lang.{}.{} {}", l.code, a.archive, a.index);
+        }
+    }
+    for v in &manifest.voice_languages {
+        let _ = writeln!(text, "voice.{} {}", v.code, v.label);
+        for a in &v.overrides {
+            let _ = writeln!(text, "voice.{}.{} {}", v.code, a.archive, a.index);
         }
     }
     text
@@ -389,6 +440,10 @@ mod tests {
                     archive: "script".into(),
                     index: "script/index-base.txt".into(),
                 },
+                ArchiveIndex {
+                    archive: "voice".into(),
+                    index: "voice/index-fr.txt".into(),
+                },
             ],
             languages: vec![
                 LanguageOverlay {
@@ -408,25 +463,97 @@ mod tests {
                     }],
                 },
             ],
+            voice_languages: vec![
+                LanguageOverlay {
+                    code: "fr".into(),
+                    label: "FRANCAIS".into(),
+                    overrides: vec![ArchiveIndex {
+                        archive: "voice".into(),
+                        index: "voice/index-fr.txt".into(),
+                    }],
+                },
+                LanguageOverlay {
+                    code: "jp".into(),
+                    label: "JAPONAIS".into(),
+                    overrides: vec![ArchiveIndex {
+                        archive: "voice".into(),
+                        index: "voice/index-jp.txt".into(),
+                    }],
+                },
+            ],
         };
         let parsed = parse_manifest(&format_manifest(&manifest)).unwrap();
         assert_eq!(parsed, manifest);
         assert_eq!(
-            parsed.lookup_index(Some("en"), Archive::SCRIPT).unwrap(),
+            parsed
+                .lookup_index(Some("en"), Some("jp"), Archive::SCRIPT)
+                .unwrap(),
             "script/index-en.txt"
         );
         assert_eq!(
-            parsed.lookup_index(Some("en"), Archive::BG).unwrap(),
+            parsed
+                .lookup_index(Some("en"), Some("jp"), Archive::BG)
+                .unwrap(),
             "bg/index-0123abcd.txt",
             "non-overridden archive falls back to base"
         );
         assert_eq!(
-            parsed.lookup_index(None, Archive::SCRIPT).unwrap(),
+            parsed.lookup_index(None, None, Archive::SCRIPT).unwrap(),
             "script/index-base.txt"
+        );
+        assert_eq!(
+            parsed
+                .lookup_index(Some("en"), Some("jp"), Archive::VOICE)
+                .unwrap(),
+            "voice/index-jp.txt",
+            "voice_lang overrides Archive::VOICE independently of text lang"
+        );
+        assert_eq!(
+            parsed
+                .lookup_index(Some("en"), None, Archive::VOICE)
+                .unwrap(),
+            "voice/index-fr.txt",
+            "without voice_lang, Archive::VOICE falls back to base voice"
+        );
+        // Base voice matches `fr`, so `fr` comes first; `jp` second.
+        let voice_infos = parsed.voice_language_infos();
+        assert_eq!(
+            voice_infos,
+            vec![
+                LanguageInfo {
+                    code: "fr".into(),
+                    label: "FRANCAIS".into(),
+                },
+                LanguageInfo {
+                    code: "jp".into(),
+                    label: "JAPONAIS".into(),
+                },
+            ]
         );
         assert!(parse_manifest("sg0-pack 1\nbg ../index.txt\n").is_err());
         assert!(parse_manifest("sg0-pack 1\nbg /etc/passwd\n").is_err());
         assert!(parse_manifest("sg0-pack 1\nlang.en.script ../evil.txt\n").is_err());
+        assert!(parse_manifest("sg0-pack 1\nvoice.jp.voice ../evil.txt\n").is_err());
         assert!(parse_manifest("hello\n").is_err());
+    }
+
+    #[test]
+    fn voice_language_infos_puts_base_matching_track_first_even_when_sorted_later() {
+        let text = "\
+sg0-pack 1
+voice voice/index-jp.txt
+voice.en ENGLISH
+voice.en.voice voice/index-en.txt
+voice.fr FRANCAIS
+voice.fr.voice voice/index-fr.txt
+voice.jp JAPONAIS
+voice.jp.voice voice/index-jp.txt
+";
+        let manifest = parse_manifest(text).unwrap();
+        let infos = manifest.voice_language_infos();
+        assert_eq!(infos.len(), 3);
+        assert_eq!(infos[0].code, "jp");
+        assert_eq!(infos[1].code, "en");
+        assert_eq!(infos[2].code, "fr");
     }
 }

@@ -48,8 +48,10 @@ function step(now) {
   if (frames > 0) {
     app.tick(frames);
     report();
-    const request = app.takeRequest();
-    if (request) self.postMessage({ type: 'host', request });
+    let request;
+    while ((request = app.takeRequest())) {
+      self.postMessage({ type: 'host', request });
+    }
     const movie = app.takeMovie();
     if (movie) self.postMessage({ type: 'movie', ...movie });
   }
@@ -64,7 +66,8 @@ self.addEventListener('message', async ({ data }) => {
         const seed = (Math.random() * 0x100000000) >>> 0;
         app = await WebApp.start(
           data.canvas, data.pack ?? undefined, data.files ?? undefined,
-          data.webgl, data.width, data.height, wake, seed, data.lang ?? undefined);
+          data.webgl, data.width, data.height, wake, seed,
+          data.lang ?? undefined, data.voice ?? undefined);
         if (size) app.resize(size.width, size.height);
         if (movies) app.setMoviePlayer(true);
         wake();

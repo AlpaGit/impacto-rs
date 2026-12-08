@@ -280,6 +280,19 @@ impl Sound {
         self.controller.stop(Channel::Rev, Fade::Default);
     }
 
+    /// Stops all playing and pending voice channels (dialogue voices and backlog replay),
+    /// without disturbing BGM or sound effects. Used when switching the active voice language.
+    pub fn stop_voices(&mut self) {
+        for n in 0..3u8 {
+            self.waiting[Wait::Voice { n, looped: false }.slot()] = None;
+            if let Some(voice) = Channel::voice(n) {
+                self.controller.cut(voice);
+            }
+        }
+        self.waiting[Wait::Rev.slot()] = None;
+        self.controller.cut(Channel::Rev);
+    }
+
     /// The secondary BGM channel (`Game.exe` `[0xDDE0F0]`), opposite the active BGM channel.
     fn ring_channel(&self) -> Channel {
         if self.controller.bgm_channel() == Channel::Bgm0 {
@@ -523,5 +536,50 @@ mod tests {
         sound.play_music(58, false, true, |_| {});
         sound.stop_music(true);
         assert_eq!(sound.music_status(), MusicStatus::default());
+    }
+
+    #[test]
+    fn stop_voices_clears_voice_and_backlog_waits_without_touching_bgm_or_se() {
+        let (controller, _mixer, _decoders) = sg0_audio::engine(48_000);
+        let mut sound = Sound::new(controller);
+        let mut asked = Vec::new();
+        sound.handle(
+            &VmEvent::Bgm {
+                track: 10,
+                mode: 1,
+                fade: 0,
+            },
+            |r| asked.push(r),
+        );
+        sound.handle(
+            &VmEvent::Se {
+                channel: 0,
+                id: 20,
+                looped: false,
+                prepare: false,
+                fade: 0,
+            },
+            |r| asked.push(r),
+        );
+        sound.handle(
+            &VmEvent::Voice {
+                channel: 0,
+                file: 100,
+                looped: false,
+            },
+            |r| asked.push(r),
+        );
+        sound.play_backlog_voice(101, 0, |r| asked.push(r));
+        assert_eq!(sound.voices(), 1);
+        assert!(sound.music_status().busy);
+
+        sound.stop_voices();
+        assert_eq!(sound.voices(), 0, "dialogue voices cleared");
+        assert!(
+            sound.waiting[Wait::Rev.slot()].is_none(),
+            "backlog voice cleared"
+        );
+        assert!(sound.music_status().busy, "BGM stays untouched");
+        assert!(sound.waiting[1].is_some(), "SE stays untouched");
     }
 }

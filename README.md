@@ -64,10 +64,12 @@ Verified improvements and deviations:
   libraries, and phone screens), using the game's exact rectangles, frame counters, blend modes,
   and glyph width table. Where the original game loops forever (shuffle playback with a single
   unlocked track), the track simply replays; on touch screens, tapping a system menu entry opens it
-  directly. Addition: when the app offers two languages or more, the options' base page gains a
-  LANGUE / LANGUAGE row at its bottom, drawn like the other rows (its rows 120 pixels apart
-  instead of 144 to clear the footer); with one language the screen is the game's to the pixel,
-  and the choice lives in the app's settings, not in the game's system data.
+  directly. Addition: when the app offers two languages or more (text or voice), the options'
+  base page gains a `LANGUE / LANGUAGE` and/or `VOIX / VOICE` row at its bottom, drawn like the
+  other rows (its rows 120 pixels apart for 6 rows or 104 pixels apart for 7 rows to clear the
+  footer); with a single track the screen is the game's to the pixel, and the choices live in the
+  app's settings (`language.txt` / `voice_language.txt`, or `localStorage` on the web), not in
+  the game's system data.
   For touch screens, which have no keys: a tap on a footer's "back" hint (and on the options'
   "defaults" hint) does what its key does, and on the phone the handset's own button and the
   bar's home icon go back one screen.
@@ -128,11 +130,15 @@ Headless offline capture (for testing without opening a window):
    # Optional: add multi-language overlays (only script/system/manual differ, sharing 99.5% of files)
    ./x.sh run --release -p sg0-app -- pack --lang fr "<USRDIR>" ./sg0-webpack
    ./x.sh run --release -p sg0-app -- pack --lang en "<EN-USRDIR>" ./sg0-webpack
+   # Optional: add multi-language voice tracks (accepts a USRDIR folder or a standalone .mpk file)
+   ./x.sh run --release -p sg0-app -- pack --voice-lang jp --label JAPONAIS "<JP-VOICE.mpk>" ./sg0-webpack
+   ./x.sh run --release -p sg0-app -- pack --voice-lang fr --label FRANCAIS "<FR-VOICE.mpk>" ./sg0-webpack
    ```
 
    For local PC/Android installs without a web pack, place additional language `.mpk` archives
-   under `USRDIR/lang/<code>/` (e.g. `USRDIR/lang/en/script.mpk` and `system.mpk`) to enable
-   in-game language switching in Options.
+   under `USRDIR/lang/<code>/` (e.g. `USRDIR/lang/en/script.mpk` and `system.mpk`) and optional
+   voice tracks under `USRDIR/voice_lang/<code>/voice.mpk` to enable in-game switching in Options
+   (CLI flags `--lang <code>` and `--voice-lang <code>` override saved choices on PC).
 
    See [crates/sg0-app/WEBPACK.md](crates/sg0-app/WEBPACK.md) for the pack format and static server
    headers (`COOP`/`COEP`, `gzip_static`, `Range`).
