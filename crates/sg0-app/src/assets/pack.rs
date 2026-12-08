@@ -2,11 +2,12 @@
 //! small text index per archive. Described in `WEBPACK.md`; written by `sg0-app pack`, read
 //! by the web build.
 
+#[cfg(any(not(any(target_os = "android", target_arch = "wasm32")), test))]
 use std::fmt::Write as _;
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 
-use super::FileId;
+use super::{Archive, EntryInfo, FileId};
 
 /// The only mutable file of a pack: it names the index of each archive.
 pub const MANIFEST: &str = "manifest.txt";
@@ -100,6 +101,46 @@ pub fn parse_manifest(text: &str) -> Result<Vec<ArchiveIndex>> {
         .collect()
 }
 
+/// Looks up `archive`'s index path in a parsed manifest.
+pub fn lookup_index(manifest: &[ArchiveIndex], archive: Archive) -> Result<&str> {
+    manifest
+        .iter()
+        .find(|a| a.archive == archive.0)
+        .map(|a| a.index.as_str())
+        .with_context(|| format!("the pack has no {} archive", archive.0))
+}
+
+/// Looks up entry `id` in a parsed (sorted) archive index and verifies its format is readable.
+pub fn lookup_entry(index: &[PackEntry], archive: Archive, id: FileId) -> Result<&PackEntry> {
+    // Indexes are sorted by id (checked when parsed).
+    let entry = index
+        .binary_search_by_key(&id, |e| e.id)
+        .map(|i| &index[i])
+        .map_err(|_| anyhow!("the pack has no file {} in {}", id.0, archive.0))?;
+    if entry.format != Format::Orig {
+        bail!(
+            "{} is packed as \"{}\", which this version cannot read",
+            entry.name,
+            entry.format.as_str()
+        );
+    }
+    Ok(entry)
+}
+
+/// Converts a parsed archive index into the engine's [`EntryInfo`] list.
+pub fn entry_infos(index: &[PackEntry]) -> Vec<EntryInfo> {
+    // Built once per archive index request, handed to the engine.
+    index
+        .iter()
+        .map(|e| EntryInfo {
+            id: e.id,
+            name: e.name.clone(),
+            size: e.size,
+        })
+        .collect()
+}
+
+#[cfg(any(not(any(target_os = "android", target_arch = "wasm32")), test))]
 pub fn format_manifest(archives: &[ArchiveIndex]) -> String {
     let mut text = format!("{MANIFEST_HEADER}\n");
     for a in archives {
@@ -146,6 +187,7 @@ pub fn parse_index(text: &str) -> Result<Vec<PackEntry>> {
 
 /// # Errors
 /// An entry name holds a tab or a line break, which the format cannot carry.
+#[cfg(any(not(any(target_os = "android", target_arch = "wasm32")), test))]
 pub fn format_index(entries: &[PackEntry]) -> Result<String> {
     let mut text = format!("{INDEX_HEADER}\n");
     for e in entries {

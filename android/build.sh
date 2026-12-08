@@ -11,6 +11,8 @@
 # repository: it comes from the user's copy.
 #   SG0_ICON          a PNG to use as the icon
 #   SG0_GAME_DIR      the game's folder: its Game.exe icon, through tools/extract-icon.py
+# Remote web pack, optional (if unset, the APK uses local USRDIR or files/pack_url.txt):
+#   SG0_PACK_URL      base URL of your own web pack, compiled into the APK as fallback
 # Usage: android/build.sh
 set -eu
 

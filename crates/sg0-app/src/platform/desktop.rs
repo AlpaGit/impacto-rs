@@ -3,7 +3,7 @@
 use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
-use std::sync::mpsc;
+use std::sync::{Mutex, mpsc};
 
 use anyhow::{Context, Result, bail};
 use tracing::Level;
@@ -12,18 +12,17 @@ use tracing_subscriber::prelude::*;
 use winit::event_loop::EventLoop;
 
 use super::dir_store::DirStore;
+use super::native::DataSource;
 use super::{native, pack};
 use crate::app::App;
-use crate::assets::file::FileSource;
-use crate::assets::thread::ThreadLoader;
 use crate::render;
 use crate::storage::SaveStore;
 
 const USAGE: &str = "usage:
-  sg0-app <USRDIR> [--capture <out.png> [--size <W>x<H>] [--next <N>] [--frames <F>]
-                   [--keys [+]<FRAME>:<CODE>,...] [--pointer <X>,<Y>] [--flags <N>,...]
-                   [--saves <DIR>]
-                   [--wav <out.wav>]]
+  sg0-app <USRDIR|PACK-URL> [--capture <out.png> [--size <W>x<H>] [--next <N>] [--frames <F>]
+                            [--keys [+]<FRAME>:<CODE>,...] [--pointer <X>,<Y>] [--flags <N>,...]
+                            [--saves <DIR>]
+                            [--wav <out.wav>]]
   sg0-app pack <USRDIR> <OUT-DIR> [ARCHIVE...]   (web pack, see WEBPACK.md)";
 
 /// Ten minutes of game time.
@@ -79,7 +78,30 @@ pub fn main() -> Result<()> {
             .collect::<Result<Vec<_>>>()?;
         return pack::write(&usrdir, &out, &archives);
     }
-    let usrdir = PathBuf::from(args.next().context(USAGE)?);
+    let target = args.next().context(USAGE)?;
+    let (source, hint) = match target.to_str() {
+        Some(url) if url.starts_with("http://") || url.starts_with("https://") => {
+            let cache = pack_cache_dir().ok();
+            if let Some(dir) = &cache {
+                tracing::info!(url, cache = %dir.display(), "streaming web pack");
+            } else {
+                tracing::info!(url, "streaming web pack (no cache dir)");
+            }
+            let hint = format!("Paquet distant : {url}\n\n{USAGE}");
+            (
+                DataSource::Pack {
+                    url: url.to_owned(),
+                    cache,
+                },
+                hint,
+            )
+        }
+        _ => {
+            let usrdir = PathBuf::from(target);
+            let hint = format!("Dossier lu : {}\n\n{USAGE}", usrdir.display());
+            (DataSource::Local(usrdir), hint)
+        }
+    };
     let mut capture: Option<Capture> = None;
     while let Some(flag) = args.next() {
         let mut value = || args.next().context(USAGE);
@@ -152,9 +174,8 @@ pub fn main() -> Result<()> {
             _ => bail!(USAGE),
         }
     }
-    let hint = format!("Dossier lu : {}\n\n{USAGE}", usrdir.display());
     match capture {
-        Some(capture) => self::capture(usrdir, hint, &capture),
+        Some(capture) => self::capture(source, hint, &capture),
         None => {
             // Any varying number will do: the scripts' dice.
             let seed = std::time::SystemTime::now()
@@ -164,13 +185,28 @@ pub fn main() -> Result<()> {
             tracing::info!(path = %saves.display(), "save data");
             native::run(
                 EventLoop::with_user_event().build()?,
-                usrdir,
+                source,
                 saves,
                 hint,
                 seed,
             )
         }
     }
+}
+
+/// Where the PC keeps cached files from a remote web pack.
+fn pack_cache_dir() -> Result<PathBuf> {
+    let base = if cfg!(windows) {
+        std::env::var_os("LOCALAPPDATA")
+            .or_else(|| std::env::var_os("APPDATA"))
+            .map(PathBuf::from)
+    } else {
+        std::env::var_os("XDG_CACHE_HOME")
+            .map(PathBuf::from)
+            .or_else(|| std::env::var_os("HOME").map(|home| Path::new(&home).join(".cache")))
+    };
+    let base = base.context("no cache folder (LOCALAPPDATA, XDG_CACHE_HOME or HOME)")?;
+    Ok(base.join("impacto-rs").join("sg0").join("pack-cache"))
 }
 
 /// Where the PC keeps the save data: the user's application data, never the game's folder.
@@ -208,15 +244,19 @@ fn init_logging() {
 /// and saves it as PNG. Frames run as fast as possible, each one after the files it asked for
 /// have loaded, so the result does not depend on the machine's speed; with `wav`, the sound
 /// of each frame is mixed after it, 1/60 s at a time, and saved too.
-fn capture(usrdir: PathBuf, hint: String, capture: &Capture) -> Result<()> {
+fn capture(source: DataSource, hint: String, capture: &Capture) -> Result<()> {
     let instance =
         wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
     let (_adapter, device, queue) = pollster::block_on(render::request_device(&instance, None))?;
     let format = wgpu::TextureFormat::Rgba8Unorm;
     let (results, loaded) = mpsc::channel();
-    let loader = ThreadLoader::spawn(FileSource::new(usrdir), move |result| {
+    // Mutex makes mpsc::Sender Sync so spawn_pool's workers can all deliver into one channel.
+    let results = Mutex::new(results);
+    let loader = source.spawn(move |result| {
         // The receiver lives until the capture is done.
-        let _ = results.send(result);
+        if let Ok(tx) = results.lock() {
+            let _ = tx.send(result);
+        }
     })?;
     // The capture runs faster than real time: no output, the mix is rendered frame by frame.
     let (sound, mut mix) = match &capture.wav {

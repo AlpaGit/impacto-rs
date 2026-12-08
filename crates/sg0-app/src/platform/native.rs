@@ -21,6 +21,7 @@ use winit::window::{Fullscreen, Window, WindowId};
 use crate::app::App;
 use crate::assets::Loaded;
 use crate::assets::file::FileSource;
+use crate::assets::pack_http::PackSource;
 use crate::assets::thread::ThreadLoader;
 use crate::controls::Button;
 use crate::render;
@@ -30,23 +31,48 @@ use super::dir_store::DirStore;
 
 /// One frame of the game.
 const FRAME: Duration = Duration::from_nanos(1_000_000_000 / 60);
+/// Concurrent HTTP workers when streaming a remote web pack: hides network latency across the
+/// 178 startup scripts while keeping memory flat (4 reusable download buffers).
+const PACK_WORKERS: usize = 4;
 
-/// Runs the app on the game files of `usrdir` until its window closes, keeping the save data
-/// in `saves`. `hint` is shown if the game files are missing; `seed` drives the scripts'
-/// random numbers.
+/// Where native builds (PC and Android) read the game's files from.
+pub enum DataSource {
+    /// Local `USRDIR/` folder containing `.mpk` archives.
+    Local(PathBuf),
+    /// Remote web pack over HTTP(S), with an optional persistent write-through disk cache.
+    Pack { url: String, cache: Option<PathBuf> },
+}
+
+impl DataSource {
+    /// Starts background loading thread(s) for this source.
+    ///
+    /// # Errors
+    /// Invalid pack URL, or a worker thread cannot be started.
+    pub fn spawn(self, deliver: impl Fn(Loaded) + Send + Sync + 'static) -> Result<ThreadLoader> {
+        match self {
+            Self::Local(usrdir) => ThreadLoader::spawn(FileSource::new(usrdir), deliver),
+            Self::Pack { url, cache } => {
+                ThreadLoader::spawn_pool(PackSource::new(url, cache)?, PACK_WORKERS, deliver)
+            }
+        }
+    }
+}
+
+/// Runs the app on `source` until its window closes, keeping the save data in `saves`. `hint`
+/// is shown if the game files are missing; `seed` drives the scripts' random numbers.
 ///
 /// # Errors
-/// The event loop fails, or the GPU cannot be set up.
+/// The event loop fails, the source cannot be set up, or the GPU cannot be set up.
 pub fn run(
     event_loop: EventLoop<Loaded>,
-    usrdir: PathBuf,
+    source: DataSource,
     saves: PathBuf,
     hint: String,
     seed: u32,
 ) -> Result<()> {
     event_loop.set_control_flow(ControlFlow::Wait);
     let proxy = event_loop.create_proxy();
-    let loader = ThreadLoader::spawn(FileSource::new(usrdir), move |loaded| {
+    let loader = source.spawn(move |loaded| {
         // Fails only once the event loop is gone, when results no longer matter.
         let _ = proxy.send_event(loaded);
     })?;

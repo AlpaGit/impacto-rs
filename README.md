@@ -108,6 +108,8 @@ On Linux or macOS, standard `cargo test --workspace` and `cargo build --release`
 
 ```sh
 ./x.sh run --release -p sg0-app -- "<path-to-STEINS;GATE 0>/USRDIR"
+# Or stream from your own web pack (with persistent offline disk cache):
+./x.sh run --release -p sg0-app -- "https://<your-host>/pack/"
 ```
 
 Headless offline capture (for testing without opening a window):
@@ -213,7 +215,10 @@ sg0 verify  <USRDIR>                           # decompress every archive and ve
 7. **Movies (`sg0-movies`, `sg0-movie-convert`)**: `Game.exe` movie table, VM integration,
    32-bit `.bk2` to `.mp4` converter, and web `<video>` playback (regular and alpha-stacked
    overlay movies, 30 fps position sync, `SoundCut`, and movie volume) are complete.
-8. **Android**: arm64 APK builds and boots with 48 kHz audio and touch input.
+8. **Android**: arm64 APK builds and boots with 48 kHz audio, touch input, and either local
+   `USRDIR/` archives or remote HTTP(S) web pack streaming (`pack_url.txt` or build-time
+   `SG0_PACK_URL`) with a persistent offline disk cache (`pack-cache/`) and 4 parallel loader
+   workers.
 
 ## License
 

@@ -3,6 +3,9 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="org.impacto.sg0">
 
+    <!-- Optional remote web pack streaming (pack_url.txt or SG0_PACK_URL). -->
+    <uses-permission android:name="android.permission.INTERNET" />
+
     <!-- wgpu's Android backend is Vulkan. -->
     <uses-feature
         android:name="android.hardware.vulkan.version"

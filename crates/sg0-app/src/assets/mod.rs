@@ -18,8 +18,9 @@ mod dds;
 pub mod file;
 #[cfg(target_arch = "wasm32")]
 pub mod http;
-#[cfg(not(target_os = "android"))]
 pub mod pack;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod pack_http;
 #[cfg(any(target_arch = "wasm32", test))]
 pub mod range;
 #[cfg(not(target_arch = "wasm32"))]

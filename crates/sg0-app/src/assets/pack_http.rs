@@ -1,0 +1,502 @@
+//! The web pack over HTTP(S) for native platforms (PC and Android), with a persistent
+//! write-through disk cache (`pack-cache/`).
+//!
+//! Shares the exact `manifest.txt` and `index-<hash>.txt` format and lookup logic with
+//! [`super::http`] (see `WEBPACK.md`):
+//! - `manifest.txt` is fetched network-first and cached on disk for offline fallback.
+//! - Content-addressed indexes (`<archive>/index-<hash>.txt`) and entries (`<archive>/<file>`)
+//!   are read from disk cache first; on a miss they are fetched with `Accept-Encoding: gzip`
+//!   and written atomically (`.tmp` + rename) into the cache.
+//! - [`PackSource`] is `Send + Sync` so a pool of loader threads shares one keep-alive
+//!   connection pool and downloads concurrently without locking across network I/O.
+
+use std::collections::HashMap;
+use std::fs::{self, File};
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::Duration;
+
+use anyhow::{Context, Result, anyhow, ensure};
+use ureq::tls::{RootCerts, TlsConfig, TlsProvider};
+
+use super::pack::{self, ArchiveIndex, MANIFEST, PackEntry};
+use super::{Archive, EntryInfo, FileId, Source};
+
+/// Upper bound on a manifest or archive index file (16 MiB); protects against runaway bodies.
+const MAX_TEXT_BYTES: u64 = 16 * 1024 * 1024;
+/// Unique suffix for temporary files so concurrent workers never collide on `.tmp` writes.
+static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Streams a web pack over HTTP(S) with an optional persistent write-through disk cache.
+pub struct PackSource {
+    /// Base URL, always ending with `/`.
+    base: String,
+    /// Persistent cache directory (`<files>/pack-cache`), or `None` to disable disk caching.
+    cache: Option<PathBuf>,
+    /// Shared HTTP/1.1 + TLS keep-alive pool across worker threads.
+    agent: ureq::Agent,
+    /// Loaded once; mutex prevents parallel startup workers from fetching `manifest.txt` twice.
+    manifest: Mutex<Option<Arc<Vec<ArchiveIndex>>>>,
+    /// Cached parsed archive indexes; read lock only for lookups, never held across I/O.
+    indexes: RwLock<HashMap<Archive, Arc<Vec<PackEntry>>>>,
+}
+
+impl PackSource {
+    /// Creates a source for `base` (`http://...` or `https://...`), storing downloaded files
+    /// under `cache` when provided.
+    ///
+    /// # Errors
+    /// `base` is not an `http://` or `https://` URL.
+    pub fn new(mut base: String, cache: Option<PathBuf>) -> Result<Self> {
+        ensure!(
+            base.starts_with("http://") || base.starts_with("https://"),
+            "pack URL must start with http:// or https://: {base:?}"
+        );
+        if !base.ends_with('/') {
+            base.push('/');
+        }
+        // Install rustls's ring CryptoProvider once; Err means another caller already did.
+        #[allow(
+            deprecated,
+            reason = "ring avoids aws-lc-sys's CMake/NASM build requirements on Windows and Android"
+        )]
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let tls = TlsConfig::builder()
+            .provider(TlsProvider::Rustls)
+            .root_certs(RootCerts::WebPki)
+            .build();
+        let config = ureq::Agent::config_builder()
+            .tls_config(tls)
+            .timeout_connect(Some(Duration::from_secs(15)))
+            .timeout_recv_response(Some(Duration::from_secs(30)))
+            .timeout_recv_body(Some(Duration::from_secs(120)))
+            .max_idle_connections_per_host(8)
+            .build();
+        Ok(Self {
+            base,
+            cache,
+            agent: config.into(),
+            manifest: Mutex::new(None),
+            indexes: RwLock::new(HashMap::new()),
+        })
+    }
+
+    fn cache_path(&self, rel: &str) -> Option<PathBuf> {
+        self.cache.as_ref().map(|dir| dir.join(rel))
+    }
+
+    fn manifest(&self) -> Result<Arc<Vec<ArchiveIndex>>> {
+        let mut slot = self
+            .manifest
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(manifest) = slot.as_ref() {
+            return Ok(Arc::clone(manifest));
+        }
+        let url = format!("{}{MANIFEST}", self.base);
+        let parsed = match self.fetch_text(&url, true) {
+            Ok(text) => {
+                let parsed = pack::parse_manifest(&text).with_context(|| url.clone())?;
+                if let Some(path) = self.cache_path(MANIFEST) {
+                    write_atomic_best_effort(&path, text.as_bytes());
+                }
+                parsed
+            }
+            Err(net_err) => {
+                // Offline fallback: use the previously cached manifest if present and valid.
+                if let Some(path) = self.cache_path(MANIFEST)
+                    && let Ok(cached) = fs::read_to_string(&path)
+                    && let Ok(parsed) = pack::parse_manifest(&cached)
+                {
+                    tracing::warn!(%net_err, path = %path.display(), "using cached pack manifest");
+                    parsed
+                } else {
+                    return Err(net_err);
+                }
+            }
+        };
+        let manifest = Arc::new(parsed);
+        *slot = Some(Arc::clone(&manifest));
+        Ok(manifest)
+    }
+
+    fn index_of(&self, archive: Archive) -> Result<Arc<Vec<PackEntry>>> {
+        {
+            let guard = self
+                .indexes
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(index) = guard.get(&archive) {
+                return Ok(Arc::clone(index));
+            }
+        }
+        let manifest = self.manifest()?;
+        let rel = pack::lookup_index(&manifest, archive)?;
+        let parsed = self.load_index(rel)?;
+        let index = Arc::new(parsed);
+        let mut guard = self
+            .indexes
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let entry = guard.entry(archive).or_insert_with(|| Arc::clone(&index));
+        Ok(Arc::clone(entry))
+    }
+
+    fn load_index(&self, rel: &str) -> Result<Vec<PackEntry>> {
+        if let Some(path) = self.cache_path(rel)
+            && let Ok(cached) = fs::read_to_string(&path)
+        {
+            match pack::parse_index(&cached) {
+                Ok(parsed) => return Ok(parsed),
+                Err(error) => {
+                    tracing::warn!(%error, path = %path.display(), "ignoring corrupted cached index");
+                }
+            }
+        }
+        let url = format!("{}{rel}", self.base);
+        let text = self.fetch_text(&url, false)?;
+        let parsed = pack::parse_index(&text).with_context(|| url.clone())?;
+        if let Some(path) = self.cache_path(rel) {
+            write_atomic_best_effort(&path, text.as_bytes());
+        }
+        Ok(parsed)
+    }
+
+    fn fetch_text(&self, url: &str, no_cache: bool) -> Result<String> {
+        let mut buf = Vec::new();
+        self.fetch_into(url, no_cache, MAX_TEXT_BYTES, &mut buf)?;
+        String::from_utf8(buf).map_err(|_| anyhow!("{url} is not UTF-8 text"))
+    }
+
+    /// GETs `url` into `buf` (cleared first, capacity reused). `ureq`'s `gzip` feature sends
+    /// `Accept-Encoding: gzip` and decompresses gzipped responses transparently.
+    fn fetch_into(&self, url: &str, no_cache: bool, limit: u64, buf: &mut Vec<u8>) -> Result<()> {
+        let mut req = self.agent.get(url);
+        if no_cache {
+            req = req.header("Cache-Control", "no-cache");
+        }
+        let response = req
+            .call()
+            .map_err(|error| anyhow!("serveur injoignable ({url}) : {error}"))?;
+        let body = response.into_body();
+        // `into_reader` has no 10 MiB cap (font_a.dds is 16 MiB); `take` bounds memory instead.
+        let mut reader = body.into_reader().take(limit);
+        buf.clear();
+        reader
+            .read_to_end(buf)
+            .with_context(|| format!("transfert interrompu ({url})"))?;
+        Ok(())
+    }
+}
+
+impl Source for PackSource {
+    async fn index(&self, archive: Archive) -> Result<Vec<EntryInfo>> {
+        let index = self.index_of(archive)?;
+        Ok(pack::entry_infos(&index))
+    }
+
+    async fn read(&self, archive: Archive, id: FileId, mut buf: Vec<u8>) -> Result<Vec<u8>> {
+        let index = self.index_of(archive)?;
+        let entry = pack::lookup_entry(&index, archive, id)?;
+        let rel = format!("{}/{}", archive.0, entry.file);
+        if let Some(path) = self.cache_path(&rel)
+            && read_cached(&path, entry.size, &mut buf)
+        {
+            return Ok(buf);
+        }
+        let url = format!("{}{rel}", self.base);
+        // Reserve the expected size once so read_to_end avoids repeated reallocations.
+        if let Ok(expected) = usize::try_from(entry.size)
+            && buf.capacity() < expected
+        {
+            buf.reserve(expected - buf.len());
+        }
+        self.fetch_into(&url, false, entry.size.saturating_add(1), &mut buf)?;
+        ensure!(
+            buf.len() as u64 == entry.size,
+            "{url}: {} bytes received, {} expected",
+            buf.len(),
+            entry.size
+        );
+        if let Some(path) = self.cache_path(&rel) {
+            write_atomic_best_effort(&path, &buf);
+        }
+        Ok(buf)
+    }
+}
+
+/// Reads a cached file into `buf` (reusing its capacity) if it exists and has `expected_size`.
+fn read_cached(path: &Path, expected_size: u64, buf: &mut Vec<u8>) -> bool {
+    let Ok(mut file) = File::open(path) else {
+        return false;
+    };
+    if let Ok(meta) = file.metadata()
+        && meta.len() != expected_size
+    {
+        tracing::warn!(
+            path = %path.display(),
+            got = meta.len(),
+            expected = expected_size,
+            "ignoring cached pack file with unexpected size"
+        );
+        return false;
+    }
+    buf.clear();
+    if let Ok(expected) = usize::try_from(expected_size)
+        && buf.capacity() < expected
+    {
+        buf.reserve(expected - buf.len());
+    }
+    match file.read_to_end(buf) {
+        Ok(_) if buf.len() as u64 == expected_size => true,
+        Ok(got) => {
+            tracing::warn!(
+                path = %path.display(),
+                got,
+                expected = expected_size,
+                "ignoring short cached pack file"
+            );
+            false
+        }
+        Err(error) => {
+            tracing::warn!(%error, path = %path.display(), "cannot read cached pack file");
+            false
+        }
+    }
+}
+
+/// Writes `bytes` to `dest` via a sibling temporary file + rename. Logs on failure and leaves
+/// no partial file behind so gameplay continues even if storage is full.
+fn write_atomic_best_effort(dest: &Path, bytes: &[u8]) {
+    if let Err(error) = write_atomic(dest, bytes) {
+        tracing::warn!(%error, path = %dest.display(), "cannot write pack cache entry");
+    }
+}
+
+fn write_atomic(dest: &Path, bytes: &[u8]) -> Result<()> {
+    if let Some(parent) = dest.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let name = dest.file_name().and_then(|n| n.to_str()).unwrap_or("entry");
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = dest.with_file_name(format!(".{name}.{seq}.tmp"));
+    let write_res = (|| -> Result<()> {
+        let mut file = File::create(&tmp)?;
+        file.write_all(bytes)?;
+        file.flush()?;
+        Ok(())
+    })();
+    if let Err(error) = write_res {
+        let _ = fs::remove_file(&tmp);
+        return Err(error);
+    }
+    if let Err(error) = fs::rename(&tmp, dest) {
+        // On Windows, renaming over an existing file fails: if another worker cached the same
+        // content-addressed entry concurrently, or manifest.txt already exists, replace it.
+        if dest.is_file() {
+            if name == MANIFEST {
+                let _ = fs::remove_file(dest);
+                if fs::rename(&tmp, dest).is_ok() {
+                    return Ok(());
+                }
+            } else {
+                let _ = fs::remove_file(&tmp);
+                return Ok(());
+            }
+        }
+        let _ = fs::remove_file(&tmp);
+        return Err(error.into());
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{BufRead, BufReader};
+    use std::net::TcpListener;
+    use std::sync::atomic::AtomicUsize;
+
+    use flate2::Compression;
+    use flate2::write::GzEncoder;
+
+    use super::*;
+
+    struct TestServer {
+        base: String,
+        hits: Arc<AtomicUsize>,
+        stop: Arc<AtomicUsize>,
+        handle: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl TestServer {
+        fn start(routes: HashMap<String, (Vec<u8>, bool)>) -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let hits = Arc::new(AtomicUsize::new(0));
+            let stop = Arc::new(AtomicUsize::new(0));
+            let hits_bg = Arc::clone(&hits);
+            let stop_bg = Arc::clone(&stop);
+            let handle = std::thread::spawn(move || {
+                while stop_bg.load(Ordering::Relaxed) == 0 {
+                    let Ok((mut stream, _)) = listener.accept() else {
+                        std::thread::sleep(Duration::from_millis(5));
+                        continue;
+                    };
+                    stream.set_nonblocking(false).unwrap();
+                    let mut reader = BufReader::new(stream.try_clone().unwrap());
+                    let mut req_line = String::new();
+                    if reader.read_line(&mut req_line).is_err() {
+                        continue;
+                    }
+                    let path = req_line.split_whitespace().nth(1).unwrap_or("/").to_owned();
+                    let mut accepts_gzip = false;
+                    loop {
+                        let mut line = String::new();
+                        if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                            break;
+                        }
+                        if line.to_ascii_lowercase().starts_with("accept-encoding:")
+                            && line.to_ascii_lowercase().contains("gzip")
+                        {
+                            accepts_gzip = true;
+                        }
+                    }
+                    hits_bg.fetch_add(1, Ordering::Relaxed);
+                    match routes.get(&path) {
+                        Some((body, gzip)) if *gzip && accepts_gzip => {
+                            let mut enc = GzEncoder::new(Vec::new(), Compression::fast());
+                            enc.write_all(body).unwrap();
+                            let compressed = enc.finish().unwrap();
+                            let head = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                compressed.len()
+                            );
+                            let _ = stream.write_all(head.as_bytes());
+                            let _ = stream.write_all(&compressed);
+                        }
+                        Some((body, _)) => {
+                            let head = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                body.len()
+                            );
+                            let _ = stream.write_all(head.as_bytes());
+                            let _ = stream.write_all(body);
+                        }
+                        None => {
+                            let _ = stream.write_all(
+                                b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                            );
+                        }
+                    }
+                }
+            });
+            Self {
+                base: format!("http://{addr}/pack/"),
+                hits,
+                stop,
+                handle: Some(handle),
+            }
+        }
+
+        fn shutdown(&mut self) {
+            self.stop.store(1, Ordering::Relaxed);
+            if let Some(h) = self.handle.take() {
+                let _ = h.join();
+            }
+        }
+    }
+
+    impl Drop for TestServer {
+        fn drop(&mut self) {
+            self.shutdown();
+        }
+    }
+
+    fn temp_cache_dir(label: &str) -> PathBuf {
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "sg0-pack-http-{label}-{}-{seq}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn streams_gzip_and_serves_offline_from_disk_cache() {
+        let payload = b"hello steins;gate 0 pack payload repeated repeated repeated".to_vec();
+        let manifest = "sg0-pack 1\nscript script/index-0123.txt\n"
+            .as_bytes()
+            .to_vec();
+        let index = format!(
+            "sg0-pack-index 1\n0\t{}\torig\tabcd.scx\t_startup.scx\n",
+            payload.len()
+        )
+        .into_bytes();
+        let mut routes = HashMap::new();
+        routes.insert("/pack/manifest.txt".into(), (manifest, false));
+        routes.insert("/pack/script/index-0123.txt".into(), (index, true));
+        routes.insert("/pack/script/abcd.scx".into(), (payload.clone(), true));
+
+        let mut server = TestServer::start(routes);
+        let cache = temp_cache_dir("offline");
+
+        // Cold load: fetches manifest, gzipped index, and gzipped entry from server.
+        let source = PackSource::new(server.base.clone(), Some(cache.clone())).unwrap();
+        let entries = pollster::block_on(source.index(Archive::SCRIPT)).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].name, "_startup.scx");
+        let got = pollster::block_on(source.read(Archive::SCRIPT, FileId(0), Vec::new())).unwrap();
+        assert_eq!(got, payload);
+        assert_eq!(server.hits.load(Ordering::Relaxed), 3);
+
+        // Shut the server down: a brand-new PackSource must work completely offline from cache.
+        let base = server.base.clone();
+        server.shutdown();
+        let offline = PackSource::new(base, Some(cache.clone())).unwrap();
+        let entries2 = pollster::block_on(offline.index(Archive::SCRIPT)).unwrap();
+        assert_eq!(entries2.len(), 1);
+        let got2 =
+            pollster::block_on(offline.read(Archive::SCRIPT, FileId(0), Vec::new())).unwrap();
+        assert_eq!(got2, payload);
+
+        let _ = fs::remove_dir_all(&cache);
+    }
+
+    #[test]
+    fn corrupted_cached_file_refetches_from_network() {
+        let payload = b"valid-bytes-12345".to_vec();
+        let manifest = "sg0-pack 1\nscript script/index-aaaa.txt\n"
+            .as_bytes()
+            .to_vec();
+        let index = format!(
+            "sg0-pack-index 1\n7\t{}\torig\tdeadbeef.scx\ttest.scx\n",
+            payload.len()
+        )
+        .into_bytes();
+        let mut routes = HashMap::new();
+        routes.insert("/pack/manifest.txt".into(), (manifest, false));
+        routes.insert("/pack/script/index-aaaa.txt".into(), (index, false));
+        routes.insert("/pack/script/deadbeef.scx".into(), (payload.clone(), false));
+
+        let server = TestServer::start(routes);
+        let cache = temp_cache_dir("corrupt");
+        fs::create_dir_all(cache.join("script")).unwrap();
+        // Truncated cached entry: size mismatch must trigger a clean re-fetch.
+        fs::write(cache.join("script/deadbeef.scx"), b"short").unwrap();
+
+        let source = PackSource::new(server.base.clone(), Some(cache.clone())).unwrap();
+        let got = pollster::block_on(source.read(Archive::SCRIPT, FileId(7), Vec::new())).unwrap();
+        assert_eq!(got, payload);
+        assert_eq!(
+            fs::read(cache.join("script/deadbeef.scx")).unwrap(),
+            payload
+        );
+
+        let _ = fs::remove_dir_all(&cache);
+    }
+}

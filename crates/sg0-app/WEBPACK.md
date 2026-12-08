@@ -114,3 +114,8 @@ gzip, et répondent aux requêtes par plages d'octets (`Range` / `206 Partial Co
 fichiers précompressés (`gzip_static on;` pour nginx, `file_server { precompressed gzip }` pour
 Caddy) et les plages d'octets activées (elles le sont par défaut sur nginx et Caddy). Sans
 précompression, le jeu marche aussi, il télécharge seulement plus.
+
+Les versions natives (PC et Android) lisent aussi ce paquet en HTTP(S) avec un cache disque
+persistant (`pack-cache/`, hors-ligne une fois téléchargé) : `sg0-app https://<hôte>/pack/`
+sur PC, et sur Android via `files/pack_url.txt` (ou la variable de build `SG0_PACK_URL`,
+jamais inscrite dans le dépôt).

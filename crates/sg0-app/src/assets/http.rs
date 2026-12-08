@@ -13,7 +13,7 @@ use wasm_bindgen::{JsCast, JsValue};
 use wasm_bindgen_futures::JsFuture;
 use web_sys::{RequestCache, RequestInit, Response, WorkerGlobalScope};
 
-use super::pack::{self, ArchiveIndex, Format, MANIFEST, PackEntry};
+use super::pack::{self, ArchiveIndex, MANIFEST, PackEntry};
 use super::{Archive, EntryInfo, FileId, Source};
 
 pub struct PackSource {
@@ -56,11 +56,7 @@ impl PackSource {
             return Ok(Rc::clone(index));
         }
         let manifest = self.manifest().await?;
-        let path = &manifest
-            .iter()
-            .find(|a| a.archive == archive.0)
-            .with_context(|| format!("the pack has no {} archive", archive.0))?
-            .index;
+        let path = pack::lookup_index(&manifest, archive)?;
         let url = format!("{}{path}", self.base);
         let text = fetch_text(&url, RequestCache::Default).await?;
         let index = Rc::new(pack::parse_index(&text).with_context(|| url.clone())?);
@@ -72,30 +68,12 @@ impl PackSource {
 impl Source for PackSource {
     async fn index(&self, archive: Archive) -> Result<Vec<EntryInfo>> {
         let index = self.index_of(archive).await?;
-        Ok(index
-            .iter()
-            .map(|e| EntryInfo {
-                id: e.id,
-                name: e.name.clone(),
-                size: e.size,
-            })
-            .collect())
+        Ok(pack::entry_infos(&index))
     }
 
     async fn read(&self, archive: Archive, id: FileId, buf: Vec<u8>) -> Result<Vec<u8>> {
         let index = self.index_of(archive).await?;
-        // Indexes are sorted by id (checked when parsed).
-        let entry = index
-            .binary_search_by_key(&id, |e| e.id)
-            .map(|i| &index[i])
-            .map_err(|_| anyhow!("the pack has no file {} in {}", id.0, archive.0))?;
-        if entry.format != Format::Orig {
-            bail!(
-                "{} is packed as \"{}\", which this version cannot read",
-                entry.name,
-                entry.format.as_str()
-            );
-        }
+        let entry = pack::lookup_entry(&index, archive, id)?;
         let url = format!("{}{}/{}", self.base, archive.0, entry.file);
         let bytes = fetch(&url, RequestCache::Default, buf).await?;
         ensure!(
