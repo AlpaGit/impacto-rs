@@ -14,7 +14,7 @@ use crate::font::{self, Font, Sheet};
 use crate::layout;
 use crate::menu;
 use crate::render::{Filter, QuadBatch, Renderer};
-use crate::scene::Scene;
+use crate::scene::{HostRequest, Scene};
 use crate::screens::Screens;
 use crate::sound::Sound;
 use crate::storage::{self, Job, Key, SaveStore};
@@ -239,7 +239,7 @@ impl<L: Loader> App<L> {
                 input.keys_pressed = pad.keys_pressed.into();
                 input.mouse_pressed = pad.mouse_pressed;
                 input.wheel = pad.menu.wheel;
-                input.skip |= self.controls.held(Action::SKIP);
+                self.dirty |= scene.take_reveal_press(vm, &mut input);
                 screens.set_input(pad.menu);
                 let result = vm.frame_with(
                     &input,
@@ -296,7 +296,9 @@ impl<L: Loader> App<L> {
         self.redraw_needed()
     }
 
-    /// Click, tap, Enter or Space. Returns whether the screen changed.
+    /// Goes on as if the player clicked, without a button (the offline capture). Returns
+    /// whether the screen changed.
+    #[cfg(not(any(target_os = "android", target_arch = "wasm32")))]
     pub fn advance(&mut self) -> bool {
         if let Some(State::Running(game)) = &mut self.state {
             let scene = &mut game.scene;
@@ -306,7 +308,8 @@ impl<L: Loader> App<L> {
     }
 
     /// A key went down or up; `code` is its W3C name ("KeyW", "Enter"). Keys the game binds
-    /// reach the pad; Enter and Space also advance, the arrows move between choices.
+    /// reach the pad and the keyboard actions; Enter and Space also pick a choice, the
+    /// arrows move between them.
     pub fn key(&mut self, code: &str, down: bool) -> bool {
         let Some(action) = Action::of_key(code) else {
             return false;
@@ -315,7 +318,7 @@ impl<L: Loader> App<L> {
         self.controls.key(action, down);
         match action {
             _ if !pressed => self.redraw_needed(),
-            Action::ACCEPT => self.advance(),
+            Action::ACCEPT => self.accept(),
             Action::UP => self.select(false),
             Action::DOWN => self.select(true),
             _ => self.redraw_needed(),
@@ -331,18 +334,32 @@ impl<L: Loader> App<L> {
     }
 
     /// A mouse button or a finger went down or up where [`Self::point`] last put the
-    /// pointer. The primary one also clicks: on a choice it picks it, elsewhere it advances.
+    /// pointer. A click on a choice picks it; the VM takes the others.
     pub fn button(&mut self, button: Button, down: bool) -> bool {
         self.controls.button(button, down);
-        if let (Button::Primary, true, Some(State::Running(game))) = (button, down, &mut self.state)
+        if let (Button::Primary, true, Some(State::Running(game)), Some([x, y])) =
+            (button, down, &mut self.state, self.controls.pointer())
         {
-            let scene = &mut game.scene;
-            match self.controls.pointer() {
-                Some([x, y]) => self.dirty |= scene.click(x, y),
-                None => self.dirty |= scene.advance(),
-            }
+            self.dirty |= game.scene.click(x, y);
         }
         self.redraw_needed()
+    }
+
+    /// Enter or Space: picks the highlighted choice.
+    fn accept(&mut self) -> bool {
+        if let Some(State::Running(game)) = &mut self.state {
+            self.dirty |= game.scene.accept();
+        }
+        self.redraw_needed()
+    }
+
+    /// What the scripts asked of the platform since the last call: quit, or swap full
+    /// screen and window.
+    pub fn take_request(&mut self) -> Option<HostRequest> {
+        match &mut self.state {
+            Some(State::Running(game)) => game.scene.request.take(),
+            _ => None,
+        }
     }
 
     /// Mouse wheel notches, positive away from the player.

@@ -46,6 +46,8 @@ function step(now) {
   if (frames > 0) {
     app.tick(frames);
     report();
+    const request = app.takeRequest();
+    if (request) self.postMessage({ type: 'host', request });
   }
   nextFrame(step);
 }

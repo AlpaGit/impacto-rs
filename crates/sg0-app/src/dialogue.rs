@@ -91,8 +91,8 @@ pub struct Dialogue {
     show_all: bool,
     /// The line has a voice (the text speed may follow it).
     voiced: bool,
-    /// The VM waits for the player to read the line.
-    pub waits: bool,
+    /// The VM waits for the player to read the line (flag 1251, raised by `MesMain`).
+    waits: bool,
     /// Window opacity, 0 to 256.
     window: u16,
     icon_frame: u8,
@@ -144,7 +144,6 @@ impl Dialogue {
         self.progress = 0;
         self.show_all = false;
         self.voiced = voiced;
-        self.waits = true;
     }
 
     /// The window closed: its line goes.
@@ -152,7 +151,6 @@ impl Dialogue {
         self.line.clear();
         self.alphas.clear();
         self.name.clear();
-        self.waits = false;
     }
 
     fn revealed(&self) -> bool {
@@ -181,8 +179,9 @@ impl Dialogue {
             256
         };
         let icon_alt = ICON_ALT_FLAGS.iter().all(|&f| vm.flag(f).unwrap_or(false));
-        changed |= (ui, icon_alt) != (self.ui, self.icon_alt);
-        (self.ui, self.icon_alt) = (ui, icon_alt);
+        let waits = vm.flag(vars::SF_SHOWWAITICON).unwrap_or(false);
+        changed |= (ui, icon_alt, waits) != (self.ui, self.icon_alt, self.waits);
+        (self.ui, self.icon_alt, self.waits) = (ui, icon_alt, waits);
 
         if !self.revealed() {
             let config = vm.config();
@@ -195,7 +194,7 @@ impl Dialogue {
             changed = true;
         }
 
-        // `Game.exe` turns the icon while flag 1251 is up: the line is whole and waits.
+        // `Game.exe` turns the icon while flag 1251 is up and the line is whole.
         if self.icon_shown() {
             self.icon_tick += 1;
             if self.icon_tick >= ICON_TICKS {
@@ -238,7 +237,12 @@ impl Dialogue {
         self.waits && self.revealed() && self.window == WINDOW_OPEN
     }
 
-    /// A click while the line fades in shows it whole (its glyphs fade in together);
+    /// The line is still coming out, and an advance would show it whole.
+    pub fn revealing(&self) -> bool {
+        !self.line.is_empty() && !self.revealed() && !self.show_all
+    }
+
+    /// An advance while the line fades in shows it whole (its glyphs fade in together);
     /// returns whether it did.
     pub fn show_all(&mut self) -> bool {
         if self.revealed() || self.show_all {

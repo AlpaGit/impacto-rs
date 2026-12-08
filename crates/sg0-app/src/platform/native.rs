@@ -16,7 +16,7 @@ use winit::event::{
 };
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{KeyCode, PhysicalKey};
-use winit::window::{Window, WindowId};
+use winit::window::{Fullscreen, Window, WindowId};
 
 use crate::app::App;
 use crate::assets::Loaded;
@@ -24,6 +24,7 @@ use crate::assets::file::FileSource;
 use crate::assets::thread::ThreadLoader;
 use crate::controls::Button;
 use crate::render;
+use crate::scene::HostRequest;
 
 use super::dir_store::DirStore;
 
@@ -240,6 +241,18 @@ impl Shell {
             *done = due;
             if app.tick(frames) {
                 window.request_redraw();
+            }
+            match app.take_request() {
+                Some(HostRequest::Exit) => event_loop.exit(),
+                // Android is always full screen.
+                Some(HostRequest::ToggleFullScreen) if !cfg!(target_os = "android") => {
+                    let full = window
+                        .fullscreen()
+                        .is_none()
+                        .then_some(Fullscreen::Borderless(None));
+                    window.set_fullscreen(full);
+                }
+                _ => {}
             }
         }
         // FRAME is 16.7 ms: the product stays far below u32::MAX frames.

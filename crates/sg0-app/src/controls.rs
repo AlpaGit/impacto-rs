@@ -128,8 +128,6 @@ impl Action {
     pub const DOWN: Self = Self(1);
     /// The pad's A: Enter and Space.
     pub const ACCEPT: Self = Self(4);
-    /// Fast forward while held (`Game.exe` action 0x32, the Ctrl keys).
-    pub const SKIP: Self = Self(0x32);
 
     /// The action a physical key is bound to by default; `code` is its W3C name ("KeyW",
     /// "ArrowUp", "NumpadEnter").
@@ -331,10 +329,12 @@ mod tests {
     }
 
     #[test]
-    fn skip_is_an_action_of_its_own() {
+    fn ctrl_is_a_keyboard_action_without_pad_bits() {
         let mut controls = Controls::default();
         controls.key(action("ControlLeft"), true);
-        assert!(controls.held(Action::SKIP));
-        assert_eq!(controls.frame().held, 0);
+        let frame = controls.frame();
+        // Action 0x32, which the VM reads as fast forward (`Game.exe` 0x48A12F).
+        assert_eq!(frame.keys_held, 1 << 0x32);
+        assert_eq!(frame.held, 0);
     }
 }

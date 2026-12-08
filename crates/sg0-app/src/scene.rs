@@ -5,6 +5,7 @@
 
 use impacto_vm::save::{SaveKind, StorageRequest};
 use impacto_vm::{DrawItem, Input, MAX_THREADS, MoviePosition, Text, Vm, VmEvent, pad, vars};
+use sg0_menus::script::{SW_SYSMENUSHOW, SW_SYSMESALPHA};
 use sg0_menus::{DrawList, Surface};
 
 use crate::assets::{Archive, FileId, Loader, Request};
@@ -116,6 +117,8 @@ pub struct Scene<L> {
     pub storage: Option<StorageRequest>,
     /// Slots written this frame, whose pictures the app takes.
     pub written: Vec<(SaveKind, u8)>,
+    /// What the scripts asked of the platform, for the app to hand on.
+    pub request: Option<HostRequest>,
     /// Textures dropped this frame, freed by the owner of the renderer.
     pub freed: Vec<TextureId>,
     /// Requests in flight.
@@ -145,6 +148,7 @@ impl<L: Loader> Scene<L> {
             storage: None,
             // A save and an automatic save in one frame at most.
             written: Vec::with_capacity(2),
+            request: None,
             freed: Vec::new(),
             pending: 0,
             error: None,
@@ -181,8 +185,9 @@ impl<L: Loader> Scene<L> {
                 });
             }
             // The window fades with the open flag the VM sets (see `Dialogue::frame`).
-            VmEvent::Window { open: false, .. } => self.dialogue.waits = false,
             VmEvent::Storage(request) => self.storage = Some(request),
+            VmEvent::Exit => self.request = Some(HostRequest::Exit),
+            VmEvent::ScreenChange => self.request = Some(HostRequest::ToggleFullScreen),
             // TEMP: the save icon of `icon` (waits for: the HUD, draw type 6).
             VmEvent::SlotWritten { kind, slot, .. } => self.written.push((kind, slot)),
             VmEvent::Background { slot, id } => {
@@ -449,35 +454,67 @@ impl<L: Loader> Scene<L> {
         self.dialogue.ready()
     }
 
-    /// Click, tap, Enter or Space: picks the choice, shows the whole line, or goes on.
+    /// Goes on without a button: the offline capture reads its lines this way. Picks the
+    /// highlighted choice when there are some.
+    #[cfg(not(any(target_os = "android", target_arch = "wasm32")))]
     pub fn advance(&mut self) -> bool {
-        if !self.choices.is_empty() {
-            self.next.answer = Some(self.selected as i32);
-            self.choices.clear();
+        if self.accept() {
             return true;
         }
-        if self.dialogue.show_all() {
-            return true;
-        }
-        // The button is both the pad's A and the message input, as in Game.exe; the VM decides
-        // what it ends: a line, a key wait (flag 1205), a logo.
         self.next.advance = true;
-        self.next.pressed |= pad::A;
-        self.dialogue.waits = false;
         false
     }
 
-    /// A click at design coordinates: on a choice it picks it.
-    pub fn click(&mut self, x: f32, y: f32) -> bool {
-        if let Some(i) = self.choices.iter().position(|c| {
-            let [cx, cy, w, h] = c.area;
-            (cx..cx + w).contains(&x) && (cy..cy + h).contains(&y)
-        }) {
-            self.selected = i;
-        } else if !self.choices.is_empty() {
+    /// Enter or Space: picks the highlighted choice, if any. Otherwise the press goes to the
+    /// VM as the pad's A.
+    pub fn accept(&mut self) -> bool {
+        if self.choices.is_empty() {
             return false;
         }
-        self.advance()
+        self.next.answer = Some(self.selected as i32);
+        self.choices.clear();
+        true
+    }
+
+    /// A click at design coordinates: on a choice it picks it. Otherwise the click goes to
+    /// the VM, which advances with it.
+    pub fn click(&mut self, x: f32, y: f32) -> bool {
+        let Some(i) = self.choices.iter().position(|c| {
+            let [cx, cy, w, h] = c.area;
+            (cx..cx + w).contains(&x) && (cy..cy + h).contains(&y)
+        }) else {
+            return false;
+        };
+        self.selected = i;
+        self.accept()
+    }
+
+    /// The text display takes an advance while the line is still coming out: the line
+    /// shows whole, and the press does not end it. The VM's message wait would take it
+    /// otherwise, as it cannot see the text. Read where the game reads the message input
+    /// (0x489E10: game state, no global system message, the window not hidden) and when no
+    /// menu or message box is up. Returns whether it did.
+    pub fn take_reveal_press(&mut self, vm: &Vm, input: &mut Input) -> bool {
+        let word = |i| vm.global(i).unwrap_or(0);
+        let reading = word(vars::SW_GAMESTATE) & 5 == 1
+            && word(vars::SW_GLOBALSYSMES) == 0xFF
+            && !vm.flag(vars::SF_UIHIDDEN).unwrap_or(false)
+            && word(SW_SYSMENUSHOW) == 0
+            && word(SW_SYSMESALPHA) == 0;
+        if !reading || !self.dialogue.revealing() {
+            return false;
+        }
+        let buttons = pad::CUSTOM[23] | pad::CUSTOM[40];
+        let pressed = input.pressed & buttons != 0;
+        let clicked = input.mouse_pressed & 1 != 0 && input.hud_hover == 0;
+        if !(pressed || clicked) || !self.dialogue.show_all() {
+            return false;
+        }
+        input.pressed &= !buttons;
+        if clicked {
+            input.mouse_pressed &= !1;
+        }
+        true
     }
 
     /// Moves the highlighted choice.
@@ -708,6 +745,15 @@ const SW_BG1ALPHA_OFS: usize = 2408;
 const SW_BG_OFS_STRUCT: usize = 10;
 /// Flag of layer 0's visibility, `SF_BG1DISP`.
 const SF_BG1DISP: usize = 2400;
+/// What the scripts ask of the platform.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HostRequest {
+    /// `ExitGame` (`Game.exe` 0x483220): close the game.
+    Exit,
+    /// `ScreenChange` (0x483200): swap full screen and window.
+    ToggleFullScreen,
+}
+
 /// Draw types of the threads (`Game.exe` 0x48BE50): the message window, the scene's
 /// layers, a fill of the thread's colour, the title and system menus.
 const DRAW_WINDOW: i32 = 0;

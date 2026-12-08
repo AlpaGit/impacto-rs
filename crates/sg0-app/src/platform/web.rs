@@ -22,6 +22,7 @@ use crate::assets::range::{RangeRead, RangeSource};
 use crate::assets::{Archive, EntryInfo, FileId, Loaded, Loader, Request, RgbaImage, Source};
 use crate::controls::Button;
 use crate::render;
+use crate::scene::HostRequest;
 
 use super::idb_store::IdbStore;
 
@@ -176,6 +177,16 @@ impl WebApp {
         if self.app.tick(frames) {
             self.render();
         }
+    }
+
+    /// What the scripts asked of the page since the last call: "exit" or "fullscreen".
+    #[wasm_bindgen(js_name = takeRequest)]
+    pub fn take_request(&mut self) -> Option<String> {
+        let request = match self.app.take_request()? {
+            HostRequest::Exit => "exit",
+            HostRequest::ToggleFullScreen => "fullscreen",
+        };
+        Some(request.to_owned())
     }
 
     /// A key went down or up; `code` is the event's `code` ("KeyW", "Enter").

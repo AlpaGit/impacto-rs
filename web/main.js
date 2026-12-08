@@ -137,6 +137,20 @@ new ResizeObserver(() => {
 }).observe(canvas);
 
 worker.addEventListener('message', ({ data }) => {
+  // What the game asks of the page: to quit, or to swap full screen and window.
+  if (data.type === 'host') {
+    if (data.request === 'exit') {
+      worker.terminate();
+      document.body.dataset.state = 'exited';
+      status.textContent = 'Partie quittée. Rechargez la page pour rejouer.';
+    } else if (data.request === 'fullscreen') {
+      const done = document.fullscreenElement
+        ? document.exitFullscreen()
+        : document.documentElement.requestFullscreen();
+      done.catch((error) => console.warn('full screen:', error));
+    }
+    return;
+  }
   document.body.dataset.state = data.type;
   if (data.type === 'ready') {
     document.title = `STEINS;GATE 0 (${data.backend})`;
