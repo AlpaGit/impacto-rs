@@ -9,6 +9,7 @@
 
 use crate::decode::{Instruction, Op, Operand};
 use crate::event::{Line, VmEvent, pad};
+use crate::picture::layer;
 use crate::script::{Script, ScriptId};
 use crate::text::Text;
 use crate::vars;
@@ -693,12 +694,7 @@ impl Vm {
             },
 
             // Graphics.
-            BGload => {
-                let (buffer, id_) = self.eval2(id, &mut o)?;
-                let slot = layer(buffer);
-                self.globals[vars::SW_BG1NO + vars::BG_STRUCT * usize::from(slot)] = id_;
-                (ctx.events)(VmEvent::Background { slot, id: id_ });
-            }
+            BGload => return self.bg_load(id, &mut o, ctx),
             // `Game.exe` 0x4857D0: the layer's number word takes 0xFFFF.
             BGrelease => {
                 let slot = layer(self.eval(id, o.expr()?)?);
@@ -713,21 +709,7 @@ impl Vm {
                 self.swap_layers(a, b, vars::SF_BG1DISP, vars::SW_BG1POSX, vars::SW_BG1SURF);
                 (ctx.events)(VmEvent::BackgroundSwap { a, b });
             }
-            CHAload => {
-                o.byte()?;
-                let (buffer, chara) = self.eval2(id, &mut o)?;
-                let slot = usize::from(layer(buffer));
-                let face = chara >> 16;
-                if face != 0 {
-                    self.globals[vars::SW_CHA1FACE + vars::CHA_STRUCT * slot] = face;
-                }
-                self.globals[vars::SW_CHA1NO + vars::CHA_STRUCT * slot] = chara & 0xFFFF;
-                (ctx.events)(VmEvent::Character {
-                    slot: slot as u8,
-                    id: chara & 0xFFFF,
-                    face,
-                });
-            }
+            CHAload => return self.cha_load(id, &mut o, ctx),
             // `Game.exe` 0x485840.
             CHArelease => {
                 let slot = layer(self.eval(id, o.expr()?)?);
@@ -746,15 +728,7 @@ impl Vm {
                 );
                 (ctx.events)(VmEvent::CharacterSwap { a, b });
             }
-            LoadPic => {
-                let (surface, archive) = self.eval2(id, &mut o)?;
-                let file = self.eval(id, o.expr()?)?;
-                (ctx.events)(VmEvent::Picture {
-                    surface,
-                    archive,
-                    file,
-                });
-            }
+            LoadPic => return self.load_pic(id, &mut o, ctx),
             ReleaseSurf => {
                 let surface = self.eval(id, o.expr()?)?;
                 (ctx.events)(VmEvent::PictureRelease { surface });
@@ -1126,12 +1100,6 @@ impl Vm {
             .and_then(|i| self.threads[id].words.get_mut(i))
             .ok_or(Fault::BadThreadWord(index))
     }
-}
-
-/// Scripts name background and character layers by bit (1, 2, 4...); impacto's
-/// `GetBufferId` turns that into an index.
-fn layer(buffer: i32) -> u8 {
-    if buffer > 0 { buffer.ilog2() as u8 } else { 0 }
 }
 
 /// The game's sine in 16.16 fixed point, over a circle of 65536 (`Game.exe` 0x42FA60): a

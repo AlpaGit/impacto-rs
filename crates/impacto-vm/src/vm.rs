@@ -398,6 +398,8 @@ pub struct Vm {
     pub(crate) movie_shown: bool,
     /// Per channel, `PlayMovie`'s cancel operand (0x2ED1380).
     pub(crate) movie_cancel: [bool; 2],
+    /// The picture load in flight ([`Input::loading`]).
+    pub(crate) picture_load: Option<crate::picture::PictureLoad>,
     /// `SetTextTable`'s tables: a script buffer and the string number entry 0 names
     /// (0x2EE6FEC, 0x2EE7014); none until a script sets one.
     pub(crate) text_tables: [Option<(u8, u16)>; TEXT_TABLES],
@@ -455,6 +457,7 @@ impl Vm {
             movie_channel: None,
             movie_shown: false,
             movie_cancel: [false; 2],
+            picture_load: None,
             text_tables: [None; TEXT_TABLES],
             play_mode: 0,
             line_read: false,

@@ -30,6 +30,7 @@ mod movie;
 mod msinit;
 pub mod native;
 pub mod phone;
+mod picture;
 pub mod save;
 pub mod script;
 mod sound;

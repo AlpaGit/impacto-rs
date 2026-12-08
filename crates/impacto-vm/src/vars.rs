@@ -162,7 +162,10 @@ pub const LOAD_CLEARED_FLAGS: [usize; 6] = [1291, 1292, 1293, 1294, 1295, 1296];
 pub const SF_LOADCANCEL: usize = 1850;
 /// Loads in progress.
 pub const SW_LOADING: usize = 3329;
-/// Set to 0 when a load ends; scripts test it.
+/// 1 while a picture loads (`BGload`, `CHAload`, `LoadPic`), which runs one at a time; 0
+/// when it, or a script load, ends. Scripts test it.
 pub const SW_LOADEND: usize = 3301;
+/// Per background layer: its picture is loading (`Game.exe` 0x4845B3, 0x484CF6). Our name.
+pub const SF_BGLOADING: usize = 1270;
 /// `LoadJump` reads its script into this buffer before it replaces the thread's.
 pub const LOAD_STAGING_BUFFER: usize = 8;

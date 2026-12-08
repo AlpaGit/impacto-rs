@@ -904,3 +904,38 @@ fn keyboard_shortcuts_and_clicks_jump_and_a_press_is_taken_once() {
     });
     assert_eq!(idle.global(1), 0);
 }
+
+#[test]
+fn a_picture_load_holds_its_thread_until_the_host_has_it() {
+    let mut a = Asm::default();
+    a.label();
+    // BGload(1, 5), $W[1] = 1, CHAload(0, 1, 7) twice, $W[2] = 1, Halt.
+    a.ins(0x10, 0x01, &[&e(1), &e(5)]);
+    a.set_global(1, 1);
+    a.ins(0x10, 0x05, &[&[0], &e(1), &e(7)])
+        .ins(0x10, 0x05, &[&[0], &e(1), &e(7)]);
+    a.set_global(2, 1).ins(0x00, 0x06, &[]);
+    let mut run = Run::new(vec![(6, a.script(&[]))]);
+    let loading = Input {
+        loading: true,
+        ..Input::default()
+    };
+    let asked =
+        |events: &[String], what: &str| events.iter().filter(|e| e.starts_with(what)).count();
+    let events = run.frame(Input::default());
+    assert_eq!(asked(&events, "Background"), 1);
+    assert_eq!(run.global(vars::SW_LOADEND), 1);
+    assert_eq!(run.vm.flag(vars::SF_BGLOADING), Some(true));
+    run.frame(loading);
+    assert_eq!(run.global(1), 0, "the background is still on its way");
+    let events = run.frame(Input::default());
+    assert_eq!(
+        (run.global(1), run.vm.flag(vars::SF_BGLOADING)),
+        (1, Some(false))
+    );
+    assert_eq!(asked(&events, "Character"), 1);
+    // The second CHAload names the character the layer has: nothing to load.
+    let events = run.frame(Input::default());
+    assert_eq!(asked(&events, "Character"), 0);
+    assert_eq!((run.global(2), run.global(vars::SW_LOADEND)), (1, 0));
+}

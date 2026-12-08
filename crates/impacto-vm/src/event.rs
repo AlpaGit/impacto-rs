@@ -126,6 +126,12 @@ pub struct Input {
     pub mouse_pressed: u8,
     /// Mouse wheel notches this frame, positive away from the user (0x32FC7E0).
     pub wheel: i32,
+    /// A picture the VM asked for ([`VmEvent::Background`], [`VmEvent::Character`],
+    /// [`VmEvent::Picture`]) is still on its way. The instruction that asked holds its
+    /// thread until it is in, as the game's do while they read and decode the file
+    /// (`Game.exe` 0x4844D0, 0x485030, 0x47AF80), so the scripts show nothing half loaded.
+    /// A host that loads at once leaves it false: the load then takes one frame.
+    pub loading: bool,
 }
 
 /// Bits of [`Input::hud_hover`].
