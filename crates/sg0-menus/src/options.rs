@@ -20,6 +20,7 @@ use crate::input::{
     ACCEPT, CANCEL, DOWN, LEFT, LOCK, MenuInput, NEXT_PAGE, RIGHT, SHOULDERS, UP, X,
 };
 use crate::script::{SW_SCREENCT, ScriptVars};
+use impacto_vm::save::{ConfigBytes, config};
 
 /// Characters with a voice setting.
 pub const VOICES: usize = 15;
@@ -110,6 +111,82 @@ impl Default for Config {
 }
 
 impl Config {
+    /// The settings the system data keeps, as `Game.exe` reads them back (0x47A3E0's
+    /// load): bytes and words widened. The display settings are not in it: `Option(0)`
+    /// takes them from [`Config::full_screen_applied`] and [`Config::resolution_applied`],
+    /// which the host fills. Only the first [`VOICES`] of the 33 voice entries have a row.
+    pub fn from_bytes(bytes: &ConfigBytes) -> Self {
+        let b = &bytes.0;
+        let byte = |at: usize| i32::from(b[at]);
+        let word = |at: usize| i32::from(u16::from_le_bytes([b[at], b[at + 1]]));
+        let [v, o, e] = [config::VOLUMES, config::OPTIONS, config::EXTRA];
+        let at = config::WORD_76BC;
+        let stop = u32::from_le_bytes([b[at], b[at + 1], b[at + 2], b[at + 3]]);
+        Self {
+            voice_volume_applied: byte(v),
+            voice_volume: byte(v + 1),
+            music_volume: byte(v + 2),
+            effect_volume: byte(v + 3),
+            system_volume: byte(v + 4),
+            movie_volume: byte(v + 5),
+            text_speed: word(config::TEXT_SPEED),
+            auto_delay: word(config::AUTO_SPEED),
+            voice_sync: byte(o),
+            skip_mode: byte(o + 1),
+            auto_quick_save: byte(o + 2),
+            duck_music: byte(o + 5),
+            skip_voices: byte(e + 1),
+            tips_notification: byte(e + 2),
+            base_extra: byte(e + 4),
+            lr_advance: byte(e + 5),
+            // The game stores its low byte (0x47A730), so the word stays small.
+            stop_skip_at_events: stop as i32,
+            voice_on: std::array::from_fn(|k| byte(config::VOICE_ON + k)),
+            voice_volumes: std::array::from_fn(|k| byte(config::VOICE_VOLUME + k)),
+            ..Self::default()
+        }
+    }
+
+    /// Writes the settings into `bytes` as `Game.exe` stores them (0x47A730), truncated to
+    /// a byte or a word; what [`Config`] does not hold (0x2EE7698, 0x2EE76A4, 0x2EE76A8,
+    /// 0x2EE769C, 0x2EE76AC, 0x2EE76B8, 0x2EE76CC, the voices past [`VOICES`]) stays.
+    pub fn write_bytes(&self, bytes: &mut ConfigBytes) {
+        let b = &mut bytes.0;
+        let [v, o, e] = [config::VOLUMES, config::OPTIONS, config::EXTRA];
+        // Truncated as the game's byte stores are.
+        let bytes_at = [
+            (v, self.voice_volume_applied),
+            (v + 1, self.voice_volume),
+            (v + 2, self.music_volume),
+            (v + 3, self.effect_volume),
+            (v + 4, self.system_volume),
+            (v + 5, self.movie_volume),
+            (o, self.voice_sync),
+            (o + 1, self.skip_mode),
+            (o + 2, self.auto_quick_save),
+            (o + 5, self.duck_music),
+            (e + 1, self.skip_voices),
+            (e + 2, self.tips_notification),
+            (e + 4, self.base_extra),
+            (e + 5, self.lr_advance),
+        ];
+        for (at, value) in bytes_at {
+            b[at] = value as u8;
+        }
+        for (at, value) in [
+            (config::TEXT_SPEED, self.text_speed),
+            (config::AUTO_SPEED, self.auto_delay),
+        ] {
+            b[at..at + 2].copy_from_slice(&(value as u16).to_le_bytes());
+        }
+        let stop = u32::from(self.stop_skip_at_events as u8);
+        b[config::WORD_76BC..][..4].copy_from_slice(&stop.to_le_bytes());
+        for k in 0..VOICES {
+            b[config::VOICE_ON + k] = self.voice_on[k] as u8;
+            b[config::VOICE_VOLUME + k] = self.voice_volumes[k] as u8;
+        }
+    }
+
     /// `Option(4)` on page `page` (`Game.exe` 0x4527B0).
     pub fn reset_page(&mut self, page: usize) {
         match page {
@@ -950,6 +1027,34 @@ fn over(input: &MenuInput, hits: &[HitRect], layer: usize, index: usize) -> bool
 mod tests {
     use super::*;
     use crate::script::testing::Vars;
+
+    #[test]
+    fn the_system_data_defaults_are_the_options_defaults() {
+        assert_eq!(
+            Config::from_bytes(&ConfigBytes::default()),
+            Config::default()
+        );
+    }
+
+    #[test]
+    fn settings_go_into_the_bytes_and_back_leaving_the_rest() {
+        let mut config = Config {
+            music_volume: 100,
+            text_speed: 0x0A00,
+            auto_quick_save: 2,
+            stop_skip_at_events: 0,
+            ..Config::default()
+        };
+        config.voice_on[14] = 0;
+        config.voice_volumes[3] = 7;
+        let mut bytes = ConfigBytes::default();
+        bytes.0[config::VOICE_ON + 20] = 0;
+        bytes.0[config::WORD_76CC] = 9;
+        config.write_bytes(&mut bytes);
+        assert_eq!(Config::from_bytes(&bytes), config);
+        assert_eq!(bytes.0[config::VOICE_ON + 20], 0, "past the rows");
+        assert_eq!(bytes.0[config::WORD_76CC], 9);
+    }
 
     fn open() -> (OptionsMenu, Vars, Config) {
         let mut vars = Vars::new();
