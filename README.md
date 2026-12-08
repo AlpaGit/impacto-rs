@@ -37,7 +37,9 @@ Verified improvements and deviations:
   monochrome, monochrome overlay, inversion). Characters follow `Game.exe` (8 slots, layers 0 to
   100, `.lay` state order, rotations and scaling from `0x43D920`), masks from `mask.mpk` load on
   first use, frames follow the thread draw-list order (`0x48BE50`), and menu render targets (8 MB
-  each) are allocated lazily on first use.
+  each) are allocated lazily on first use. The message layout, ported from `Game.exe`, keeps
+  accented letters inside their words, where `Game.exe` (with the French patch) ends lines at
+  them ("théâ / tre").
 - **Web pack (`sg0-app pack`)**: compressible entries (scripts, DDS) get static `.gz` sidecar
   copies served directly with `Content-Encoding: gzip`, shrinking cold web startup from 29.4 MB to
   6.3 MB (from 6.5 s to 3.3 s on a 40 ms / 50 Mbit/s link).

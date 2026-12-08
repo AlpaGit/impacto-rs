@@ -249,6 +249,18 @@ impl Sound {
         self.controller.stop(Channel::Rev, Fade::Default);
     }
 
+    /// Voice channels whose voice still loads or plays, bit `n` for channel `n`
+    /// ([`impacto_vm::Input::voices`]): auto mode waits for them (`Game.exe` 0x47CA88).
+    pub fn voices(&self) -> u8 {
+        (0..3u8).fold(0, |bits, n| {
+            let loading = self.waiting[Wait::Voice { n, looped: false }.slot()].is_some();
+            let playing = Channel::voice(n).is_some_and(|channel| {
+                self.controller.is_playing(channel) || self.controller.is_pending(channel)
+            });
+            bits | u8::from(loading || playing) << n
+        })
+    }
+
     /// The extras' music player plays track `id` of `bgm.mpk`, `looped` or once
     /// (`sg0_menus::extras::MusicChannel::play`): with `after_fade`, what plays fades out
     /// over 64 frames first, else over the channel's usual 16 once the track is in.

@@ -307,18 +307,12 @@ impl Sprite {
 /// One character slot.
 #[derive(Default)]
 pub struct Character {
-    pub sprite: Loading,
+    /// The sprite shown. It stays while the next one loads: `Game.exe` holds the script
+    /// until the new one is read and decoded, then puts it in its place (0x485030).
+    pub sprite: Option<Box<Sprite>>,
+    /// The `chara.mpk` entry asked for and on its way.
+    pub pending: Option<i32>,
     pub params: Params,
-}
-
-/// A slot's sprite.
-#[derive(Default)]
-pub enum Loading {
-    #[default]
-    None,
-    /// `chara.mpk` entry being loaded.
-    Pending(i32),
-    Ready(Box<Sprite>),
 }
 
 impl Character {
@@ -326,7 +320,7 @@ impl Character {
     // TEMP: draw through the background's effect when `SF_CHA1BGEFFECT` (2510) is set, as
     // `Game.exe` 0x43C5F0 does (waits for: background effects, `SW_BGEFF*`).
     pub fn compose(&self, batch: &mut QuadBatch) {
-        let Loading::Ready(sprite) = &self.sprite else {
+        let Some(sprite) = &self.sprite else {
             return;
         };
         let p = &self.params;

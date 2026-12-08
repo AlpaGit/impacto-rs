@@ -249,6 +249,8 @@ impl<L: Loader> App<L> {
                 input.mouse_pressed = pad.mouse_pressed;
                 input.wheel = pad.menu.wheel;
                 input.hud_hover = scene.hud.hover();
+                input.loading = scene.loading();
+                input.voices = scene.voices();
                 self.dirty |= scene.take_reveal_press(vm, &mut input);
                 screens.set_input(pad.menu);
                 screens.set_world(scene.backgrounds(), scene.music_status());

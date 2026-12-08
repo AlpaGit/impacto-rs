@@ -12,7 +12,7 @@ use sg0_menus::{DrawList, Surface};
 
 use crate::assets::{Archive, FileId, Loader, Request};
 use crate::backlog::BacklogQueue;
-use crate::chara::{self, Character, Loading, Params, Sprite};
+use crate::chara::{self, Character, Params, Sprite};
 use crate::dialogue::{self, Dialogue, TEXT};
 use crate::font::{Font, Placed};
 use crate::hud::{self, Hud};
@@ -35,7 +35,11 @@ const HIGHLIGHT: [u8; 4] = [255, 230, 120, 255];
 /// A background layer.
 #[derive(Default)]
 struct Layer {
+    /// The picture shown. It stays while the next one loads: `Game.exe` holds the script
+    /// until the new one is read and decoded (0x4844D0).
     picture: Picture,
+    /// The `bg.mpk` entry asked for and on its way.
+    pending: Option<i32>,
     state: BgState,
     /// `$W[3400 + slot]`: the surface `Game.exe` keeps this background in, which `BGswap`
     /// exchanges with the picture. The menus draw it by that number (the CG viewer).
@@ -77,8 +81,6 @@ enum Item {
 enum Picture {
     #[default]
     None,
-    /// `bg.mpk` entry being loaded.
-    Loading(i32),
     Texture {
         id: i32,
         texture: TextureId,
@@ -217,62 +219,67 @@ impl<L: Loader> Scene<L> {
                 let Some(layer) = self.layers.get_mut(usize::from(slot)) else {
                     return;
                 };
-                if let Picture::Texture { texture, .. } = layer.picture {
-                    self.freed.push(texture);
-                }
                 if id as u32 & 0xFF00_0000 != 0 {
                     let [_, r, g, b] = (id as u32).to_be_bytes();
-                    layer.picture = Picture::Color([r, g, b]);
+                    let old = std::mem::replace(&mut layer.picture, Picture::Color([r, g, b]));
+                    layer.pending = None;
+                    self.free_picture(old);
                 } else {
-                    layer.picture = Picture::Loading(id);
+                    layer.pending = Some(id);
                     // Each layer loads its own copy: two layers rarely show the same picture.
                     self.request(Request::Png(Archive::BG, FileId(id as u32)));
                 }
             }
             VmEvent::BackgroundRelease { slot } => {
                 if let Some(layer) = self.layers.get_mut(usize::from(slot)) {
-                    if let Picture::Texture { texture, .. } = layer.picture {
-                        self.freed.push(texture);
-                    }
-                    layer.picture = Picture::None;
+                    let old = std::mem::take(&mut layer.picture);
+                    layer.pending = None;
+                    self.free_picture(old);
                 }
             }
             VmEvent::BackgroundSwap { a, b } => {
                 let (a, b) = (usize::from(a), usize::from(b));
                 if a < LAYERS && b < LAYERS {
                     let picture = std::mem::take(&mut self.layers[a].picture);
+                    let pending = self.layers[a].pending.take();
                     self.layers[a].picture =
                         std::mem::replace(&mut self.layers[b].picture, picture);
+                    self.layers[a].pending =
+                        std::mem::replace(&mut self.layers[b].pending, pending);
                 }
             }
             VmEvent::Character { slot, id, .. } => {
                 let Some(character) = self.characters.get_mut(usize::from(slot)) else {
                     return;
                 };
-                match &character.sprite {
-                    // Already there: `Game.exe` reloads it, the picture is the same.
-                    Loading::Ready(sprite) if sprite.id == id => return,
-                    Loading::Pending(pending) if *pending == id => return,
-                    Loading::Ready(sprite) => self.freed.push(sprite.texture),
-                    _ => {}
+                let shown = character.sprite.as_ref().map(|s| s.id);
+                // Already there or on its way: `Game.exe` reloads it, the picture is the
+                // same.
+                if character.pending == Some(id)
+                    || (character.pending.is_none() && shown == Some(id))
+                {
+                    return;
                 }
-                character.sprite = Loading::Pending(id);
+                character.pending = Some(id);
                 self.request(Request::Chara(FileId(id as u32)));
             }
             VmEvent::CharacterRelease { slot } => {
                 if let Some(character) = self.characters.get_mut(usize::from(slot)) {
-                    if let Loading::Ready(sprite) = &character.sprite {
+                    if let Some(sprite) = character.sprite.take() {
                         self.freed.push(sprite.texture);
                     }
-                    character.sprite = Loading::None;
+                    character.pending = None;
                 }
             }
             VmEvent::CharacterSwap { a, b } => {
                 let (a, b) = (usize::from(a), usize::from(b));
                 if a < chara::SLOTS && b < chara::SLOTS {
-                    let sprite = std::mem::take(&mut self.characters[a].sprite);
+                    let sprite = self.characters[a].sprite.take();
+                    let pending = self.characters[a].pending.take();
                     self.characters[a].sprite =
                         std::mem::replace(&mut self.characters[b].sprite, sprite);
+                    self.characters[a].pending =
+                        std::mem::replace(&mut self.characters[b].pending, pending);
                 }
             }
             VmEvent::Picture {
@@ -312,20 +319,19 @@ impl<L: Loader> Scene<L> {
         self.selected = 0;
     }
 
-    /// A picture asked by a layer arrived.
+    /// A picture asked by a layer arrived: it replaces the one shown.
     pub fn picture(&mut self, id: i32, texture: TextureId, size: [u32; 2], opaque: bool) -> bool {
-        match self
-            .layers
-            .iter_mut()
-            .find(|l| l.picture == Picture::Loading(id))
-        {
+        match self.layers.iter_mut().find(|l| l.pending == Some(id)) {
             Some(layer) => {
-                layer.picture = Picture::Texture {
+                layer.pending = None;
+                let new = Picture::Texture {
                     id,
                     texture,
                     size,
                     opaque,
                 };
+                let old = std::mem::replace(&mut layer.picture, new);
+                self.free_picture(old);
                 true
             }
             None => {
@@ -336,16 +342,15 @@ impl<L: Loader> Scene<L> {
         }
     }
 
-    /// A character sprite asked by a slot arrived.
+    /// A character sprite asked by a slot arrived: it replaces the one shown.
     pub fn chara(&mut self, sprite: Sprite) -> bool {
         let id = sprite.id;
-        match self
-            .characters
-            .iter_mut()
-            .find(|c| matches!(c.sprite, Loading::Pending(p) if p == id))
-        {
+        match self.characters.iter_mut().find(|c| c.pending == Some(id)) {
             Some(character) => {
-                character.sprite = Loading::Ready(Box::new(sprite));
+                character.pending = None;
+                if let Some(old) = character.sprite.replace(Box::new(sprite)) {
+                    self.freed.push(old.texture);
+                }
                 true
             }
             None => {
@@ -356,12 +361,29 @@ impl<L: Loader> Scene<L> {
         }
     }
 
-    /// A character sprite failed to load: the slot stays empty.
+    /// A character sprite failed to load: the slot empties.
     pub fn chara_failed(&mut self, id: i32) {
         for character in &mut self.characters {
-            if matches!(character.sprite, Loading::Pending(p) if p == id) {
-                character.sprite = Loading::None;
+            if character.pending == Some(id) {
+                character.pending = None;
+                if let Some(old) = character.sprite.take() {
+                    self.freed.push(old.texture);
+                }
             }
+        }
+    }
+
+    /// A background or a character is on its way ([`impacto_vm::Input::loading`]): the
+    /// script that asked waits for it. `LoadPic`'s sheets load on first use instead, so
+    /// they hold nothing.
+    pub fn loading(&self) -> bool {
+        self.layers.iter().any(|l| l.pending.is_some())
+            || self.characters.iter().any(|c| c.pending.is_some())
+    }
+
+    fn free_picture(&mut self, picture: Picture) {
+        if let Picture::Texture { texture, .. } = picture {
+            self.freed.push(texture);
         }
     }
 
@@ -380,14 +402,12 @@ impl<L: Loader> Scene<L> {
         }
     }
 
-    /// A picture failed to load: the layer stays empty.
+    /// A picture failed to load: the layer empties.
     pub fn picture_failed(&mut self, id: i32) {
-        if let Some(layer) = self
-            .layers
-            .iter_mut()
-            .find(|l| l.picture == Picture::Loading(id))
-        {
-            layer.picture = Picture::None;
+        if let Some(layer) = self.layers.iter_mut().find(|l| l.pending == Some(id)) {
+            layer.pending = None;
+            let old = std::mem::take(&mut layer.picture);
+            self.free_picture(old);
         }
     }
 
@@ -617,6 +637,11 @@ impl<L: Loader> Scene<L> {
         }
     }
 
+    /// Voice channels still busy ([`Sound::voices`]); none without a sound output.
+    pub fn voices(&self) -> u8 {
+        self.sound.as_ref().map_or(0, Sound::voices)
+    }
+
     /// The music channel as the extras' player reads it; nothing plays without a sound
     /// output.
     pub fn music_status(&self) -> MusicStatus {
@@ -802,7 +827,7 @@ impl<L: Loader> Scene<L> {
                 batch.push(texture, blend, Quad::rect(full, uv, [255, 255, 255, alpha]));
             }
             (Picture::Color([r, g, b]), None) => self.debug.rect(batch, full, [r, g, b, alpha]),
-            (Picture::None | Picture::Loading(_), _) => {}
+            (Picture::None, _) => {}
         }
     }
 }
@@ -882,3 +907,52 @@ const SF_BG1HIDE: usize = 1270;
 /// Fade types that draw through a mask of `mask.mpk`, `sh002ttlv_ps.cg` and its inverse.
 const MASK_FADE: i32 = 15;
 const MASK_FADE_INVERTED: i32 = 16;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::assets::RgbaImage;
+
+    struct Requests(Vec<Request>);
+
+    impl Loader for Requests {
+        fn request(&mut self, request: Request) {
+            self.0.push(request);
+        }
+
+        fn recycle(&mut self, _: RgbaImage) {}
+    }
+
+    fn scene() -> Scene<Requests> {
+        let font = Font::new(TextureId(0), 6016, Font::empty_ink());
+        let debug = text::Font {
+            texture: TextureId(0),
+        };
+        Scene::new(Requests(Vec::new()), font, debug, None)
+    }
+
+    fn shown(scene: &Scene<Requests>) -> Option<TextureId> {
+        match scene.layers[0].picture {
+            Picture::Texture { texture, .. } => Some(texture),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn a_background_stays_until_the_next_one_is_in() {
+        let mut scene = scene();
+        scene.handle(VmEvent::Background { slot: 0, id: 5 });
+        assert!(scene.loading());
+        scene.picture(5, TextureId(1), [1920, 1080], true);
+        assert!(!scene.loading());
+        scene.handle(VmEvent::Background { slot: 0, id: 6 });
+        // The scripts wait while the old picture still shows.
+        assert!(scene.loading());
+        assert_eq!(shown(&scene), Some(TextureId(1)));
+        assert!(scene.freed.is_empty());
+        scene.picture(6, TextureId(2), [1920, 1080], true);
+        assert_eq!(shown(&scene), Some(TextureId(2)));
+        assert_eq!(scene.freed, [TextureId(1)]);
+        assert!(!scene.loading());
+    }
+}

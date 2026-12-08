@@ -410,9 +410,20 @@ fn latin(glyph: u16) -> bool {
     (glyph != 0 && glyph < 0x3F) || glyph == 0x4A
 }
 
-/// The second family of glyphs that join into words (0x467E30).
+/// The second family of glyphs that join into words (0x467E30): the scripts' full-width
+/// letters and their marks, and the accented letters.
 fn joining(glyph: u16) -> bool {
-    (0x80..0xBE).contains(&glyph) || matches!(glyph, 0xC9 | 0xC2 | 0xC1 | 0x47 | 0x42)
+    (0x80..0xBE).contains(&glyph)
+        || matches!(glyph, 0xC9 | 0xC2 | 0xC1 | 0x47 | 0x42)
+        || accented(glyph)
+}
+
+/// The accented letters (é ü ë ö at 0x10A, 0x10E, 0x10F, 0x131; those the French patch
+/// draws into 0x118 to 0x137), but its « », its narrow space and the blank cell 0x130.
+/// Deliberate improvement: `Game.exe` leaves them out of words, so the patched game ends
+/// lines inside words at them ("théâ / tre"); here they join their words.
+fn accented(glyph: u16) -> bool {
+    matches!(glyph, 0x10A | 0x10E | 0x10F | 0x118..=0x12F | 0x131..=0x133 | 0x136 | 0x137)
 }
 
 impl Layout {
@@ -1296,6 +1307,37 @@ mod tests {
         assert!(text.glyphs.iter().all(|g| g.is_glyph()));
         text.clear();
         assert_eq!(layout.tip_body(&body, &TIPS, ng, &mut Vars, &mut text), 76);
+    }
+
+    #[test]
+    fn accented_letters_stay_in_their_word() {
+        // "pièce de théâtre" as the scripts write it: full-width letters from 0xA4 for 'a',
+        // 0x3F for a space, the patch's è and â, and é. The line ends inside "théâtre".
+        let letter = |c: char| match c {
+            ' ' => 0x3F,
+            'è' => 0x11B,
+            'é' => 0x10A,
+            'â' => 0x119,
+            _ => 0xA4 + (c as u16 - 'a' as u16),
+        };
+        let mut text: Vec<u8> = "pièce de théâtre"
+            .chars()
+            .flat_map(|c| {
+                let g = letter(c);
+                [0x80 | (g >> 8) as u8, g as u8]
+            })
+            .collect();
+        text.push(0xFF);
+        let mut narrow = BACKLOG;
+        narrow.0[10] = 230;
+        let mut layout = Layout::default();
+        layout.backlog_line(&text, &narrow, (&[], &[]), &mut Vars);
+        let all = glyphs(&layout);
+        // The word moves to the next line whole.
+        let word = &all[all.len() - 7..];
+        assert!(word.iter().all(|g| g.y == word[0].y));
+        assert_eq!(word[0].x, 0);
+        assert!(word[0].y > all[0].y);
     }
 
     #[test]
