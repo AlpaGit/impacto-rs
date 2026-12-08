@@ -21,6 +21,7 @@ pub mod home;
 pub mod rine;
 pub mod settings;
 pub mod special;
+pub mod widget;
 
 pub use rine::{PhoneRequest, REPLY_ACHIEVEMENT};
 pub use settings::PhoneSound;

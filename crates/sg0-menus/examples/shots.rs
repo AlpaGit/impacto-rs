@@ -754,6 +754,26 @@ fn main() -> Result<()> {
     scene_under(&mut list);
     screen.draw(&mut vars, &phone, &strings, &mut list);
     shots.save("phone-rine-stamps", &list)?;
+
+    // The widget over the scene: 28 July 2010 with a new message, then a call ringing.
+    let mut widget = sg0_menus::phone::widget::PhoneWidget::default();
+    let mut vars = Vars::new();
+    vars.set_work(1029, 100728);
+    vars.set_flag(2608, true);
+    vars.set_flag(2741, true);
+    for _ in 0..20 {
+        list.clear();
+        scene_under(&mut list);
+        widget.draw(&mut vars, false, false, &mut list);
+    }
+    shots.save("phone-widget", &list)?;
+    vars.set_flag(2740, true);
+    for _ in 0..10 {
+        list.clear();
+        scene_under(&mut list);
+        widget.draw(&mut vars, false, true, &mut list);
+    }
+    shots.save("phone-widget-call", &list)?;
     Ok(())
 }
 
@@ -1379,8 +1399,8 @@ fn load_textures(usrdir: &Path) -> Result<HashMap<Surface, Tex>> {
     let mut mpk = open(usrdir, "system.mpk")?;
     let mut textures = HashMap::new();
     for slot in [
-        4, 5, 6, 7, 76, 77, 80, 78, 79, 96, 150, 151, 152, 153, 170, 172, 175, 176, 179, 154, 155,
-        156, 157, 159, 164,
+        4, 5, 6, 7, 74, 76, 77, 80, 78, 79, 96, 150, 151, 152, 153, 170, 172, 175, 176, 179, 154,
+        155, 156, 157, 159, 164,
     ] {
         let surface = Surface(slot);
         let name = surface.system_file().ok_or("unnamed slot")?;
