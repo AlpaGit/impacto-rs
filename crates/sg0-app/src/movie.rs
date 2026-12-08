@@ -218,12 +218,16 @@ impl Movies {
         }
     }
 
-    /// The player could not play it: the stand-in ends it.
+    /// The player could not play it: before the first frame the stand-in ends it, and once
+    /// playing it transitions straight to [`State::Over`] so the VM never deadlocks on the
+    /// last reported position.
     pub fn failed(&mut self) {
-        if let Some(movie) = &mut self.current
-            && movie.state == State::Waiting
-        {
-            movie.state = State::StandIn { reported: false };
+        if let Some(movie) = &mut self.current {
+            match movie.state {
+                State::Waiting => movie.state = State::StandIn { reported: false },
+                State::Playing(_) => movie.state = State::Over,
+                State::Over | State::StandIn { .. } => {}
+            }
         }
     }
 
@@ -381,5 +385,16 @@ mod tests {
         movies.failed();
         assert!(movies.position().is_some());
         assert_eq!(movies.position(), None);
+    }
+
+    #[test]
+    fn failure_while_playing_ends_the_movie() {
+        let mut movies = playing(17, 1);
+        movies.frame_shown_nv12(TextureId(3), TextureId(4), 0.5);
+        assert!(movies.position().is_some());
+        assert!(movies.wants(1));
+        movies.failed();
+        assert_eq!(movies.position(), None);
+        assert!(!movies.wants(1));
     }
 }
