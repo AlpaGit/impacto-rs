@@ -7,8 +7,10 @@
 
 use std::cell::RefCell;
 
+use impacto_vm::save::{SaveKind as VmKind, SlotStatus as VmStatus};
 use impacto_vm::{Native, NativeCall, NativeHost, Op, Vm};
-use sg0_menus::script::{SW_SYSMENUCT, SW_SYSMENUSHOW};
+use sg0_menus::save::{SaveData, SaveKind, SaveMenu, SaveMode, SlotInfo, SlotStatus};
+use sg0_menus::script::{SW_SCREENCT, SW_SYSMENUCT, SW_SYSMENUSHOW, SW_TITLEMODE};
 use sg0_menus::sysmenu::{SaveState, SystemMenu};
 use sg0_menus::sysmes::{Step, SysMes, SysMesOp};
 use sg0_menus::text::{StrRef, Strings};
@@ -18,6 +20,16 @@ use sg0_menus::{DrawList, GameRand, MenuInput, ScriptVars};
 /// The title screen is up (`Game.exe` 0x4579E0 draws it rather than the system menu); our
 /// name.
 const SF_TITLE: usize = 1240;
+/// The screen opened over the title or the system menu (`Game.exe` 0x4579E0): 0, 3 and 4
+/// the save screens, 1 the backlog, 2 TIPS, 5 options, 7 the clear list, 9 to 12 the
+/// extras; our name.
+const SW_SCREEN: usize = 2148;
+/// That screen is drawn even while the system menu is not fully open; our name.
+const SW_SCREEN_ALONE: usize = 2151;
+/// The title's state while a screen is open over it.
+const TITLE_SCREEN_OPEN: i32 = 5;
+/// The system menu's counter when it is fully open.
+const SYSTEM_MENU_OPEN: i32 = 96;
 /// Commands of the busiest screen with room to spare; the lists grow if one needs more.
 const LIST_CAPACITY: usize = 512;
 const SYSMES_CAPACITY: usize = 128;
@@ -28,6 +40,7 @@ pub struct Screens {
     title: TitleMenu,
     system: SystemMenu,
     sysmes: SysMes,
+    save: SaveMenu,
     /// The system menu was drawn this frame: it shows the frame under it in its monitor.
     shows_scene: bool,
     /// This frame's input for the menus; the steps clear what they act on.
@@ -36,8 +49,10 @@ pub struct Screens {
     /// the next frame's steps test the pointer against, as the game does.
     menus: DrawList,
     message_box: DrawList,
-    /// A step's writes to script memory, applied when it is over.
+    /// A step's writes to script memory and to the slots' protection, applied when it
+    /// is over.
     writes: Vec<Write>,
+    locks: Vec<Lock>,
 }
 
 impl Default for Screens {
@@ -46,11 +61,14 @@ impl Default for Screens {
             title: TitleMenu::default(),
             system: SystemMenu::default(),
             sysmes: SysMes::default(),
+            save: SaveMenu::default(),
             shows_scene: false,
             input: MenuInput::default(),
             menus: DrawList::with_capacity(LIST_CAPACITY),
             message_box: DrawList::with_capacity(SYSMES_CAPACITY),
             writes: Vec::with_capacity(WRITES_CAPACITY),
+            // A step changes one protection at most.
+            locks: Vec::with_capacity(1),
         }
     }
 }
@@ -67,20 +85,49 @@ impl Screens {
     pub fn draw_menus(&mut self, vm: &mut Vm) {
         self.menus.clear();
         self.shows_scene = false;
-        let vars = Vars(RefCell::new(vm));
-        let word = |i| vars.work(i);
-        if word(SW_SYSMENUSHOW) == 0 && word(SW_SYSMENUCT) == 0 && !vars.flag(SF_TITLE) {
+        let shown = read_word(vm, SW_SYSMENUSHOW);
+        let count = read_word(vm, SW_SYSMENUCT);
+        let title = read_flag(vm, SF_TITLE);
+        if shown == 0 && count == 0 && !title {
             return;
         }
-        if vars.flag(SF_TITLE) {
+        let alone = read_word(vm, SW_SCREEN_ALONE) != 0;
+        let opening = read_word(vm, SW_SCREENCT) != 0;
+        if title {
+            let vars = Vars(RefCell::new(&mut *vm));
             self.title.draw(&vars, &mut &vars, &mut self.menus);
+            if !((opening && read_word(vm, SW_TITLEMODE) == TITLE_SCREEN_OPEN) || alone) {
+                return;
+            }
         } else {
+            let vars = Staged {
+                vm,
+                writes: &mut self.writes,
+            };
             self.system.draw(&vars, &mut self.menus);
             // 0x48BE50 runs 0x456F70, the monitor, only while the layer is shown.
-            self.shows_scene = word(SW_SYSMENUSHOW) != 0;
+            self.shows_scene = shown != 0;
         }
-        // TEMP: the screen opened over the menus ($W[2148]: save, backlog, TIPS, options,
-        // extras) (waits for: those screens wired in, one by one)
+        if !((count == SYSTEM_MENU_OPEN && opening) || alone) {
+            return;
+        }
+        let vm: &Vm = vm;
+        let vars = Staged {
+            vm,
+            writes: &mut self.writes,
+        };
+        let saves = Saves {
+            vm,
+            locks: &mut self.locks,
+        };
+        match read_word(vm, SW_SCREEN) {
+            // TEMP: the slots' thumbnails (waits for: their capture at save points, the
+            // next step); until then a saved slot shows an empty frame.
+            0 | 3 | 4 => self.save.draw(&vars, &saves, &Texts(vm), &mut self.menus),
+            // TEMP: the backlog (1), TIPS (2), options (5), the clear list (7) and the
+            // extras (9 to 12) (waits for: each of those screens wired in, in turn)
+            _ => {}
+        }
     }
 
     /// Draws the message box of this frame (`Game.exe` 0x458200, run by the threads of draw
@@ -113,7 +160,10 @@ impl Screens {
 impl NativeHost for Screens {
     fn handles(&self, op: Op, _kind: u8) -> bool {
         // TEMP: the other screens (waits for: each one wired in, in turn)
-        matches!(op, Op::TitleMenuNew | Op::SystemMenu | Op::SystemMes)
+        matches!(
+            op,
+            Op::TitleMenuNew | Op::SystemMenu | Op::SystemMes | Op::SaveMenu
+        )
     }
 
     fn native(&mut self, vm: &mut Vm, call: &NativeCall<'_>) -> Native {
@@ -125,10 +175,13 @@ impl NativeHost for Screens {
             input,
             menus,
             message_box,
+            save,
             writes,
+            locks,
             ..
         } = self;
         let mut vars = Staged { vm, writes };
+        let mut saves = Saves { vm, locks };
         let step = match (call.op, call.kind) {
             (Op::TitleMenuNew, 0) => {
                 title.init(&mut vars);
@@ -162,9 +215,24 @@ impl NativeHost for Screens {
                     None => Native::Done,
                 }
             }
-            // `Game.exe` 0x482DA0 and 0x457B40 do nothing for the other types.
+            // `Game.exe` 0x485F10 reads the mode byte for types 0 and 10.
+            (Op::SaveMenu, 0 | 10) => {
+                match call.bytes.first().copied().and_then(SaveMode::from_byte) {
+                    Some(mode) => save.init(mode, &mut vars, &saves),
+                    None => tracing::warn!(?call, "save screen of an unknown mode"),
+                }
+                Native::Done
+            }
+            (Op::SaveMenu, 1) => {
+                save.update(&mut vars, &mut saves, input, menus.hits());
+                Native::Done
+            }
+            // `Game.exe` 0x482DA0, 0x457B40 and 0x485F10 do nothing for the other types.
             _ => Native::Done,
         };
+        for lock in self.locks.drain(..) {
+            vm.set_slot_locked(vm_kind(lock.kind), lock.slot, lock.locked);
+        }
         for write in self.writes.drain(..) {
             let done = match write {
                 Write::Work(index, value) => vm.put_global(index, value),
@@ -195,6 +263,80 @@ const NO_STRING: StrRef = StrRef {
 fn save_state(vm: &Vm) -> SaveState {
     SaveState {
         quick_saves_full: vm.quick_saves_locked(),
+    }
+}
+
+/// A slot's protection changed by a step, applied when it is over.
+#[derive(Debug, Clone, Copy)]
+struct Lock {
+    kind: SaveKind,
+    slot: usize,
+    locked: bool,
+}
+
+/// The VM's save slots as the save screens see them; protections changed by a step wait
+/// until it is over, like its writes.
+struct Saves<'a> {
+    vm: &'a Vm,
+    locks: &'a mut Vec<Lock>,
+}
+
+impl SaveData for Saves<'_> {
+    fn slot(&self, kind: SaveKind, index: usize) -> SlotInfo {
+        let Some(info) = self.vm.slot(vm_kind(kind), index) else {
+            return SlotInfo::EMPTY;
+        };
+        let t = info.time;
+        let locked = self
+            .locks
+            .iter()
+            .rev()
+            .find(|l| l.kind == kind && l.slot == index)
+            .map_or(info.locked, |l| l.locked);
+        SlotInfo {
+            status: match info.status {
+                VmStatus::Empty => SlotStatus::Empty,
+                VmStatus::Saved => SlotStatus::Saved,
+                VmStatus::Broken => SlotStatus::Broken,
+            },
+            date: [
+                t.year,
+                t.month.into(),
+                t.day.into(),
+                t.hour.into(),
+                t.minute.into(),
+                t.second.into(),
+            ],
+            play_seconds: info.play_seconds,
+            chapter: info.chapter,
+            locked,
+        }
+    }
+
+    fn set_locked(&mut self, kind: SaveKind, slot: usize, locked: bool) {
+        self.locks.push(Lock { kind, slot, locked });
+    }
+
+    fn quick_slot(&self, position: usize) -> usize {
+        // INVARIANT: the screens ask for positions below 48, the length of the order.
+        usize::from(self.vm.quick_order()[position])
+    }
+
+    fn quick_saves_full(&self) -> bool {
+        self.vm.quick_saves_locked()
+    }
+
+    /// The PC build never sets the slot it would open on (`Game.exe` 0x5C8CC0 is only reset
+    /// to 0xFFFF, at 0x4524DE): the screens open on the newest save.
+    fn last_saved(&self) -> Option<usize> {
+        None
+    }
+}
+
+fn vm_kind(kind: SaveKind) -> VmKind {
+    match kind {
+        SaveKind::Normal => VmKind::Normal,
+        SaveKind::Quick => VmKind::Quick,
     }
 }
 
