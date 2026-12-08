@@ -1209,15 +1209,14 @@ impl Vm {
     }
 
     pub(crate) fn string_ref(&self, id: usize, string: u16) -> Result<StringRef, Fault> {
-        let at = self
-            .thread_script(id)?
+        self.thread_script(id)?
             .string(string)
             .ok_or(Fault::BadString(string))?;
         Ok(StringRef {
             // Lossless: the buffer holds the thread's script, so it is below MAX_BUFFERS.
             buffer: self.threads[id].buffer() as u8,
             script: self.script_id_of(id)?,
-            at,
+            string,
         })
     }
 
@@ -1234,7 +1233,10 @@ impl Vm {
                 .script
                 .as_ref()
                 .filter(|_| buffer.id == Some(item.script))
-                .and_then(|s| s.bytes().get(item.at as usize..))
+                .and_then(|s| {
+                    s.string(item.string)
+                        .and_then(|at| s.bytes().get(at as usize..))
+                })
                 .ok_or(Fault::BadBuffer(i32::from(item.buffer)))?;
             *slot = Text::new(bytes);
         }

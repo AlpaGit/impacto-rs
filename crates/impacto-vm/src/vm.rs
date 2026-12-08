@@ -275,13 +275,15 @@ pub(crate) struct Buffer {
     pub(crate) id: Option<ScriptId>,
 }
 
-/// Where an item of a menu comes from: a string of a loaded script.
+/// Where an item of a menu or backlog comes from: a string of a loaded script.
+/// Keeps the string index rather than its byte offset so [`Vm::reload_scripts`] can swap in
+/// another language's string table without breaking pending lines or choices.
 #[derive(Clone, Copy)]
 pub(crate) struct StringRef {
     pub(crate) buffer: u8,
     /// The script in the buffer when the item was added, to detect a replaced one.
     pub(crate) script: ScriptId,
-    pub(crate) at: u32,
+    pub(crate) string: u16,
 }
 
 impl Default for StringRef {
@@ -289,7 +291,7 @@ impl Default for StringRef {
         Self {
             buffer: 0,
             script: ScriptId(0),
-            at: 0,
+            string: 0,
         }
     }
 }
@@ -1001,21 +1003,20 @@ impl Vm {
 
     /// Reloads every currently loaded script buffer in place from `scripts` (used when
     /// switching between language overlays whose bytecode matches while string tables differ),
-    /// keeping all threads, globals, flags, and save state intact.
+    /// keeping all threads, globals, flags, and save state intact. If any script fails to
+    /// load or parse, every previously loaded buffer stays untouched.
     ///
     /// # Errors
     /// A script cannot be read from `scripts` or is not valid SC3 bytecode.
     pub fn reload_scripts<S: ScriptSource>(&mut self, scripts: &mut S) -> Result<(), VmError> {
-        for slot in &mut self.buffers {
+        let mut reloaded: [Option<Script>; MAX_BUFFERS] = std::array::from_fn(|_| None);
+        for (slot, dest) in self.buffers.iter().zip(&mut reloaded) {
             let Some(id) = slot.id else {
                 continue;
             };
-            let mut bytes = slot
-                .script
-                .take()
-                .map(Script::into_bytes)
-                .unwrap_or_default();
-            bytes.clear();
+            // Separate buffer per slot instead of taking `slot.script` in place, so a read or
+            // parse failure leaves the loaded scripts untouched.
+            let mut bytes = Vec::new();
             scripts.read(id, &mut bytes).map_err(|e| VmError::Load {
                 script: id,
                 source: Box::new(e),
@@ -1024,7 +1025,12 @@ impl Vm {
                 script: id,
                 source: Box::new(e),
             })?;
-            slot.script = Some(script);
+            *dest = Some(script);
+        }
+        for (slot, script) in self.buffers.iter_mut().zip(reloaded) {
+            if let Some(script) = script {
+                slot.script = Some(script);
+            }
         }
         Ok(())
     }

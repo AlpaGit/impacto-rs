@@ -137,7 +137,10 @@ impl Vm {
             .script
             .as_ref()
             .filter(|_| buffer.id == Some(item.script))
-            .and_then(|s| s.bytes().get(item.at as usize..));
+            .and_then(|s| {
+                s.string(item.string)
+                    .and_then(|at| s.bytes().get(at as usize..))
+            });
         if bytes.is_none() {
             tracing::warn!(buffer = item.buffer, "a backlog line's script was replaced");
         }

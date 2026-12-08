@@ -1071,3 +1071,54 @@ fn lines_enter_the_backlog_when_their_page_is_committed() {
         ]
     );
 }
+
+#[test]
+fn reload_scripts_keeps_pending_strings_valid_and_stays_atomic_on_error() {
+    let mut a = Asm::default();
+    a.label();
+    // Load script 7 into buffer 1 (`ScriptLoad`, 00:04) so two buffers are active, then show
+    // string 1 of buffer 0 and wait in `MesMain`.
+    a.ins(0x00, 0x04, &[&e(1), &e(7)])
+        .ins(0x01, 0x0C, &[&[0], &e(0), &w(1)])
+        .ins(0x01, 0x0D, &[&[0]])
+        .ins(0x00, 0x06, &[]);
+    let mut b = Asm::default();
+    b.label();
+    b.ins(0x00, 0x06, &[]);
+
+    let pad_short = [0x80, 0x41, 0xFF];
+    let pad_long = [0x80, 0x41, 0x80, 0x42, 0x80, 0x43, 0x80, 0x44, 0xFF];
+    let s1_en = [MAYURI, &[0xFF]].concat();
+    let s1_fr = [OKARIN, &[0xFF]].concat();
+
+    let script0_en = a.script(&[&pad_short, &s1_en]);
+    let script0_fr = a.script(&[&pad_long, &s1_fr]);
+    let script1 = b.script(&[]);
+
+    let mut run = Run::new(vec![(6, script0_en), (7, script1.clone())]);
+    // Two frames for `ScriptLoad` plus one to reach `MesMain` waiting on string 1.
+    run.frame(Input::default());
+    run.frame(Input::default());
+
+    // A failed reload (script 7 missing after script 6 already read) leaves buffer 0 untouched.
+    let mut broken = Source(vec![(6, script0_fr.clone())]);
+    assert!(run.vm.reload_scripts(&mut broken).is_err());
+    assert_eq!(
+        crate::Text::new(run.vm.string(0, 1).unwrap()).as_bytes(),
+        s1_en
+    );
+
+    // Reloading with longer string 0 shifts string 1's byte offset; committing the waiting
+    // line must resolve string 1 in the reloaded script, not the stale byte offset.
+    let mut fr = Source(vec![(6, script0_fr), (7, script1)]);
+    run.vm.reload_scripts(&mut fr).unwrap();
+    let events = run.frame(Input {
+        advance: true,
+        ..Input::default()
+    });
+    let backlog: Vec<_> = events
+        .into_iter()
+        .filter(|e| e.starts_with("backlog"))
+        .collect();
+    assert_eq!(backlog, ["backlog Okarin None"]);
+}
