@@ -14,6 +14,7 @@ mod font;
 mod hud;
 mod layout;
 mod menu;
+mod message_layout;
 pub mod platform;
 mod render;
 mod scene;
