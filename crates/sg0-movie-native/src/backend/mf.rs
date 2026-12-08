@@ -8,6 +8,8 @@
 use std::ffi::c_void;
 use std::os::windows::ffi::OsStrExt as _;
 use std::ptr::{self, NonNull};
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
 use crate::audio::mixdown_f32_le_to_stereo;
 use crate::backend::DecodedItem;
@@ -487,6 +489,7 @@ impl MfDecoder {
         source: &MovieSource,
         preferred_audio_rate: u32,
         decode_audio: bool,
+        _cancel: Arc<AtomicBool>,
     ) -> Result<Self, MovieError> {
         let runtime = MfRuntime::init()?;
 

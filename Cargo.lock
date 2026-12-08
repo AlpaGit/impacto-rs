@@ -1958,9 +1958,11 @@ dependencies = [
  "libc",
  "png",
  "rtrb",
+ "rustls",
  "sg0-movies",
  "thiserror 2.0.21",
  "tracing",
+ "ureq",
 ]
 
 [[package]]

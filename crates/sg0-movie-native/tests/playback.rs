@@ -13,8 +13,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use sg0_movie_native::{
-    ColorMatrix, ColorRange, DecodedPacket, Decoder, MoviePlayer, MovieSource, Nv12Frame,
-    OpenOptions, PollStatus, audio_channel, nv12_alpha_to_rgba, nv12_to_rgba,
+    ColorMatrix, ColorRange, DecodedPacket, Decoder, HttpRangeReader, MoviePlayer, MovieSource,
+    Nv12Frame, OpenOptions, PollStatus, audio_channel, nv12_alpha_to_rgba, nv12_to_rgba,
 };
 use sg0_movies::MovieId;
 
@@ -69,6 +69,7 @@ fn write_rgba_png(path: &Path, width: u32, height: u32, rgba: &[u8]) {
 struct LocalHttpServer {
     url: String,
     bytes_served: Arc<AtomicU64>,
+    requests_served: Arc<AtomicU64>,
     stop: Arc<AtomicBool>,
     handle: Option<thread::JoinHandle<()>>,
 }
@@ -80,8 +81,10 @@ impl LocalHttpServer {
         listener.set_nonblocking(true).unwrap();
         let stop = Arc::new(AtomicBool::new(false));
         let bytes_served = Arc::new(AtomicU64::new(0));
+        let requests_served = Arc::new(AtomicU64::new(0));
         let bg_stop = Arc::clone(&stop);
         let bg_bytes = Arc::clone(&bytes_served);
+        let bg_reqs = Arc::clone(&requests_served);
 
         let handle = thread::spawn(move || {
             while !bg_stop.load(Ordering::Acquire) {
@@ -90,8 +93,9 @@ impl LocalHttpServer {
                         let path = file_path.clone();
                         let conn_stop = Arc::clone(&bg_stop);
                         let conn_bytes = Arc::clone(&bg_bytes);
+                        let conn_reqs = Arc::clone(&bg_reqs);
                         thread::spawn(move || {
-                            serve_connection(stream, &path, &conn_stop, &conn_bytes);
+                            serve_connection(stream, &path, &conn_stop, &conn_bytes, &conn_reqs);
                         });
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
@@ -105,6 +109,7 @@ impl LocalHttpServer {
         Self {
             url: format!("http://{addr}/movie.mp4"),
             bytes_served,
+            requests_served,
             stop,
             handle: Some(handle),
         }
@@ -125,6 +130,7 @@ fn serve_connection(
     path: &Path,
     stop: &AtomicBool,
     bytes_served: &AtomicU64,
+    requests_served: &AtomicU64,
 ) {
     let _ = stream.set_nonblocking(false);
     let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
@@ -192,6 +198,7 @@ fn serve_connection(
             Some((s, e)) => ("206 Partial Content", s, e),
             None => ("200 OK", 0, file_len.saturating_sub(1)),
         };
+        requests_served.fetch_add(1, Ordering::Relaxed);
         let len = end - start + 1;
         let mut header = format!(
             "HTTP/1.1 {status}\r\n\
@@ -526,4 +533,110 @@ fn streams_over_local_http_url_with_audio_tap_and_early_drop() {
         drop_start.elapsed() < Duration::from_secs(2),
         "early cancel/drop of HTTP stream took too long"
     );
+}
+
+#[test]
+fn http_range_reader_serves_real_movies_with_caching_seeks_and_clamping() {
+    let Some(intro_path) = find_pack_movie("intro.bk2") else {
+        eprintln!("skipping: {PACK_MOVIE_DIR} not present");
+        return;
+    };
+    let Some(op_path) = find_pack_movie("op.bk2") else {
+        eprintln!("skipping: op.bk2 not present");
+        return;
+    };
+
+    for path in [intro_path, op_path] {
+        let mut disk = File::open(&path).unwrap();
+        let file_len = disk.metadata().unwrap().len();
+        let server = LocalHttpServer::start(path.clone());
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        let reader = HttpRangeReader::open(server.url.clone(), Arc::clone(&cancel)).unwrap();
+        assert_eq!(reader.total_size(), file_len);
+        assert_eq!(server.requests_served.load(Ordering::Relaxed), 1);
+
+        let mut expected = Vec::new();
+        let mut actual = Vec::new();
+
+        // 1. Small sequential reads inside the cached 256 KiB `+faststart` header (ftyp + moov)
+        //    must match disk byte-for-byte with ZERO additional HTTP requests.
+        for i in 0..64u64 {
+            let off = i * 4000;
+            expected.resize(4000, 0);
+            actual.resize(4000, 0);
+            disk.seek(SeekFrom::Start(off)).unwrap();
+            disk.read_exact(&mut expected).unwrap();
+            let n = reader.read_at(off, &mut actual).unwrap();
+            assert_eq!(n, 4000);
+            assert_eq!(actual, expected, "header mismatch at {off}");
+        }
+        assert_eq!(
+            server.requests_served.load(Ordering::Relaxed),
+            1,
+            "header reads should hit the 256 KiB cache with zero extra requests"
+        );
+
+        // 2. Sequential reads crossing the 256 KiB header cache and multiple 512 KiB windows.
+        let reqs_before_seq = server.requests_served.load(Ordering::Relaxed);
+        let mut off = 250 * 1024u64;
+        for _ in 0..256 {
+            let chunk = 4096usize;
+            expected.resize(chunk, 0);
+            actual.resize(chunk, 0);
+            disk.seek(SeekFrom::Start(off)).unwrap();
+            disk.read_exact(&mut expected).unwrap();
+            let n = reader.read_at(off, &mut actual).unwrap();
+            assert_eq!(n, chunk);
+            assert_eq!(actual, expected, "sequential mismatch at {off}");
+            off += chunk as u64;
+        }
+        let seq_reqs = server.requests_served.load(Ordering::Relaxed) - reqs_before_seq;
+        assert!(
+            seq_reqs <= 3,
+            "256 x 4 KiB (1 MiB) sequential reads should take <= 3 windowed Range requests, took {seq_reqs}"
+        );
+
+        // 3. Random seek deep into the movie (halfway through 64 MB / 189 MB file).
+        let mid = file_len / 2;
+        expected.resize(16_384, 0);
+        actual.resize(16_384, 0);
+        disk.seek(SeekFrom::Start(mid)).unwrap();
+        disk.read_exact(&mut expected).unwrap();
+        let n = reader.read_at(mid, &mut actual).unwrap();
+        assert_eq!(n, 16_384);
+        assert_eq!(actual, expected, "mid-file seek mismatch at {mid}");
+
+        // 4. EOF clamping: read past end of file returns exact remaining tail bytes.
+        let tail_start = file_len - 1000;
+        expected.resize(1000, 0);
+        actual.resize(4096, 0);
+        disk.seek(SeekFrom::Start(tail_start)).unwrap();
+        disk.read_exact(&mut expected).unwrap();
+        let n = reader.read_at(tail_start, &mut actual).unwrap();
+        assert_eq!(n, 1000);
+        assert_eq!(&actual[..n], &expected[..], "EOF tail mismatch");
+
+        // 5. At and past EOF return Ok(0).
+        assert_eq!(reader.read_at(file_len, &mut actual).unwrap(), 0);
+        assert_eq!(reader.read_at(file_len + 1234, &mut actual).unwrap(), 0);
+
+        // 6. Loop seek back to 0 hits the immutable header cache with zero extra requests.
+        let reqs_before_loop = server.requests_served.load(Ordering::Relaxed);
+        expected.resize(1024, 0);
+        actual.resize(1024, 0);
+        disk.seek(SeekFrom::Start(0)).unwrap();
+        disk.read_exact(&mut expected).unwrap();
+        assert_eq!(reader.read_at(0, &mut actual).unwrap(), 1024);
+        assert_eq!(actual, expected);
+        assert_eq!(
+            server.requests_served.load(Ordering::Relaxed),
+            reqs_before_loop,
+            "loop-back read at offset 0 should hit header cache"
+        );
+
+        // 7. Close/cancel aborts subsequent reads immediately.
+        reader.close();
+        assert!(reader.read_at(0, &mut actual).is_err());
+    }
 }

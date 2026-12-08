@@ -13,6 +13,12 @@ sg0-movies = { path = "../sg0-movies" }
 thiserror.workspace = true
 tracing = "0.1"
 
+# Pure-Rust HTTP Range streaming (Android AMediaDataSource + Windows tests). Same versions and
+# features as `sg0-app` so Cargo unifies a single copy with zero OpenSSL/JNI/CMake bloat.
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+ureq = { version = "3", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots", "gzip"] }
+
 [target.'cfg(target_os = "android")'.dependencies]
 libc = "0.2"
 

@@ -1,19 +1,27 @@
 //! Android hardware-accelerated MP4 backend via pure C FFI against `libmediandk.so`.
 //!
-//! Uses only API 21 symbols (`AMediaExtractor`, `AMediaCodec`, `AMediaFormat`) with plain
-//! string format keys so linking against NDK API 26 (`min_sdk = 26`) succeeds with zero
-//! API-28+ symbol dependencies and zero Java/JNI overhead.
+//! Links only against API 21 symbols (`AMediaExtractor`, `AMediaCodec`, `AMediaFormat`) with
+//! plain string format keys so linking against NDK API 26 (`min_sdk = 26`) succeeds with zero
+//! API-28+ link symbols and zero Java/JNI overhead.
 //!
-//! Supports both local cached files (`AMediaExtractor_setDataSourceFd`) and direct progressive
-//! HTTP(S) streaming (`AMediaExtractor_setDataSource`).
+//! For remote HTTP(S) URLs, AOSP's `AMediaExtractor_setDataSource(ex, url)` fails inside a
+//! pure-C `NativeActivity` because there is no Java `MediaHTTPService` registered. Instead:
+//! - On Android API 28+ (Android 9 through 16+), we dynamically resolve `AMediaDataSource_*`
+//!   and `AMediaExtractor_setDataSourceCustom` via `libc::dlsym` and back them with our
+//!   pure-Rust [`HttpRangeReader`] (`ureq` + `rustls` + `webpki-roots`).
+//! - On API 26-27 (or if a server does not support HTTP byte ranges), we stream the movie via
+//!   `ureq` into an unlinked temp file and pass its fd to `AMediaExtractor_setDataSourceFd`.
 
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::fs::File;
 use std::os::fd::AsRawFd as _;
 use std::ptr::{self, NonNull};
+use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, OnceLock};
 
 use crate::audio::{mixdown_f32_le_to_stereo, mixdown_i16_le_to_stereo};
 use crate::backend::DecodedItem;
+use crate::http_source::{HttpRangeReader, download_to_temp_file};
 use crate::nv12::{
     ColorMatrix, ColorRange, Nv12Frame, SurfaceLayout, VideoInfo, pack_i420_to_nv12,
     pack_nv12_contiguous,
@@ -55,6 +63,11 @@ struct AMediaExtractor {
 }
 
 #[repr(C)]
+struct AMediaDataSource {
+    _private: [u8; 0],
+}
+
+#[repr(C)]
 struct AMediaCodec {
     _private: [u8; 0],
 }
@@ -83,10 +96,6 @@ unsafe extern "C" {
         fd: c_int,
         offset: libc::off64_t,
         length: libc::off64_t,
-    ) -> MediaStatus;
-    fn AMediaExtractor_setDataSource(
-        ex: *mut AMediaExtractor,
-        location: *const c_char,
     ) -> MediaStatus;
     fn AMediaExtractor_getTrackCount(ex: *mut AMediaExtractor) -> usize;
     fn AMediaExtractor_getTrackFormat(ex: *mut AMediaExtractor, idx: usize) -> *mut AMediaFormat;
@@ -159,6 +168,203 @@ unsafe extern "C" {
         out: *mut *const c_char,
     ) -> bool;
     fn AMediaFormat_setInt32(fmt: *mut AMediaFormat, name: *const c_char, value: i32);
+}
+
+// --- Runtime-resolved API 28+ AMediaDataSource symbols (zero API-28 link dependencies) ---
+
+type AMediaDataSourceReadAt =
+    unsafe extern "C" fn(*mut c_void, libc::off64_t, *mut c_void, usize) -> libc::ssize_t;
+type AMediaDataSourceGetSize = unsafe extern "C" fn(*mut c_void) -> libc::ssize_t;
+type AMediaDataSourceClose = unsafe extern "C" fn(*mut c_void);
+
+#[derive(Clone, Copy)]
+struct DataSourceApi {
+    new: unsafe extern "C" fn() -> *mut AMediaDataSource,
+    delete: unsafe extern "C" fn(*mut AMediaDataSource),
+    set_userdata: unsafe extern "C" fn(*mut AMediaDataSource, *mut c_void),
+    set_read_at: unsafe extern "C" fn(*mut AMediaDataSource, AMediaDataSourceReadAt),
+    set_get_size: unsafe extern "C" fn(*mut AMediaDataSource, AMediaDataSourceGetSize),
+    set_close: unsafe extern "C" fn(*mut AMediaDataSource, AMediaDataSourceClose),
+    set_data_source_custom:
+        unsafe extern "C" fn(*mut AMediaExtractor, *mut AMediaDataSource) -> MediaStatus,
+}
+
+fn data_source_api() -> Option<&'static DataSourceApi> {
+    static API: OnceLock<Option<DataSourceApi>> = OnceLock::new();
+    API.get_or_init(|| {
+        // SAFETY: `libmediandk.so` is already a `DT_NEEDED` dependency; open handle once (never
+        // closed) with fallback to `RTLD_DEFAULT` and resolve API 28+ symbols dynamically.
+        unsafe {
+            let handle = libc::dlopen(c"libmediandk.so".as_ptr(), libc::RTLD_LAZY);
+            let lookup = |sym: &CStr| -> *mut c_void {
+                let p = if !handle.is_null() {
+                    libc::dlsym(handle, sym.as_ptr())
+                } else {
+                    ptr::null_mut()
+                };
+                if !p.is_null() {
+                    p
+                } else {
+                    libc::dlsym(libc::RTLD_DEFAULT, sym.as_ptr())
+                }
+            };
+
+            let p_new = lookup(c"AMediaDataSource_new");
+            let p_delete = lookup(c"AMediaDataSource_delete");
+            let p_set_userdata = lookup(c"AMediaDataSource_setUserdata");
+            let p_set_read_at = lookup(c"AMediaDataSource_setReadAt");
+            let p_set_get_size = lookup(c"AMediaDataSource_setGetSize");
+            let p_set_close = lookup(c"AMediaDataSource_setClose");
+            let p_set_custom = lookup(c"AMediaExtractor_setDataSourceCustom");
+
+            if p_new.is_null()
+                || p_delete.is_null()
+                || p_set_userdata.is_null()
+                || p_set_read_at.is_null()
+                || p_set_get_size.is_null()
+                || p_set_close.is_null()
+                || p_set_custom.is_null()
+            {
+                tracing::info!(
+                    "AMediaDataSource (API 28+) symbols unavailable; using temp-file fallback"
+                );
+                return None;
+            }
+
+            Some(DataSourceApi {
+                new: std::mem::transmute::<
+                    *mut c_void,
+                    unsafe extern "C" fn() -> *mut AMediaDataSource,
+                >(p_new),
+                delete: std::mem::transmute::<
+                    *mut c_void,
+                    unsafe extern "C" fn(*mut AMediaDataSource),
+                >(p_delete),
+                set_userdata: std::mem::transmute::<
+                    *mut c_void,
+                    unsafe extern "C" fn(*mut AMediaDataSource, *mut c_void),
+                >(p_set_userdata),
+                set_read_at: std::mem::transmute::<
+                    *mut c_void,
+                    unsafe extern "C" fn(*mut AMediaDataSource, AMediaDataSourceReadAt),
+                >(p_set_read_at),
+                set_get_size: std::mem::transmute::<
+                    *mut c_void,
+                    unsafe extern "C" fn(*mut AMediaDataSource, AMediaDataSourceGetSize),
+                >(p_set_get_size),
+                set_close: std::mem::transmute::<
+                    *mut c_void,
+                    unsafe extern "C" fn(*mut AMediaDataSource, AMediaDataSourceClose),
+                >(p_set_close),
+                set_data_source_custom: std::mem::transmute::<
+                    *mut c_void,
+                    unsafe extern "C" fn(
+                        *mut AMediaExtractor,
+                        *mut AMediaDataSource,
+                    ) -> MediaStatus,
+                >(p_set_custom),
+            })
+        }
+    })
+    .as_ref()
+}
+
+unsafe extern "C" fn ds_read_at(
+    userdata: *mut c_void,
+    offset: libc::off64_t,
+    buffer: *mut c_void,
+    size: usize,
+) -> libc::ssize_t {
+    if size == 0 {
+        return 0;
+    }
+    if userdata.is_null() || buffer.is_null() || offset < 0 {
+        return -1;
+    }
+    // SAFETY: `userdata` is a valid `HttpRangeReader` kept alive by `CustomDataSourceGuard`
+    // until after `AMediaExtractor_delete` completes.
+    let reader = unsafe { &*(userdata as *const HttpRangeReader) };
+    // SAFETY: `buffer` is writable for `size` bytes per `AMediaDataSourceReadAt` contract.
+    let dst = unsafe { std::slice::from_raw_parts_mut(buffer.cast::<u8>(), size) };
+    match reader.read_at(offset as u64, dst) {
+        Ok(0) => -1, // NDK contract: return -1 on EOF when `size > 0`.
+        Ok(n) => libc::ssize_t::try_from(n).unwrap_or(-1),
+        Err(err) => {
+            if !reader.is_closed() {
+                tracing::warn!(%err, offset, size, "AMediaDataSource readAt failed");
+            }
+            -1
+        }
+    }
+}
+
+unsafe extern "C" fn ds_get_size(userdata: *mut c_void) -> libc::ssize_t {
+    if userdata.is_null() {
+        return -1;
+    }
+    // SAFETY: `userdata` is a valid `HttpRangeReader` kept alive by `CustomDataSourceGuard`.
+    let reader = unsafe { &*(userdata as *const HttpRangeReader) };
+    libc::ssize_t::try_from(reader.total_size()).unwrap_or(-1)
+}
+
+unsafe extern "C" fn ds_close(userdata: *mut c_void) {
+    if userdata.is_null() {
+        return;
+    }
+    // SAFETY: `userdata` is a valid `HttpRangeReader`; `close()` is atomic and idempotent.
+    let reader = unsafe { &*(userdata as *const HttpRangeReader) };
+    reader.close();
+}
+
+/// Owns an `AMediaDataSource*` and its boxed [`HttpRangeReader`] userdata.
+///
+/// MUST be dropped AFTER `ExtractorGuard` so `AMediaExtractor_delete` has already called
+/// `ds_close` and stopped all background callback threads before `reader` is freed.
+struct CustomDataSourceGuard {
+    api: &'static DataSourceApi,
+    ds: NonNull<AMediaDataSource>,
+    reader: *mut HttpRangeReader,
+}
+
+impl CustomDataSourceGuard {
+    fn new(api: &'static DataSourceApi, reader: HttpRangeReader) -> Result<Self, MovieError> {
+        // SAFETY: `AMediaDataSource_new` allocates a new empty data source.
+        let ds_ptr = unsafe { (api.new)() };
+        let Some(ds) = NonNull::new(ds_ptr) else {
+            return Err(ndk_err("AMediaDataSource_new", -1));
+        };
+        // Heap-allocated once per opened HTTP movie so `AMediaDataSource` holds a stable address.
+        let raw_reader = Box::into_raw(Box::new(reader));
+        // SAFETY: Valid `AMediaDataSource*` and stable `HttpRangeReader` pointer.
+        unsafe {
+            (api.set_userdata)(ds.as_ptr(), raw_reader.cast());
+            (api.set_read_at)(ds.as_ptr(), ds_read_at);
+            (api.set_get_size)(ds.as_ptr(), ds_get_size);
+            (api.set_close)(ds.as_ptr(), ds_close);
+        }
+        Ok(Self {
+            api,
+            ds,
+            reader: raw_reader,
+        })
+    }
+
+    fn as_ptr(&self) -> *mut AMediaDataSource {
+        self.ds.as_ptr()
+    }
+}
+
+impl Drop for CustomDataSourceGuard {
+    fn drop(&mut self) {
+        // SAFETY: `ExtractorGuard` has already been deleted; delete the NDK data source first
+        // and then reclaim the boxed `HttpRangeReader`.
+        unsafe {
+            let reader_ref = &*self.reader;
+            reader_ref.close();
+            (self.api.delete)(self.ds.as_ptr());
+            drop(Box::from_raw(self.reader));
+        }
+    }
 }
 
 struct FormatGuard(NonNull<AMediaFormat>);
@@ -368,10 +574,16 @@ struct AudioOutputFormat {
 }
 
 pub(crate) struct AndroidDecoder {
-    // Drop codecs before extractor.
+    // Field drop order is safety-critical:
+    // 1. codecs stop and delete,
+    // 2. extractor deletes (calling `ds_close` and stopping NDK reader threads),
+    // 3. `_custom_source` deletes `AMediaDataSource` and drops `HttpRangeReader`,
+    // 4. `_temp_file` closes any fallback fd.
     video_codec: CodecGuard,
     audio_codec: Option<CodecGuard>,
     extractor: ExtractorGuard,
+    _custom_source: Option<CustomDataSourceGuard>,
+    _temp_file: Option<File>,
     video_track: usize,
     audio_track: Option<usize>,
     video_fmt: VideoOutputFormat,
@@ -388,29 +600,9 @@ impl AndroidDecoder {
         source: &MovieSource,
         _preferred_audio_rate: u32,
         decode_audio: bool,
+        cancel: Arc<AtomicBool>,
     ) -> Result<Self, MovieError> {
-        let extractor = ExtractorGuard::new()?;
-        match source {
-            MovieSource::File(path) => {
-                let file = File::open(path)?;
-                let len = i64::try_from(file.metadata()?.len()).map_err(|_| {
-                    MovieError::InvalidSource("movie file exceeds i64 byte length".into())
-                })?;
-                // SAFETY: `file.as_raw_fd()` stays open for the duration of this call;
-                // MediaExtractor duplicates the fd internally.
-                check_status("AMediaExtractor_setDataSourceFd", unsafe {
-                    AMediaExtractor_setDataSourceFd(extractor.as_ptr(), file.as_raw_fd(), 0, len)
-                })?;
-            }
-            MovieSource::Url(url) => {
-                let c_url = CString::new(url.as_str())
-                    .map_err(|_| MovieError::InvalidSource("URL contains NUL byte".into()))?;
-                // SAFETY: `c_url` is NUL-terminated.
-                check_status("AMediaExtractor_setDataSource", unsafe {
-                    AMediaExtractor_setDataSource(extractor.as_ptr(), c_url.as_ptr())
-                })?;
-            }
-        }
+        let (extractor, custom_source, temp_file) = open_extractor(source, cancel)?;
 
         // SAFETY: Valid `AMediaExtractor*`.
         let track_count = unsafe { AMediaExtractor_getTrackCount(extractor.as_ptr()) };
@@ -439,8 +631,7 @@ impl AndroidDecoder {
             AMediaExtractor_selectTrack(extractor.as_ptr(), v_idx)
         })?;
 
-        let mut video_codec = configure_video_codec(&extractor, v_idx, &v_mime)?;
-        video_codec.start()?;
+        let video_codec = configure_and_start_video_codec(&extractor, v_idx, &v_mime)?;
 
         // SAFETY: `v_idx` is valid; read initial dimensions before first OUTPUT_FORMAT_CHANGED.
         let initial_vfmt = FormatGuard::from_raw(unsafe {
@@ -500,7 +691,7 @@ impl AndroidDecoder {
             }
         }
 
-        tracing::debug!(
+        tracing::info!(
             width = video_fmt.crop_width,
             height = video_fmt.crop_height,
             color_format = video_fmt.color_format,
@@ -515,6 +706,8 @@ impl AndroidDecoder {
             video_codec,
             audio_codec,
             extractor,
+            _custom_source: custom_source,
+            _temp_file: temp_file,
             video_track: v_idx,
             audio_track: selected_audio_track,
             video_fmt,
@@ -749,11 +942,14 @@ impl AndroidDecoder {
                     AMediaCodec_getOutputFormat(self.video_codec.as_ptr())
                 }) {
                     self.video_fmt = VideoOutputFormat::from_media_format(&fmt);
-                    tracing::debug!(
+                    tracing::info!(
                         width = self.video_fmt.crop_width,
                         height = self.video_fmt.crop_height,
+                        coded_h = self.video_fmt.height,
                         stride = self.video_fmt.stride,
                         slice_height = self.video_fmt.slice_height,
+                        crop_left = self.video_fmt.crop_left,
+                        crop_top = self.video_fmt.crop_top,
                         color_format = self.video_fmt.color_format,
                         "Android video output format changed"
                     );
@@ -781,6 +977,7 @@ impl AndroidDecoder {
                             let raw =
                                 unsafe { std::slice::from_raw_parts(buf_ptr.add(start), len) };
                             let vfmt = self.video_fmt;
+                            let tight_h = vfmt.crop_top + vfmt.crop_height;
                             let ok = if vfmt.is_planar_i420() {
                                 let layout = SurfaceLayout {
                                     y_stride: vfmt.stride,
@@ -792,6 +989,7 @@ impl AndroidDecoder {
                                     crop_height: vfmt.crop_height,
                                 };
                                 pack_i420_to_nv12(raw, layout, vfmt.height, frame_out)
+                                    || pack_i420_to_nv12(raw, layout, tight_h, frame_out)
                             } else {
                                 let layout = SurfaceLayout {
                                     y_stride: vfmt.stride,
@@ -803,6 +1001,7 @@ impl AndroidDecoder {
                                     crop_height: vfmt.crop_height,
                                 };
                                 pack_nv12_contiguous(raw, layout, vfmt.height, frame_out)
+                                    || pack_nv12_contiguous(raw, layout, tight_h, frame_out)
                             };
                             if ok {
                                 frame_out.pts_us = info.presentation_time_us;
@@ -814,6 +1013,9 @@ impl AndroidDecoder {
                                     buf_len = len,
                                     stride = vfmt.stride,
                                     slice_height = vfmt.slice_height,
+                                    height = vfmt.height,
+                                    crop_w = vfmt.crop_width,
+                                    crop_h = vfmt.crop_height,
                                     color_format = vfmt.color_format,
                                     "Android video buffer smaller than expected layout"
                                 );
@@ -917,22 +1119,94 @@ impl AndroidDecoder {
     }
 }
 
-/// Configures the Android hardware video decoder, preferring direct NV12 semi-planar output
-/// (`COLOR_FormatYUV420SemiPlanar = 21`), falling back to `COLOR_FormatYUV420Flexible` and
-/// finally the codec's native default ByteBuffer color format.
-fn configure_video_codec(
+/// Opens an `AMediaExtractor` for either a local file or a remote HTTP(S) URL.
+///
+/// For URLs: uses runtime-resolved `AMediaDataSource` + [`HttpRangeReader`] on Android API 28+,
+/// cleanly falling back to a temp-file download via `AMediaExtractor_setDataSourceFd` on API
+/// 26-27 or servers without HTTP Range support.
+fn open_extractor(
+    source: &MovieSource,
+    cancel: Arc<AtomicBool>,
+) -> Result<(ExtractorGuard, Option<CustomDataSourceGuard>, Option<File>), MovieError> {
+    match source {
+        MovieSource::File(path) => {
+            let extractor = ExtractorGuard::new()?;
+            let file = File::open(path)?;
+            let len = i64::try_from(file.metadata()?.len()).map_err(|_| {
+                MovieError::InvalidSource("movie file exceeds i64 byte length".into())
+            })?;
+            // SAFETY: `file.as_raw_fd()` stays open during the call; MediaExtractor dup's it.
+            check_status("AMediaExtractor_setDataSourceFd", unsafe {
+                AMediaExtractor_setDataSourceFd(extractor.as_ptr(), file.as_raw_fd(), 0, len)
+            })?;
+            Ok((extractor, None, None))
+        }
+        MovieSource::Url(url) => {
+            if let Some(api) = data_source_api() {
+                match HttpRangeReader::open(url.clone(), Arc::clone(&cancel)) {
+                    Ok(reader) => {
+                        let guard = CustomDataSourceGuard::new(api, reader)?;
+                        let extractor = ExtractorGuard::new()?;
+                        // SAFETY: `extractor` and `guard` are valid; `extractor` drops before
+                        // `guard` on error (reverse declaration order).
+                        let status = unsafe {
+                            (api.set_data_source_custom)(extractor.as_ptr(), guard.as_ptr())
+                        };
+                        if status == AMEDIA_OK {
+                            tracing::info!(
+                                url = %url,
+                                "Android movie streaming via AMediaDataSource + HttpRangeReader"
+                            );
+                            return Ok((extractor, Some(guard), None));
+                        }
+                        tracing::warn!(
+                            status,
+                            "AMediaExtractor_setDataSourceCustom failed; trying temp-file fallback"
+                        );
+                        // Drop `extractor` BEFORE `guard` so `ds_close` completes safely.
+                        drop(extractor);
+                        drop(guard);
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            %err,
+                            "HttpRangeReader open failed; trying temp-file fallback"
+                        );
+                    }
+                }
+            }
+
+            tracing::info!(url = %url, "Android movie downloading via temp-file fallback");
+            let (file, len) = download_to_temp_file(url, &cancel)?;
+            let len_i64 = i64::try_from(len).map_err(|_| {
+                MovieError::InvalidSource("downloaded movie exceeds i64 byte length".into())
+            })?;
+            let extractor = ExtractorGuard::new()?;
+            // SAFETY: `file` is open and stays alive in the returned tuple.
+            check_status("AMediaExtractor_setDataSourceFd(http fallback)", unsafe {
+                AMediaExtractor_setDataSourceFd(extractor.as_ptr(), file.as_raw_fd(), 0, len_i64)
+            })?;
+            Ok((extractor, None, Some(file)))
+        }
+    }
+}
+
+/// Configures and starts the Android hardware video decoder, preferring CTS-mandated
+/// `COLOR_FormatYUV420Flexible` (works across MediaTek/Qualcomm/Exynos Codec2 decoders),
+/// then leaving `color-format` unset (codec native default), then explicit NV12 (`21`).
+fn configure_and_start_video_codec(
     extractor: &ExtractorGuard,
     track_idx: usize,
     mime: &str,
 ) -> Result<CodecGuard, MovieError> {
     let attempts = [
-        Some(COLOR_FORMAT_YUV420_SEMI_PLANAR),
         Some(COLOR_FORMAT_YUV420_FLEXIBLE),
         None,
+        Some(COLOR_FORMAT_YUV420_SEMI_PLANAR),
     ];
-    let mut last_status = -1;
+    let mut last_err = ndk_err("AMediaCodec_configure(video)", -1);
     for color_fmt in attempts {
-        let codec = CodecGuard::create_decoder(mime)?;
+        let mut codec = CodecGuard::create_decoder(mime)?;
         // SAFETY: Valid extractor and track index.
         let fmt = FormatGuard::from_raw(unsafe {
             AMediaExtractor_getTrackFormat(extractor.as_ptr(), track_idx)
@@ -951,12 +1225,28 @@ fn configure_video_codec(
                 0,
             )
         };
-        if status == AMEDIA_OK {
-            return Ok(codec);
+        if status != AMEDIA_OK {
+            tracing::debug!(
+                ?color_fmt,
+                status,
+                "AMediaCodec_configure rejected format, trying next"
+            );
+            last_err = ndk_err("AMediaCodec_configure(video)", status);
+            continue;
         }
-        last_status = status;
+        match codec.start() {
+            Ok(()) => return Ok(codec),
+            Err(err) => {
+                tracing::debug!(
+                    ?color_fmt,
+                    %err,
+                    "AMediaCodec_start rejected format, trying next"
+                );
+                last_err = err;
+            }
+        }
     }
-    Err(ndk_err("AMediaCodec_configure(video)", last_status))
+    Err(last_err)
 }
 
 fn check_status(context: &'static str, status: MediaStatus) -> Result<(), MovieError> {

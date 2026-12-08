@@ -50,7 +50,8 @@ struct FrameQueue {
 struct SharedState {
     queue: Mutex<FrameQueue>,
     cv: Condvar,
-    stop: AtomicBool,
+    /// Shared with the HTTP Range reader on Android so `Drop` aborts blocked I/O promptly.
+    stop: Arc<AtomicBool>,
 }
 
 /// Hardware-accelerated native MP4 player running on a dedicated background decode thread.
@@ -192,7 +193,8 @@ impl MoviePlayer {
                 error: None,
             }),
             cv: Condvar::new(),
-            stop: AtomicBool::new(false),
+            // Shared with platform decoder (e.g. Android HttpRangeReader) to abort I/O on drop.
+            stop: Arc::new(AtomicBool::new(false)),
         });
 
         let bg_shared = Arc::clone(&shared);
@@ -475,7 +477,8 @@ impl Decoder {
     /// Returns [`MovieError`] when the source cannot be opened or has no decodable video track.
     pub fn open(source: &MovieSource, options: OpenOptions) -> Result<Self, MovieError> {
         let rate = options.audio_sample_rate.max(8_000);
-        let inner = PlatformDecoder::open(source, rate, options.decode_audio)?;
+        let cancel = Arc::new(AtomicBool::new(false));
+        let inner = PlatformDecoder::open(source, rate, options.decode_audio, cancel)?;
         let info = inner.video_info();
         let src_rate = if info.audio_sample_rate > 0 {
             info.audio_sample_rate
@@ -543,7 +546,12 @@ fn decoder_loop(
     mut audio_prod: Producer<f32>,
     audio_shared: Arc<AudioShared>,
 ) {
-    let mut backend = match PlatformDecoder::open(&source, target_audio_rate, decode_audio) {
+    let mut backend = match PlatformDecoder::open(
+        &source,
+        target_audio_rate,
+        decode_audio,
+        Arc::clone(&shared.stop),
+    ) {
         Ok(b) => b,
         Err(err) => {
             tracing::warn!(%err, "native movie open failed");

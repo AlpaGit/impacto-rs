@@ -6,6 +6,11 @@ mod android;
 mod mf;
 
 #[cfg(not(any(windows, target_os = "android")))]
+use std::sync::Arc;
+#[cfg(not(any(windows, target_os = "android")))]
+use std::sync::atomic::AtomicBool;
+
+#[cfg(not(any(windows, target_os = "android")))]
 use crate::nv12::{Nv12Frame, VideoInfo};
 #[cfg(not(any(windows, target_os = "android")))]
 use crate::{MovieError, MovieSource};
@@ -38,6 +43,7 @@ impl PlatformDecoder {
         _source: &MovieSource,
         _preferred_audio_rate: u32,
         _decode_audio: bool,
+        _cancel: Arc<AtomicBool>,
     ) -> Result<Self, MovieError> {
         Err(MovieError::UnsupportedPlatform)
     }

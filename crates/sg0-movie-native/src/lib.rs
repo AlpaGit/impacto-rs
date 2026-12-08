@@ -19,12 +19,16 @@
 
 mod audio;
 mod backend;
+#[cfg(not(target_arch = "wasm32"))]
+mod http_source;
 mod nv12;
 mod player;
 
 use std::path::PathBuf;
 
 pub use audio::{AudioControl, AudioTap, MovieAudio, audio_channel};
+#[cfg(not(target_arch = "wasm32"))]
+pub use http_source::HttpRangeReader;
 pub use nv12::{
     ColorMatrix, ColorRange, Nv12Frame, SurfaceLayout, VideoInfo, nv12_alpha_to_rgba, nv12_to_rgba,
     pack_i420_to_nv12, pack_nv12_contiguous, pack_nv12_planes, yuv_to_rgb,
