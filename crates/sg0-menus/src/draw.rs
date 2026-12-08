@@ -83,7 +83,7 @@ impl Surface {
 
 /// `LoadPic(slot, 2, file)` calls of `_system.scx`, file ids resolved to their names in
 /// `system.mpk`; sorted by slot.
-const SYSTEM_FILES: [(u16, &str); 31] = [
+const SYSTEM_FILES: [(u16, &str); 29] = [
     (4, "title_logo1.dds"),
     (5, "title_logo2.dds"),
     (6, "title_logo3.dds"),
@@ -91,8 +91,6 @@ const SYSTEM_FILES: [(u16, &str); 31] = [
     (74, "meswin.dds"),
     (76, "font_a.dds"),
     (77, "font_b.dds"),
-    (78, "font2_a.dds"),
-    (79, "font2_b.dds"),
     (78, "font2_a.dds"),
     (79, "font2_b.dds"),
     (80, "data01.dds"),
@@ -298,6 +296,9 @@ mod tests {
         assert_eq!(Surface::TITLE_CHIP.system_file(), Some("title_chip.dds"));
         assert_eq!(Surface::GSYSMES.system_file(), Some("gsysmes.dds"));
         assert_eq!(Surface::SCENE.system_file(), None);
+        for &(slot, name) in &SYSTEM_FILES {
+            assert_eq!(Surface(slot).system_file(), Some(name), "slot {slot}");
+        }
     }
 
     #[test]
