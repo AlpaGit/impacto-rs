@@ -268,6 +268,10 @@ impl<L: Loader> App<L> {
                 if let Some(request) = screens.take_music() {
                     scene.music(request);
                 }
+                screens.take_backlog(vm, &mut scene.backlog);
+                if let Some(request) = screens.take_rev() {
+                    scene.rev(request);
+                }
                 if let Some(error) = scene.error.take() {
                     self.stop(format!("{error:#}"));
                     return true;

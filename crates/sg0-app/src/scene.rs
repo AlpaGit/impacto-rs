@@ -5,11 +5,13 @@
 
 use impacto_vm::save::{SaveKind, StorageRequest};
 use impacto_vm::{DrawItem, Input, MAX_THREADS, MoviePosition, Text, Vm, VmEvent, pad, vars};
+use sg0_menus::backlog::LineVoice;
 use sg0_menus::extras::MusicStatus;
 use sg0_menus::script::{SW_SYSMENUSHOW, SW_SYSMESALPHA};
 use sg0_menus::{DrawList, Surface};
 
 use crate::assets::{Archive, FileId, Loader, Request};
+use crate::backlog::BacklogQueue;
 use crate::chara::{self, Character, Loading, Params, Sprite};
 use crate::dialogue::{self, Dialogue, TEXT};
 use crate::font::{Font, Placed};
@@ -17,8 +19,8 @@ use crate::hud::{self, Hud};
 use crate::layout::{DESIGN_HEIGHT, DESIGN_WIDTH};
 use crate::menu::{Backgrounds, Painter, Surfaces};
 use crate::render::{Blend, Fade, Quad, QuadBatch, TextureId};
-use crate::screens::MusicRequest;
 use crate::screens::Screens;
+use crate::screens::{MusicRequest, RevRequest};
 use crate::sound::Sound;
 use crate::text;
 
@@ -128,6 +130,8 @@ pub struct Scene<L> {
     pub request: Option<HostRequest>,
     /// The indicators over the story (draw type 6).
     pub hud: Hud,
+    /// Lines that entered the backlog this frame, for the screens to lay out.
+    pub backlog: BacklogQueue,
     /// The game's mouse mode and the pointer, which the HUD's buttons follow.
     pub mouse: (bool, Option<[f32; 2]>),
     /// Textures dropped this frame, freed by the owner of the renderer.
@@ -161,6 +165,7 @@ impl<L: Loader> Scene<L> {
             written: Vec::with_capacity(2),
             request: None,
             hud: Hud::default(),
+            backlog: BacklogQueue::default(),
             mouse: (false, None),
             freed: Vec::new(),
             pending: 0,
@@ -200,6 +205,7 @@ impl<L: Loader> Scene<L> {
             // The window fades with the open flag the VM sets (see `Dialogue::frame`).
             VmEvent::Storage(request) => self.storage = Some(request),
             VmEvent::Exit => self.request = Some(HostRequest::Exit),
+            VmEvent::Backlog { .. } | VmEvent::BacklogChoice { .. } => self.backlog.push(&event),
             VmEvent::ScreenChange => self.request = Some(HostRequest::ToggleFullScreen),
             VmEvent::SlotWritten { kind, slot, icon } => {
                 self.written.push((kind, slot));
@@ -617,6 +623,23 @@ impl<L: Loader> Scene<L> {
         self.sound
             .as_ref()
             .map_or_else(MusicStatus::default, Sound::music_status)
+    }
+
+    /// Carries out what the backlog asked of its voice channel.
+    pub fn rev(&mut self, request: RevRequest) {
+        let Some(sound) = &mut self.sound else {
+            return;
+        };
+        match request {
+            RevRequest::Play(LineVoice { voice, character }) => {
+                let (loader, pending) = (&mut self.loader, &mut self.pending);
+                sound.play_backlog_voice(voice, character, |request| {
+                    *pending += 1;
+                    loader.request(request);
+                });
+            }
+            RevRequest::Stop => sound.stop_backlog_voice(),
+        }
     }
 
     /// Carries out what the extras' music player asked.

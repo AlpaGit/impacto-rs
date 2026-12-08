@@ -42,15 +42,19 @@ enum Wait {
     Music {
         looped: bool,
     },
+    /// A voice the backlog replays.
+    Rev,
 }
 
 impl Wait {
-    /// Index in [`Sound::waiting`]: the music, three effects, three voices.
+    /// Index in [`Sound::waiting`]: the music, three effects, three voices, the backlog's
+    /// voice.
     fn slot(self) -> usize {
         match self {
             Self::Bgm { .. } | Self::Music { .. } => 0,
             Self::Se { n, .. } => 1 + usize::from(n),
             Self::Voice { n, .. } => 4 + usize::from(n),
+            Self::Rev => 7,
         }
     }
 
@@ -58,7 +62,7 @@ impl Wait {
         match self {
             Self::Bgm { .. } | Self::Music { .. } => Archive::BGM,
             Self::Se { .. } => Archive::SE,
-            Self::Voice { .. } => Archive::VOICE,
+            Self::Voice { .. } | Self::Rev => Archive::VOICE,
         }
     }
 }
@@ -74,7 +78,7 @@ pub struct Sound {
     /// `wavtable.dat`, once loaded: the mouths of the characters speaking.
     table: Option<LipSyncTable>,
     /// The request each slot of [`Wait::slot`] waits for, with its file.
-    waiting: [Option<(Wait, u32)>; 7],
+    waiting: [Option<(Wait, u32)>; 8],
     /// The character speaking on each voice channel, then on the backlog's; [`NO_SPEAKER`]
     /// before any line.
     speakers: [i32; 4],
@@ -88,7 +92,7 @@ impl Sound {
         Self {
             controller,
             table: None,
-            waiting: [None; 7],
+            waiting: [None; 8],
             speakers: [NO_SPEAKER; 4],
         }
     }
@@ -173,7 +177,7 @@ impl Sound {
             }
             VmEvent::SoundPause(paused) => self.controller.pause_sound(paused),
             VmEvent::SoundReset => {
-                self.waiting = [None; 7];
+                self.waiting = [None; 8];
                 self.controller.reset();
             }
             _ => {}
@@ -214,6 +218,7 @@ impl Sound {
                 .controller
                 .play_se(n, file, looped, prepare, fade, load),
             Wait::Voice { n, looped } => self.controller.play_voice(n, file, looped, load),
+            Wait::Rev => self.controller.play_backlog_voice(file, load),
             Wait::Music { looped } => {
                 if let Some(sound) = load() {
                     let channel = self.controller.bgm_channel();
@@ -222,6 +227,26 @@ impl Sound {
             }
         }
         true
+    }
+
+    /// The backlog replays `voice`, spoken by `character`, whose voice volume it takes
+    /// (`Game.exe` 0x465194).
+    pub fn play_backlog_voice(
+        &mut self,
+        voice: u32,
+        character: u32,
+        mut request: impl FnMut(Request),
+    ) {
+        self.speakers[3] = i32::try_from(character).unwrap_or(NO_SPEAKER);
+        self.waiting[Wait::Rev.slot()] = Some((Wait::Rev, voice));
+        request(Request::Bytes(Archive::VOICE, FileId(voice)));
+    }
+
+    /// `MesRev(5)`: the backlog's voice stops (`Game.exe` 0x47CF41 sets its request to
+    /// -1).
+    pub fn stop_backlog_voice(&mut self) {
+        self.waiting[Wait::Rev.slot()] = None;
+        self.controller.stop(Channel::Rev, Fade::Default);
     }
 
     /// The extras' music player plays track `id` of `bgm.mpk`, `looped` or once

@@ -9,11 +9,8 @@
 //! `SetMesModeFormat` sets (`Game.exe` 0x467190); the line-break lists are `SetNGmoji`'s
 //! (0x468130).
 
-// TEMP: lay the backlog's lines out with this (waits for: the VM to report the backlog's
-// lines).
-#![cfg_attr(not(test), allow(dead_code))]
-
 use impacto_vm::expr;
+use sg0_menus::backlog::BacklogGlyph;
 use sg0_menus::text::{Font, glyph_width_in};
 
 /// Entries the game's row holds; past them `Game.exe` stops with a range check. Here the
@@ -27,6 +24,11 @@ const FULL_WIDTH: u16 = 0x15F;
 const LAST_FULL_WIDTH: u16 = 0x1EBF;
 /// The colour names take while read (`Game.exe` 0x46752D).
 const NAME_COLOR: u8 = 0x3E;
+/// The marks around a choice in the backlog, and its colour (`Game.exe` 0x467488, 0x46753C,
+/// 0x468625).
+const CHOICE_OPEN: u16 = 0xE0;
+const CHOICE_CLOSE: u16 = 0xE1;
+const CHOICE_COLOR: u8 = 0x1D;
 /// The colour the backlog gives names (0x468268).
 const BACKLOG_NAME_COLOR: u8 = 0x3D;
 /// What codes 0x13 and 0x14 spell a number with: a character's place in the string is its
@@ -79,6 +81,9 @@ pub enum Pass {
     Message,
     /// The backlog (1): colours and sizes stay the line's.
     Backlog,
+    /// A choice picked, for the backlog (3): centred between the choice marks 0xE0 and
+    /// 0xE1, its colours kept.
+    Choice,
 }
 
 /// One entry of the row: a glyph or a control code.
@@ -100,6 +105,23 @@ pub struct Entry {
 }
 
 impl Entry {
+    /// The entry as the backlog and TIPS draw it. The game copies its numbers into bytes
+    /// and halves (0x465F00, 0x468230): they are truncated the same way. A control code is
+    /// a marker; names start at 1 and end at 2.
+    pub fn screen_glyph(&self) -> BacklogGlyph {
+        if !self.is_glyph() {
+            return BacklogGlyph::Marker(self.code & !CONTROL);
+        }
+        BacklogGlyph::Glyph {
+            code: self.code,
+            x: self.x as i16,
+            y: self.y as i16,
+            src: [self.width as u8, 32],
+            size: [self.advance as u8, self.height as u8],
+            color: self.color,
+        }
+    }
+
     fn control(&self) -> Option<u8> {
         (self.code & CONTROL != 0).then_some(self.code as u8)
     }
@@ -174,6 +196,22 @@ impl Layout {
         self.color_names(BACKLOG_NAME_COLOR);
     }
 
+    /// `Game.exe` 0x468620's layout of a choice picked, for the backlog in its `format` (9).
+    pub fn backlog_choice(
+        &mut self,
+        text: &[u8],
+        format: &Format,
+        ng: (&[u16], &[u16]),
+        vars: &mut impl TextVars,
+    ) {
+        self.read(text, Pass::Choice, format, CHOICE_COLOR, vars);
+        self.classify(format.name_mode() != 1, ng);
+        self.wrap(format.word(10));
+        // Placed as if it had no ruby (0x468651).
+        self.has_ruby = false;
+        self.place_lines(format);
+    }
+
     /// `Game.exe` 0x4673E0: `text` into the row, in `color`.
     fn read(
         &mut self,
@@ -185,9 +223,19 @@ impl Layout {
     ) {
         self.entries.clear();
         self.has_ruby = false;
-        self.centered = false;
+        // Only choices start centred (0x46745E).
+        self.centered = pass == Pass::Choice;
         let base = format.size();
         let mut size = base * 1000;
+        if pass == Pass::Choice {
+            self.push_glyph(
+                CHOICE_OPEN,
+                glyph_width_in(Font::Main, CHOICE_OPEN),
+                size,
+                color,
+                0,
+            );
+        }
         let line_color = color;
         let mut color = color;
         let mut font = 0u8;
@@ -271,7 +319,7 @@ impl Layout {
                 }
                 0x0C => {
                     let Some(n) = word(at + 1) else { break };
-                    if pass == Pass::Message {
+                    if pass != Pass::Backlog {
                         size = n * base;
                     }
                     at += 3;
@@ -336,6 +384,10 @@ impl Layout {
                 // `Game.exe` loops for ever on any other code; it is skipped here.
                 _ => at += 1,
             }
+        }
+        if pass == Pass::Choice && self.entries.len() < MAX_ENTRIES {
+            let width = glyph_width_in(Font::Main, CHOICE_CLOSE);
+            self.push_glyph(CHOICE_CLOSE, width, size, color, 0);
         }
         self.len = self.entries.len();
         self.entries.push(Entry {
@@ -1244,5 +1296,17 @@ mod tests {
         assert!(text.glyphs.iter().all(|g| g.is_glyph()));
         text.clear();
         assert_eq!(layout.tip_body(&body, &TIPS, ng, &mut Vars, &mut text), 76);
+    }
+
+    #[test]
+    fn a_choice_is_centred_between_its_marks() {
+        let mut layout = Layout::default();
+        layout.backlog_choice(&sc3(&[b"Yes"]), &BACKLOG, (&[], &[]), &mut Vars);
+        let all = glyphs(&layout);
+        let codes: Vec<u16> = all.iter().map(|g| g.code).collect();
+        assert_eq!(codes, [0xE0, glyph('Y'), glyph('e'), glyph('s'), 0xE1]);
+        assert!(all.iter().all(|g| g.color == 0x1D));
+        let width: u32 = all.iter().map(|g| g.advance).sum();
+        assert_eq!(all[0].x, ((924 - width) / 2) as i32);
     }
 }

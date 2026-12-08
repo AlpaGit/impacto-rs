@@ -9,7 +9,7 @@ use std::cell::RefCell;
 
 use impacto_vm::save::{SaveKind as VmKind, SlotStatus as VmStatus};
 use impacto_vm::{Native, NativeCall, NativeHost, Op, Vm};
-use sg0_menus::backlog::BacklogGlyph;
+use sg0_menus::backlog::{Backlog, BacklogGlyph, LineVoice};
 use sg0_menus::clearlist::ClearList;
 use sg0_menus::extras::album::seen_progress;
 use sg0_menus::extras::{ExtrasData, ExtrasMenu, MusicChannel, MusicStatus};
@@ -24,8 +24,9 @@ use sg0_menus::tips::{TipBody, TipsMenu, TipsState, TipsTable, read_progress};
 use sg0_menus::title::TitleMenu;
 use sg0_menus::{DrawList, GameRand, Language, MenuInput, ScriptVars, Surface};
 
+use crate::backlog::{BacklogLines, BacklogQueue};
 use crate::menu::{Backgrounds, background};
-use crate::message_layout::{Entry, Format, Layout, TextVars, TipText};
+use crate::message_layout::{Format, Layout, TextVars, TipText};
 use crate::scene::{Display, HostRequest};
 
 /// The buttons the help's second page names. The app reads no pad yet, so it shows an
@@ -50,6 +51,8 @@ const SYSTEM_MENU_OPEN: i32 = 96;
 /// Commands of the busiest screen with room to spare; the lists grow if one needs more.
 const LIST_CAPACITY: usize = 512;
 const SYSMES_CAPACITY: usize = 128;
+/// Where `MesRev(3)` puts the selected line's jump target (`Game.exe` 0x47CF2B); our name.
+const SW_BACKLOG_JUMP: usize = 3725;
 /// TIPS rows a draw marks seen, with room to spare.
 const TIP_SETS_CAPACITY: usize = 32;
 /// Writes of one step, with room to spare.
@@ -64,6 +67,10 @@ pub struct Screens {
     clear_list: ClearList,
     help: HelpMenu,
     extras: ExtrasMenu,
+    backlog: Backlog,
+    backlog_lines: BacklogLines,
+    /// What the backlog asked of its voice channel during the frame.
+    rev: Option<RevRequest>,
     tips: TipsMenu,
     /// `Tips(0)`'s table, read when the screen opens.
     tips_table: Option<TipsTable>,
@@ -112,6 +119,9 @@ impl Default for Screens {
             clear_list: ClearList::new(Language::English),
             help: HelpMenu::default(),
             extras: ExtrasMenu::default(),
+            backlog: Backlog::default(),
+            backlog_lines: BacklogLines::default(),
+            rev: None,
             tips: TipsMenu::new(Language::English),
             tips_table: None,
             tip_layout: Layout::default(),
@@ -148,6 +158,16 @@ impl Screens {
     pub fn set_world(&mut self, backgrounds: Backgrounds, music: MusicStatus) {
         self.backgrounds = backgrounds;
         self.music_status = music;
+    }
+
+    /// Lays out the lines that entered the backlog during the frame.
+    pub fn take_backlog(&mut self, vm: &Vm, queue: &mut BacklogQueue) {
+        self.backlog_lines.take(vm, queue);
+    }
+
+    /// What the backlog asked of its voice channel since the last call.
+    pub fn take_rev(&mut self) -> Option<RevRequest> {
+        self.rev.take()
     }
 
     /// What the extras' music player asked of the music channel since the last call.
@@ -209,6 +229,9 @@ impl Screens {
         match read_word(vm, SW_SCREEN) {
             0 | 3 | 4 => self.save.draw(&vars, &saves, &Texts(vm), &mut self.menus),
             5 => self.options.draw(&vars, &self.config, &mut self.menus),
+            1 => self
+                .backlog
+                .draw(&vars, &self.backlog_lines, &mut self.menus),
             2 => {
                 if let Some(table) = &self.tips_table {
                     let mut state = Tips {
@@ -236,7 +259,6 @@ impl Screens {
             }
             // The extras' own screens 9 and 10 (`MovieMode`, `SoundMenu`) are never opened:
             // `_Startup_win.scx` jumps over them to `Album`.
-            // TEMP: the backlog (1) (waits for: the VM to report the backlog's lines)
             _ => {}
         }
     }
@@ -270,7 +292,8 @@ impl Screens {
 
 impl NativeHost for Screens {
     fn handles(&self, op: Op, _kind: u8) -> bool {
-        // TEMP: the other screens (waits for: each one wired in, in turn)
+        // `SoundMenu` and `MovieMode` never run (see `draw_menus`).
+        // TEMP: the phone's screens, `Phone(2)` and `Phone(4)` (waits for: the phone wired in)
         matches!(
             op,
             Op::TitleMenuNew
@@ -282,6 +305,7 @@ impl NativeHost for Screens {
                 | Op::Help
                 | Op::Album
                 | Op::Tips
+                | Op::MesRev
         )
     }
 
@@ -300,6 +324,9 @@ impl NativeHost for Screens {
             display,
             help,
             extras,
+            backlog,
+            backlog_lines,
+            rev,
             tips,
             tips_table,
             tip_layout,
@@ -441,6 +468,29 @@ impl NativeHost for Screens {
                 }
                 Native::Done
             }
+            // `Game.exe` 0x47CED0.
+            (Op::MesRev, 0 | 10) => {
+                backlog.open(backlog_lines);
+                Native::Done
+            }
+            (Op::MesRev, 1) => {
+                let config = Config::from_bytes(vm.config());
+                let hits = menus.hits();
+                if let Some(voice) = backlog.update(&vars, &config, input, hits, backlog_lines) {
+                    *rev = Some(RevRequest::Play(voice));
+                }
+                Native::Done
+            }
+            (Op::MesRev, 3) => {
+                let target = backlog.jump_target(backlog_lines);
+                // INVARIANT: a line number or 0xFFFF.
+                vars.set_work(SW_BACKLOG_JUMP, target as i32);
+                Native::Done
+            }
+            (Op::MesRev, 5) => {
+                *rev = Some(RevRequest::Stop);
+                Native::Done
+            }
             // `Game.exe` 0x486540; the VM keeps the table of `Tips(0)`. The achievements
             // the TIPS unlock are Steam's, which this port has not.
             (Op::Tips, 1 | 2 | 4) => {
@@ -468,7 +518,10 @@ impl NativeHost for Screens {
                 Native::Done
             }
             // `Game.exe` 0x482DA0, 0x457B40, 0x485F10, 0x4858C0, 0x485B80, 0x485A40,
-            // 0x485B00 and 0x486540 do nothing for the other types.
+            // 0x485B00 and 0x486540 do nothing for the other types. `MesRev(2)` clears a
+            // page of the message window (0x468E80) from an argument the call never sets;
+            // `MesRev(4)` jumps to the line's target, which on PC is always none, so the
+            // script never runs it.
             _ => Native::Done,
         };
         if call.op == Op::Option {
@@ -706,6 +759,15 @@ impl ExtrasData for SharedUnlocks<'_, '_> {
     }
 }
 
+/// What the backlog asks of its voice channel ([`sg0_audio::Channel::Rev`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RevRequest {
+    /// Play a line's voice again (`MesRev(1)`).
+    Play(LineVoice),
+    /// Stop it (`MesRev(5)`).
+    Stop,
+}
+
 /// What the extras' music player asked of the music channel during a frame. The game
 /// writes the channel's fields at once, so the last request of the frame wins.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -814,20 +876,7 @@ impl TipBody for Bodies<'_> {
     }
 
     fn glyph(&self, i: usize) -> BacklogGlyph {
-        glyph_of(&self.text.glyphs[i])
-    }
-}
-
-/// A laid out glyph as the screens draw it. The game copies its numbers into bytes and
-/// halves (0x465F00, 0x468230): they are truncated the same way.
-fn glyph_of(entry: &Entry) -> BacklogGlyph {
-    BacklogGlyph::Glyph {
-        code: entry.code,
-        x: entry.x as i16,
-        y: entry.y as i16,
-        src: [entry.width as u8, 32],
-        size: [entry.advance as u8, entry.height as u8],
-        color: entry.color,
+        self.text.glyphs[i].screen_glyph()
     }
 }
 

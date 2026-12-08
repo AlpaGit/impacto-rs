@@ -7,6 +7,7 @@
 
 mod app;
 pub mod assets;
+mod backlog;
 mod chara;
 mod controls;
 mod dialogue;
