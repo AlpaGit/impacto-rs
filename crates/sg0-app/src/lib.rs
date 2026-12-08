@@ -11,6 +11,7 @@ mod backlog;
 mod chara;
 mod controls;
 mod dialogue;
+mod extra_voices;
 mod font;
 mod hud;
 mod layout;

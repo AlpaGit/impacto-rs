@@ -12,6 +12,7 @@ use std::ops::Range;
 use impacto_vm::{Vm, VmEvent};
 use sg0_menus::backlog::{BacklogData, BacklogGlyph, LineVoice, MAX_ENTRIES};
 
+use crate::extra_voices::ExtraVoices;
 use crate::message_layout::{Format, Layout, TextVars};
 
 /// Glyphs the lines share (`Game.exe` 0x468230).
@@ -49,21 +50,30 @@ pub struct BacklogQueue {
 }
 
 impl BacklogQueue {
-    /// Keeps a line or a choice the VM adds to the backlog.
-    pub fn push(&mut self, event: &VmEvent<'_>) {
+    /// Keeps a line or a choice the VM adds to the backlog, attaching an extra voice when
+    /// the line had no original voice and `extra_voices` maps `(script, line)`.
+    pub fn push(&mut self, event: &VmEvent<'_>, extra_voices: &ExtraVoices) {
         let (text, kind) = match event {
             VmEvent::Backlog {
+                script,
+                line,
                 text,
                 voice,
                 character,
             } => {
                 // No voice: -1 in the game; a speaker is 0 to 31.
                 let voice = match (
-                    u32::try_from(voice.unwrap_or(-1)),
+                    voice.and_then(|v| u32::try_from(v).ok()),
                     u32::try_from(*character),
                 ) {
-                    (Ok(voice), Ok(character)) => Some(LineVoice { voice, character }),
-                    _ => None,
+                    (Some(voice), Ok(character)) => Some(LineVoice {
+                        voice,
+                        character: Some(character),
+                    }),
+                    _ => extra_voices.lookup(script.0, *line).map(|extra| LineVoice {
+                        voice: extra.file_id.0,
+                        character: u32::try_from(extra.speaker).ok(),
+                    }),
                 };
                 (text, Kind::Line(voice))
             }
@@ -284,7 +294,7 @@ mod tests {
         for n in 0..=400u32 {
             let voice = LineVoice {
                 voice: n,
-                character: 1,
+                character: Some(1),
             };
             add(&mut lines, &line(0x10 + (n % 2) as u8, 3), Some(voice));
         }
@@ -306,5 +316,70 @@ mod tests {
         assert_eq!(lines.len(), 25);
         assert_eq!(code(&lines, 0), 0x11);
         assert_eq!(code(&lines, 24), 0x10 + 25);
+    }
+
+    #[test]
+    fn queue_attaches_extra_voices_only_to_unvoiced_backlog_lines() {
+        let extra = ExtraVoices::parse(
+            "sg0-extra-voices 1\n16\t5\t20001\t-1\n16\t6\t20002\t3\n16\t7\t20003\t2\n",
+        )
+        .unwrap();
+        let text = [0x80, 0x10, 0xFF];
+        let mut queue = BacklogQueue::default();
+        // Unvoiced narration line -> narrator extra voice (character: None).
+        queue.push(
+            &VmEvent::Backlog {
+                script: impacto_vm::ScriptId(16),
+                line: 5,
+                text: impacto_vm::Text::new(&text),
+                voice: None,
+                character: 0,
+            },
+            &extra,
+        );
+        // Unvoiced named dialogue -> character extra voice (character: Some(3)).
+        queue.push(
+            &VmEvent::Backlog {
+                script: impacto_vm::ScriptId(16),
+                line: 6,
+                text: impacto_vm::Text::new(&text),
+                voice: None,
+                character: 0,
+            },
+            &extra,
+        );
+        // Originally voiced line -> keeps original voice 42 and character 1.
+        queue.push(
+            &VmEvent::Backlog {
+                script: impacto_vm::ScriptId(16),
+                line: 7,
+                text: impacto_vm::Text::new(&text),
+                voice: Some(42),
+                character: 1,
+            },
+            &extra,
+        );
+        assert_eq!(queue.entries.len(), 3);
+        assert!(matches!(
+            queue.entries[0].1,
+            Kind::Line(Some(LineVoice {
+                voice: 20_001,
+                character: None,
+            }))
+        ));
+        assert!(matches!(
+            queue.entries[1].1,
+            Kind::Line(Some(LineVoice {
+                voice: 20_002,
+                character: Some(3),
+            }))
+        ));
+        assert!(matches!(
+            queue.entries[2].1,
+            Kind::Line(Some(LineVoice {
+                voice: 42,
+                character: Some(1),
+            }))
+        ));
     }
 }

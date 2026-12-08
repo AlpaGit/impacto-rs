@@ -14,6 +14,7 @@ use sg0_audio::{Channel, ConfigVolumes, Controller, Fade, Levels, LipSyncTable, 
 use sg0_menus::extras::MusicStatus;
 
 use crate::assets::{Archive, FileId, Request};
+use crate::extra_voices::ExtraVoices;
 
 /// `SW_BGMVOL`, the sound effect channels' `SW_SEVOL`, the voice channels' volumes
 /// (`sg0_audio::ScriptVolumes`).
@@ -89,6 +90,9 @@ pub struct Sound {
 
 /// A voice channel nobody spoke on (`Game.exe` 0x487A50 leaves it silent).
 const NO_SPEAKER: i32 = 0x20;
+/// Narration / inner-thought extra voice: ignores per-character mute switches and follows the
+/// master `voice_volume` at full character weight (128).
+const NARRATOR_SPEAKER: i32 = -1;
 
 impl Sound {
     pub fn new(controller: Controller) -> Self {
@@ -100,8 +104,14 @@ impl Sound {
         }
     }
 
-    /// Reacts to a sound event of the VM; `request` asks for a file.
-    pub fn handle(&mut self, event: &VmEvent<'_>, mut request: impl FnMut(Request)) {
+    /// Reacts to a sound event of the VM; `request` asks for a file. When a dialogue line has
+    /// no original voice (`line.voice.is_none()`), consults `extra_voices` for `(script, line)`.
+    pub fn handle(
+        &mut self,
+        event: &VmEvent<'_>,
+        extra_voices: &ExtraVoices,
+        mut request: impl FnMut(Request),
+    ) {
         let mut want = |sound: &mut Self, wait: Wait, file: i32| {
             let Ok(file) = u32::try_from(file) else {
                 return;
@@ -168,14 +178,26 @@ impl Sound {
                 self.controller.stop_voice(channel, frames(fade));
             }
             // The voice of a line plays on the voice channel of its page.
-            VmEvent::Line(line) => {
-                if let (Some(file), true) = (line.voice, line.page < 3) {
+            VmEvent::Line(line) if line.page < 3 => {
+                if let Some(file) = line.voice {
                     self.speakers[usize::from(line.page)] = line.character;
                     let wait = Wait::Voice {
                         n: line.page,
                         looped: false,
                     };
                     want(self, wait, file);
+                } else if let Some(extra) = extra_voices.lookup(line.script.0, line.line) {
+                    self.speakers[usize::from(line.page)] = if extra.speaker < 0 {
+                        NARRATOR_SPEAKER
+                    } else {
+                        extra.speaker
+                    };
+                    let wait = Wait::Voice {
+                        n: line.page,
+                        looped: false,
+                    };
+                    self.waiting[wait.slot()] = Some((wait, extra.file_id.0));
+                    request(Request::Bytes(Archive::VOICE, extra.file_id));
                 }
             }
             VmEvent::SoundPause(paused) => self.controller.pause_sound(paused),
@@ -260,15 +282,18 @@ impl Sound {
         true
     }
 
-    /// The backlog replays `voice`, spoken by `character`, whose voice volume it takes
-    /// (`Game.exe` 0x465194).
+    /// The backlog replays `voice`, spoken by `character` (`None` for narration extra voices),
+    /// whose voice volume it takes (`Game.exe` 0x465194).
     pub fn play_backlog_voice(
         &mut self,
         voice: u32,
-        character: u32,
+        character: Option<u32>,
         mut request: impl FnMut(Request),
     ) {
-        self.speakers[3] = i32::try_from(character).unwrap_or(NO_SPEAKER);
+        self.speakers[3] = match character {
+            Some(c) => i32::try_from(c).unwrap_or(NO_SPEAKER),
+            None => NARRATOR_SPEAKER,
+        };
         self.waiting[Wait::Rev.slot()] = Some((Wait::Rev, voice));
         request(Request::Bytes(Archive::VOICE, FileId(voice)));
     }
@@ -404,25 +429,8 @@ impl Sound {
         let [v, o] = [config::VOLUMES, config::OPTIONS];
         let state = vm.global(vars::SW_GAMESTATE).unwrap_or(0);
         // A speaker's own volume, through the scripts' map of characters to settings
-        // ($W[2068 + character]), 0 while their voice is off in the game.
-        let speaker = |character: i32| {
-            if character == NO_SPEAKER {
-                return 0;
-            }
-            let entry = vm.global(vars::SW_VOICEMAP + character.clamp(0, 31) as usize);
-            let Some(entry) = entry
-                .and_then(|e| usize::try_from(e).ok())
-                .filter(|&e| e < 33)
-            else {
-                return 0;
-            };
-            let on = bytes[config::VOICE_ON + entry] != 0;
-            if state != 0 && !on {
-                0
-            } else {
-                bytes[config::VOICE_VOLUME + entry]
-            }
-        };
+        // ($W[2068 + character]), 0 while their voice is off in the game. Narration extra
+        // voices (`NARRATOR_SPEAKER`) ignore per-character switches and use full weight (128).
         let levels = Levels {
             config: ConfigVolumes {
                 voice: bytes[v + 1],
@@ -435,7 +443,7 @@ impl Sound {
                 se: std::array::from_fn(|n| volume(SW_SEVOL + n)),
                 voice: std::array::from_fn(|n| volume(SW_VOICEVOL + n)),
             },
-            character: self.speakers.map(speaker),
+            character: self.speakers.map(|c| speaker_volume(vm, c)),
             in_game: state != 0,
         };
         self.controller.set_levels(levels);
@@ -452,6 +460,32 @@ impl Sound {
     }
 }
 
+/// Computes the per-speaker weight (0..=128) for `character` against the VM's live config.
+/// `NARRATOR_SPEAKER` (`-1`) always returns 128 so narration obeys master `voice_volume` alone.
+fn speaker_volume(vm: &Vm, character: i32) -> u8 {
+    if character == NARRATOR_SPEAKER {
+        return 128;
+    }
+    if character == NO_SPEAKER {
+        return 0;
+    }
+    let bytes = &vm.config().0;
+    let state = vm.global(vars::SW_GAMESTATE).unwrap_or(0);
+    let entry = vm.global(vars::SW_VOICEMAP + character.clamp(0, 31) as usize);
+    let Some(entry) = entry
+        .and_then(|e| usize::try_from(e).ok())
+        .filter(|&e| e < 33)
+    else {
+        return 0;
+    };
+    let on = bytes[config::VOICE_ON + entry] != 0;
+    if state != 0 && !on {
+        0
+    } else {
+        bytes[config::VOICE_VOLUME + entry]
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use impacto_vm::{Line, ScriptId, Text};
@@ -462,9 +496,10 @@ mod tests {
     fn requests(events: &[VmEvent<'_>]) -> Vec<Request> {
         let (controller, _mixer, _decoders) = sg0_audio::engine(48_000);
         let mut sound = Sound::new(controller);
+        let extra = ExtraVoices::default();
         let mut out = Vec::new();
         for event in events {
-            sound.handle(event, |r| out.push(r));
+            sound.handle(event, &extra, |r| out.push(r));
         }
         out
     }
@@ -542,6 +577,7 @@ mod tests {
     fn stop_voices_clears_voice_and_backlog_waits_without_touching_bgm_or_se() {
         let (controller, _mixer, _decoders) = sg0_audio::engine(48_000);
         let mut sound = Sound::new(controller);
+        let extra = ExtraVoices::default();
         let mut asked = Vec::new();
         sound.handle(
             &VmEvent::Bgm {
@@ -549,6 +585,7 @@ mod tests {
                 mode: 1,
                 fade: 0,
             },
+            &extra,
             |r| asked.push(r),
         );
         sound.handle(
@@ -559,6 +596,7 @@ mod tests {
                 prepare: false,
                 fade: 0,
             },
+            &extra,
             |r| asked.push(r),
         );
         sound.handle(
@@ -567,9 +605,10 @@ mod tests {
                 file: 100,
                 looped: false,
             },
+            &extra,
             |r| asked.push(r),
         );
-        sound.play_backlog_voice(101, 0, |r| asked.push(r));
+        sound.play_backlog_voice(101, Some(0), |r| asked.push(r));
         assert_eq!(sound.voices(), 1);
         assert!(sound.music_status().busy);
 
@@ -581,5 +620,95 @@ mod tests {
         );
         assert!(sound.music_status().busy, "BGM stays untouched");
         assert!(sound.waiting[1].is_some(), "SE stays untouched");
+    }
+
+    #[test]
+    fn extra_voices_trigger_only_on_unvoiced_lines_and_narrator_ignores_character_mute() {
+        let extra = ExtraVoices::parse(
+            "sg0-extra-voices 1\n16\t5\t20001\t-1\n16\t6\t20002\t4\n16\t9\t20003\t2\n",
+        )
+        .unwrap();
+        let (controller, _mixer, _decoders) = sg0_audio::engine(48_000);
+        let mut sound = Sound::new(controller);
+        let text = [0xFF];
+        let mut asked = Vec::new();
+
+        // Line 9 already has an original voice (5): extra voice 20003 must NOT replace it.
+        let voiced_line = Line {
+            page: 0,
+            script: ScriptId(16),
+            line: 9,
+            read: false,
+            character: 0,
+            voice: Some(5),
+            animation: None,
+            text: Text::new(&text),
+        };
+        sound.handle(&VmEvent::Line(voiced_line), &extra, |r| asked.push(r));
+        assert_eq!(asked, [Request::Bytes(Archive::VOICE, FileId(5))]);
+        assert_eq!(sound.speakers[0], 0);
+
+        // Line 5 has no original voice and maps to narrator (-1): plays 20001 with NARRATOR_SPEAKER.
+        asked.clear();
+        let narrator_line = Line {
+            page: 0,
+            script: ScriptId(16),
+            line: 5,
+            read: false,
+            character: 0,
+            voice: None,
+            animation: None,
+            text: Text::new(&text),
+        };
+        sound.handle(&VmEvent::Line(narrator_line), &extra, |r| asked.push(r));
+        assert_eq!(asked, [Request::Bytes(Archive::VOICE, FileId(20_001))]);
+        assert_eq!(sound.speakers[0], NARRATOR_SPEAKER);
+        assert_eq!(sound.voices(), 1);
+
+        // Narrator extra voice stays audible even when all character voice_on flags are 0.
+        struct DummyScripts;
+        impl impacto_vm::ScriptSource for DummyScripts {
+            type Error = std::io::Error;
+            fn read(&mut self, _id: ScriptId, buf: &mut Vec<u8>) -> Result<(), Self::Error> {
+                let mut sc3 = Vec::new();
+                sc3.extend_from_slice(b"SC3\0");
+                for _ in 0..5 {
+                    sc3.extend_from_slice(&24u32.to_le_bytes());
+                }
+                sc3.push(0x00);
+                buf.extend_from_slice(&sc3);
+                Ok(())
+            }
+        }
+        let mut vm = Vm::new(&mut DummyScripts, ScriptId(0), 0).unwrap();
+        vm.put_global(vars::SW_GAMESTATE, 1);
+        let mut cfg = *vm.config();
+        for i in 0..33 {
+            cfg.0[config::VOICE_ON + i] = 0;
+        }
+        vm.set_config(cfg);
+        assert_eq!(speaker_volume(&vm, NARRATOR_SPEAKER), 128);
+        assert_eq!(speaker_volume(&vm, 0), 0);
+        sound.follow(&vm);
+
+        // Line 6 maps to named speaker slot 4.
+        asked.clear();
+        let named_unvoiced = Line {
+            page: 1,
+            script: ScriptId(16),
+            line: 6,
+            read: false,
+            character: 0,
+            voice: None,
+            animation: None,
+            text: Text::new(&text),
+        };
+        sound.handle(&VmEvent::Line(named_unvoiced), &extra, |r| asked.push(r));
+        assert_eq!(asked, [Request::Bytes(Archive::VOICE, FileId(20_002))]);
+        assert_eq!(sound.speakers[1], 4);
+
+        // Switching voice tracks cuts all pending extra voices cleanly.
+        sound.stop_voices();
+        assert_eq!(sound.voices(), 0);
     }
 }

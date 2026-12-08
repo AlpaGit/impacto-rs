@@ -320,9 +320,12 @@ pub enum VmEvent<'a> {
         tip: u16,
     },
     /// A line enters the backlog (`Game.exe` 0x468230): once its page is committed, or
-    /// from `SetRevMes` ([`crate::backlog`]). `voice` is the line's voice operand,
-    /// `character` its speaker for the voice (capped at 31; 0 without a voice).
+    /// from `SetRevMes` ([`crate::backlog`]). `script` and `line` identify the string in
+    /// `script.mpk`; `voice` is the line's voice operand, `character` its speaker for the
+    /// voice (capped at 31; 0 without a voice).
     Backlog {
+        script: ScriptId,
+        line: u16,
         text: Text<'a>,
         voice: Option<i32>,
         character: i32,

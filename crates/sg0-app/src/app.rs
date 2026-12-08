@@ -12,6 +12,7 @@ use crate::assets::{
 };
 use crate::chara::Sprite;
 use crate::controls::{Action, Button, Controls, TouchPhase};
+use crate::extra_voices::{EXTRA_VOICES_FILE_ID, ExtraVoices};
 use crate::font::{self, Font, Sheet};
 use crate::layout;
 use crate::menu;
@@ -132,6 +133,10 @@ pub struct App<L> {
     voice_language_index: usize,
     /// Pending `HostRequest::VoiceLanguage` to persist on the host.
     voice_language_request: Option<String>,
+    /// In-flight `Request::Index(Archive::VOICE)` requests (guards against rapid switches).
+    voice_index_pending: u32,
+    /// In-flight `Request::Bytes(Archive::VOICE, EXTRA_VOICES_FILE_ID)` requests.
+    extra_voices_pending: u32,
     /// Active while hot-reloading scripts and font sheets after a language switch in Options.
     lang_reload: Option<LangReload>,
     /// Current touch started while a dialogue line was still revealing glyphs.
@@ -203,6 +208,8 @@ impl<L: Loader> App<L> {
             voice_languages: Vec::new(),
             voice_language_index: 0,
             voice_language_request: None,
+            voice_index_pending: 0,
+            extra_voices_pending: 0,
             lang_reload: None,
             touch_started_revealing: false,
             touch_reveal_only: false,
@@ -340,9 +347,13 @@ impl<L: Loader> App<L> {
                     let code = self.voice_languages[new_index].code.clone();
                     tracing::info!(%code, "switching voice language");
                     self.voice_language_request = Some(code.clone());
+                    scene.extra_voices.clear();
                     scene.loader.set_voice_language(Some(code));
                     if let Some(sound) = &mut scene.sound {
                         sound.stop_voices();
+                        self.voice_index_pending += 1;
+                        scene.loader.request(Request::Index(Archive::VOICE));
+                        scene.pending += 1;
                     }
                 }
                 if let Some(new_index) = screens.take_language_change()
@@ -814,6 +825,44 @@ impl<L: Loader> App<L> {
                             },
                         }
                     }
+                    (Request::Index(Archive::VOICE), Asset::Index(entries)) => {
+                        self.voice_index_pending = self.voice_index_pending.saturating_sub(1);
+                        // Ignore stale responses if the user already switched voice tracks again.
+                        if self.voice_index_pending == 0 {
+                            if entries
+                                .binary_search_by_key(&EXTRA_VOICES_FILE_ID, |e| e.id)
+                                .is_ok()
+                            {
+                                self.extra_voices_pending += 1;
+                                scene
+                                    .loader
+                                    .request(Request::Bytes(Archive::VOICE, EXTRA_VOICES_FILE_ID));
+                                scene.pending += 1;
+                            } else {
+                                scene.extra_voices.clear();
+                            }
+                        }
+                    }
+                    (Request::Bytes(Archive::VOICE, id), Asset::Bytes(bytes))
+                        if id == EXTRA_VOICES_FILE_ID =>
+                    {
+                        self.extra_voices_pending = self.extra_voices_pending.saturating_sub(1);
+                        if self.voice_index_pending == 0 && self.extra_voices_pending == 0 {
+                            match std::str::from_utf8(&bytes)
+                                .map_err(anyhow::Error::from)
+                                .and_then(ExtraVoices::parse)
+                            {
+                                Ok(table) => {
+                                    tracing::info!(count = table.len(), "loaded extra voices");
+                                    scene.extra_voices = table;
+                                }
+                                Err(error) => {
+                                    tracing::warn!(%error, "ignoring invalid _extra_voices.tsv");
+                                    scene.extra_voices.clear();
+                                }
+                            }
+                        }
+                    }
                     (Request::Bytes(Archive::SYSTEM, _), Asset::Bytes(bytes)) => {
                         if let Some(sound) = &mut scene.sound {
                             sound.set_table(bytes);
@@ -882,6 +931,18 @@ impl<L: Loader> App<L> {
                     return;
                 }
                 match request {
+                    Request::Index(Archive::VOICE) => {
+                        self.voice_index_pending = self.voice_index_pending.saturating_sub(1);
+                        if self.voice_index_pending == 0 {
+                            scene.extra_voices.clear();
+                        }
+                    }
+                    Request::Bytes(Archive::VOICE, id) if id == EXTRA_VOICES_FILE_ID => {
+                        self.extra_voices_pending = self.extra_voices_pending.saturating_sub(1);
+                        if self.voice_index_pending == 0 && self.extra_voices_pending == 0 {
+                            scene.extra_voices.clear();
+                        }
+                    }
                     Request::Png(Archive::MASK, id) => {
                         scene.mask(id.0 as usize, None);
                     }
@@ -1017,6 +1078,11 @@ impl<L: Loader> App<L> {
                         scene.movies.player = self.movie_player;
                         if let (Some(_), Some(id)) = (&scene.sound, startup.wavtable) {
                             scene.loader.request(Request::Bytes(Archive::SYSTEM, id));
+                            scene.pending += 1;
+                        }
+                        if scene.sound.is_some() {
+                            self.voice_index_pending += 1;
+                            scene.loader.request(Request::Index(Archive::VOICE));
                             scene.pending += 1;
                         }
                         let mut screens = Screens::default();

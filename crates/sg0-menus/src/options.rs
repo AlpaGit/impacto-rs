@@ -1263,6 +1263,20 @@ impl OptionsMenu {
         );
         // INVARIANT: row_index is 5 or 6.
         let layer = (10 + row_index) as u8;
+        let total_w: f32 = selector
+            .choices
+            .iter()
+            .map(|name| glyphs_width(name) as f32 * 1.5)
+            .sum();
+        let gaps = selector.choices.len().saturating_sub(1) as f32;
+        let min_left = label_end as f32 * 1.5 + 36.0;
+        let available = (LANGUAGE_RIGHT - min_left).max(0.0);
+        let gap = if gaps > 0.0 {
+            ((available - total_w) / gaps).clamp(24.0, LANGUAGE_GAP)
+        } else {
+            LANGUAGE_GAP
+        };
+        let hit_pad = (gap / 2.0 - 4.0).clamp(4.0, 12.0);
         let mut right = LANGUAGE_RIGHT;
         for (k, name) in selector.choices.iter().enumerate().rev() {
             let w = glyphs_width(name) as f32 * 1.5;
@@ -1282,12 +1296,12 @@ impl OptionsMenu {
             }
             text::draw_glyphs(out, name, at(left), LANGUAGE_SIZE, 0xFF_FFFF, alpha);
             // INVARIANT: a handful of languages.
-            let hit = Rect::new(left - 12.0, y + 6.0, w + 24.0, 60.0);
+            let hit = Rect::new(left - hit_pad, y + 6.0, w + 2.0 * hit_pad, 60.0);
             out.hit(layer, k as u16, hit);
-            right = left - LANGUAGE_GAP;
+            right = left - gap;
         }
         // The dotted leader up to the names, as the other labels draw it.
-        let names_left = ((right + LANGUAGE_GAP) / 1.5) as i32;
+        let names_left = ((right + gap) / 1.5) as i32;
         let mut dot = label_end + 8;
         while dot + 6 < names_left - 12 {
             let at = [dot, text_y + LANGUAGE_SIZE as i32 - 13];
@@ -1544,6 +1558,57 @@ mod tests {
         tap(&mut menu, &mut vars, &mut config, (16, 0));
         assert_eq!(menu.take_voice_language_change(), Some(0));
         assert_eq!(menu.cursor[0], 6);
+    }
+
+    #[test]
+    fn three_voice_choices_fit_with_clear_margins_and_cycle_cleanly() {
+        let (mut menu, mut vars, mut config) = open();
+        menu.set_languages(&["FRANCAIS", "ENGLISH"], 0);
+        menu.set_voice_languages(&["FR TOUT", "FRANCAIS", "JAPONAIS"], 0);
+
+        let list = drawn(&mut menu, &mut vars, &config);
+        let label_end_x =
+            ROW_X + 14.0 + glyphs_width(&glyphs_of(VOICE_LANGUAGE_LABEL)) as f32 * 1.5;
+        let voice_hits: Vec<Rect> = (0..3u16)
+            .map(|k| {
+                list.hits()
+                    .iter()
+                    .find(|h| h.layer == 16 && h.index == k)
+                    .expect("each of the 3 voice choices registers a hit rect")
+                    .rect
+            })
+            .collect();
+        // First choice starts well after `VOIX / VOICE`, leaving visible dotted-leader space.
+        assert!(
+            voice_hits[0].x > label_end_x + 80.0,
+            "first voice choice ({}) too close to label end ({label_end_x})",
+            voice_hits[0].x
+        );
+        // All 3 choice hit rects are strictly ordered left-to-right with zero overlap.
+        for pair in voice_hits.windows(2) {
+            assert!(
+                pair[0].x + pair[0].w < pair[1].x,
+                "voice choice hit rects overlap: {:?} vs {:?}",
+                pair[0],
+                pair[1]
+            );
+        }
+
+        // Cycle 0 -> 1 -> 2 -> 0 with RIGHT, then 0 -> 2 with LEFT.
+        keys(&mut menu, &mut vars, &mut config, pressed(UP));
+        assert_eq!(menu.cursor[0], 6);
+        keys(&mut menu, &mut vars, &mut config, pressed(RIGHT));
+        assert_eq!(menu.take_voice_language_change(), Some(1));
+        keys(&mut menu, &mut vars, &mut config, pressed(RIGHT));
+        assert_eq!(menu.take_voice_language_change(), Some(2));
+        keys(&mut menu, &mut vars, &mut config, pressed(RIGHT));
+        assert_eq!(menu.take_voice_language_change(), Some(0));
+        keys(&mut menu, &mut vars, &mut config, pressed(LEFT));
+        assert_eq!(menu.take_voice_language_change(), Some(2));
+
+        // Direct tap on the middle choice (`FRANCAIS`, index 1).
+        tap(&mut menu, &mut vars, &mut config, (16, 1));
+        assert_eq!(menu.take_voice_language_change(), Some(1));
     }
 
     #[test]

@@ -14,6 +14,7 @@ use crate::assets::{Archive, FileId, Loader, Request};
 use crate::backlog::BacklogQueue;
 use crate::chara::{self, Character, Params, Sprite};
 use crate::dialogue::{self, Dialogue, TEXT};
+use crate::extra_voices::ExtraVoices;
 use crate::font::{Font, Placed};
 use crate::hud::{self, Hud};
 use crate::layout::{DESIGN_HEIGHT, DESIGN_WIDTH};
@@ -114,6 +115,9 @@ pub struct Scene<L> {
     masks: Vec<Mask>,
     /// `None` without an audio output (offline capture, no device).
     pub sound: Option<Sound>,
+    /// Extra voice table (`_extra_voices.tsv`) for unvoiced dialogues and narration, empty
+    /// when the active voice track has no `FileId(19999)`.
+    pub extra_voices: ExtraVoices,
     /// The texture slots the scripts load pictures into (`LoadPic`), for the menus.
     pub surfaces: Surfaces,
     dialogue: Dialogue,
@@ -159,6 +163,7 @@ impl<L: Loader> Scene<L> {
             characters: Default::default(),
             masks: Vec::new(),
             sound,
+            extra_voices: ExtraVoices::default(),
             surfaces: Surfaces::default(),
             dialogue: Dialogue::default(),
             draws: [DrawItem::default(); MAX_THREADS],
@@ -202,8 +207,9 @@ impl<L: Loader> Scene<L> {
     /// Reacts to an event of the VM.
     pub fn handle(&mut self, event: VmEvent<'_>) {
         if let Some(sound) = &mut self.sound {
-            let (loader, pending) = (&mut self.loader, &mut self.pending);
-            sound.handle(&event, |request| {
+            let (loader, pending, extra_voices) =
+                (&mut self.loader, &mut self.pending, &self.extra_voices);
+            sound.handle(&event, extra_voices, |request| {
                 *pending += 1;
                 loader.request(request);
             });
@@ -211,8 +217,9 @@ impl<L: Loader> Scene<L> {
         match event {
             VmEvent::Line(line) => {
                 let (name, body) = line.text.split_name().unwrap_or((None, line.text));
-                self.dialogue
-                    .line(&self.font, name, body, line.voice.is_some());
+                let voiced = line.voice.is_some()
+                    || self.extra_voices.lookup(line.script.0, line.line).is_some();
+                self.dialogue.line(&self.font, name, body, voiced);
                 tracing::info!(script = line.script.0, line = line.line, "line");
             }
             VmEvent::Choices(choices) => self.offer(choices),
@@ -221,7 +228,9 @@ impl<L: Loader> Scene<L> {
             // The window fades with the open flag the VM sets (see `Dialogue::frame`).
             VmEvent::Storage(request) => self.storage = Some(request),
             VmEvent::Exit => self.request = Some(HostRequest::Exit),
-            VmEvent::Backlog { .. } | VmEvent::BacklogChoice { .. } => self.backlog.push(&event),
+            VmEvent::Backlog { .. } | VmEvent::BacklogChoice { .. } => {
+                self.backlog.push(&event, &self.extra_voices);
+            }
             VmEvent::ScreenChange => self.request = Some(HostRequest::ToggleFullScreen),
             VmEvent::SlotWritten { kind, slot, icon } => {
                 self.written.push((kind, slot));

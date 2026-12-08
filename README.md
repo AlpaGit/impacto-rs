@@ -133,6 +133,8 @@ Headless offline capture (for testing without opening a window):
    # Optional: add multi-language voice tracks (accepts a USRDIR folder or a standalone .mpk file)
    ./x.sh run --release -p sg0-app -- pack --voice-lang jp --label JAPONAIS "<JP-VOICE.mpk>" ./sg0-webpack
    ./x.sh run --release -p sg0-app -- pack --voice-lang fr --label FRANCAIS "<FR-VOICE.mpk>" ./sg0-webpack
+   # Optional: merge extra voices for originally unvoiced dialogues and narration (_extra_voices.tsv + <id>.ogg)
+   ./x.sh run --release -p sg0-app -- pack --voice-lang fr_all --label "FR TOUT" --extra-voices "<EXTRA-DIR>" "<FR-VOICE.mpk>" ./sg0-webpack
    ```
 
    For local PC/Android installs without a web pack, place additional language `.mpk` archives

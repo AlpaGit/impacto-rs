@@ -23,7 +23,7 @@ const USAGE: &str = "usage:
                             [--size <W>x<H>] [--next <N>] [--frames <F>]
                             [--keys [+]<FRAME>:<CODE>,...] [--pointer <X>,<Y>]
                             [--flags <N>,...] [--saves <DIR>] [--wav <out.wav>]]
-  sg0-app pack [--lang <CODE> | --voice-lang <CODE>] [--label <NAME>] <USRDIR|FILE.mpk> <OUT-DIR> [ARCHIVE...]";
+  sg0-app pack [--lang <CODE> | --voice-lang <CODE>] [--label <NAME>] [--extra-voices <DIR>] <USRDIR|FILE.mpk> <OUT-DIR> [ARCHIVE...]";
 
 /// Ten minutes of game time.
 const MAX_CAPTURE_FRAMES: u32 = 60 * 60 * 10;
@@ -74,6 +74,7 @@ pub fn main() -> Result<()> {
         let mut lang_code: Option<String> = None;
         let mut voice_lang_code: Option<String> = None;
         let mut label: Option<String> = None;
+        let mut extra_voices: Option<PathBuf> = None;
         let mut positional = Vec::new();
         while let Some(arg) = args.next() {
             match arg.to_str() {
@@ -101,6 +102,9 @@ pub fn main() -> Result<()> {
                         .map_err(|_| anyhow::anyhow!(USAGE))?;
                     label = Some(value);
                 }
+                Some("--extra-voices") => {
+                    extra_voices = Some(PathBuf::from(args.next().context(USAGE)?));
+                }
                 _ => positional.push(arg),
             }
         }
@@ -121,7 +125,13 @@ pub fn main() -> Result<()> {
         let archives = pos
             .map(|a| a.into_string().map_err(|_| anyhow::anyhow!(USAGE)))
             .collect::<Result<Vec<_>>>()?;
-        return pack::write(&input, &out, &archives, overlay.as_ref());
+        return pack::write(
+            &input,
+            &out,
+            &archives,
+            overlay.as_ref(),
+            extra_voices.as_deref(),
+        );
     }
     let target = args.next().context(USAGE)?;
     let (source, hint) = match target.to_str() {

@@ -45,11 +45,12 @@ pub enum BacklogGlyph {
     Marker(u16),
 }
 
-/// A line's voice: what to play again, and whose voice setting applies.
+/// A line's voice: what to play again, and whose voice setting applies (`None` for narrator
+/// extra voices, which follow master `voice_volume` and ignore per-character mute switches).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LineVoice {
     pub voice: u32,
-    pub character: u32,
+    pub character: Option<u32>,
 }
 
 /// The lines read so far, oldest first. The dialogue system implements it.
@@ -298,7 +299,7 @@ impl Backlog {
     }
 
     /// `Game.exe` 0x465194: the selected line's voice, if it has one and its character's
-    /// voice is on.
+    /// voice is on (narrator extra voices with `character: None` are always enabled).
     fn replay(
         &self,
         vars: &impl ScriptVars,
@@ -306,8 +307,10 @@ impl Backlog {
         lines: &impl BacklogData,
     ) -> Option<LineVoice> {
         let voice = lines.voice(self.selected)?;
-        let setting =
-            usize::try_from(vars.work(SW_VOICECHARACTER + voice.character as usize)).ok()?;
+        let Some(character) = voice.character else {
+            return Some(voice);
+        };
+        let setting = usize::try_from(vars.work(SW_VOICECHARACTER + character as usize)).ok()?;
         (config.voice_on.get(setting) == Some(&1)).then_some(voice)
     }
 
@@ -390,6 +393,7 @@ impl Backlog {
                 continue;
             }
             let mut in_name = false;
+            let mut first_glyph: Option<[i32; 2]> = None;
             for g in 0..lines.glyph_count(i) {
                 match lines.glyph(i, g) {
                     BacklogGlyph::Marker(1) => in_name = true,
@@ -404,6 +408,9 @@ impl Backlog {
                         color,
                     } => {
                         let (gx, gy) = (i32::from(x) + x0, i32::from(gy) + y);
+                        if first_glyph.is_none() {
+                            first_glyph = Some([gx, gy]);
+                        }
                         if in_name && self.icon[i].is_none() {
                             self.icon[i] = Some([gx, gy]);
                         }
@@ -436,6 +443,9 @@ impl Backlog {
                         });
                     }
                 }
+            }
+            if self.icon[i].is_none() && lines.voice(i).is_some() {
+                self.icon[i] = first_glyph;
             }
         }
     }
@@ -486,7 +496,7 @@ mod tests {
         fn voice(&self, i: usize) -> Option<LineVoice> {
             (i % 3 == 0).then_some(LineVoice {
                 voice: 1000 + i as u32,
-                character: 1,
+                character: Some(1),
             })
         }
         fn jump(&self, i: usize) -> u32 {
@@ -602,5 +612,62 @@ mod tests {
         update(&mut b, &lines, left);
         assert_eq!(b.scroll, end - 0x1FE);
         assert_eq!(b.selected, b.first);
+    }
+
+    #[test]
+    fn narrator_extra_voice_replays_even_when_all_character_voices_are_muted() {
+        struct NarratorLine;
+        impl BacklogData for NarratorLine {
+            fn len(&self) -> usize {
+                1
+            }
+            fn height(&self, _: usize) -> i32 {
+                60
+            }
+            fn glyph_count(&self, _: usize) -> usize {
+                1
+            }
+            fn glyph(&self, _: usize, _: usize) -> BacklogGlyph {
+                BacklogGlyph::Glyph {
+                    code: 0x80,
+                    x: 10,
+                    y: 0,
+                    src: [20, 30],
+                    size: [20, 30],
+                    color: 0,
+                }
+            }
+            fn voice(&self, _: usize) -> Option<LineVoice> {
+                Some(LineVoice {
+                    voice: 20_005,
+                    character: None,
+                })
+            }
+            fn jump(&self, _: usize) -> u32 {
+                0
+            }
+            fn gap(&self) -> i32 {
+                12
+            }
+        }
+        let mut b = Backlog::default();
+        b.open(&NarratorLine);
+        let vars = Vars::new();
+        let config = Config {
+            voice_on: [0; crate::options::VOICES],
+            ..Config::default()
+        };
+        let mut input = MenuInput {
+            pressed: ACCEPT,
+            ..MenuInput::default()
+        };
+        let voice = b.update(&vars, &config, &mut input, &[], &NarratorLine);
+        assert_eq!(
+            voice,
+            Some(LineVoice {
+                voice: 20_005,
+                character: None,
+            })
+        );
     }
 }

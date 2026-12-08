@@ -975,7 +975,7 @@ impl BacklogData for Lines {
         let named = self.glyphs[i].first() == Some(&BacklogGlyph::Marker(1));
         named.then_some(LineVoice {
             voice: 0,
-            character: 0,
+            character: Some(0),
         })
     }
     fn jump(&self, _: usize) -> u32 {

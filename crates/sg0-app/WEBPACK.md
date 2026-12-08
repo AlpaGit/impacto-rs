@@ -65,13 +65,18 @@ et doublage français) peuvent coexister dans le même paquet :
 ```sh
 sg0-app pack --voice-lang jp --label JAPONAIS <voice-jp.mpk> <dossier-du-paquet>
 sg0-app pack --voice-lang fr --label FRANCAIS <voice-fr.mpk> <dossier-du-paquet>
+# Avec voix supplémentaires (dialogues non doublés et narration via _extra_voices.tsv + <id>.ogg) :
+sg0-app pack --voice-lang fr_all --label "FR TOUT" --extra-voices <dossier-extra> <voice-fr.mpk> <dossier-du-paquet>
 # Pour définir une piste comme voix par défaut du paquet de base :
-sg0-app pack <voice-fr.mpk> <dossier-du-paquet> voice
+sg0-app pack --extra-voices <dossier-extra> <voice-fr.mpk> <dossier-du-paquet> voice
 ```
 
 `--voice-lang <code>` (incompatible avec `--lang`) accepte soit un dossier `USRDIR` contenant
-`voice.mpk`, soit directement le chemin d'un fichier `.mpk`. Les fichiers `.ogg` sont stockés et
-dédupliqués par empreinte XXH3-128 dans `voice/`, et le manifeste ajoute :
+`voice.mpk`, soit directement le chemin d'un fichier `.mpk`. L'option facultative
+`--extra-voices <dossier>` fusionne dans l'archive `voice` la table `_extra_voices.tsv` (à
+l'identifiant réservé `19999`, précompressée `.gz`) et les fichiers `<id>.ogg` supplémentaires
+(`20000+`), dédupliqués par XXH3-128 dans `voice/`. Les fichiers `.ogg` sont stockés dans
+`voice/`, et le manifeste ajoute :
 
 ```text
 voice.fr FRANCAIS

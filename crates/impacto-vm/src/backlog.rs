@@ -51,6 +51,8 @@ impl Vm {
         for line in kept[..count].iter().chain(own.iter()) {
             if let Some(text) = self.backlog_text(line.text) {
                 (ctx.events)(VmEvent::Backlog {
+                    script: line.text.script,
+                    line: line.text.string,
                     text,
                     voice: line.voice,
                     character: if line.voice.is_some() {
@@ -120,6 +122,8 @@ impl Vm {
                 VmEvent::BacklogChoice { text }
             } else {
                 VmEvent::Backlog {
+                    script: item.script,
+                    line: item.string,
                     text,
                     voice: (voice != -1).then_some(voice),
                     character: if voice != -1 { character } else { 0 },
