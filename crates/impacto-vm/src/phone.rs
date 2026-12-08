@@ -329,8 +329,8 @@ mod engine {
     pub const NEW_MESSAGE: usize = 2741;
     /// The next message starts a new exchange: a gap goes first (0x473580).
     pub const NEW_EXCHANGE: usize = 2760;
-    /// `Phone(4)` closes RINE while this is set (0x470A1E).
-    pub const RINE_CLOSE: usize = 2609;
+    /// `Phone(4)` scrolls RINE while the story goes on beside the phone (0x470A1E).
+    pub const RINE_SCROLL: usize = 2609;
     /// Set while a message of the conversation waits for the player (0x476C1F).
     pub const TEXT_SHOWN: usize = 1205;
     /// The screen shown (0x472B63): 1 the home screen, 7 RINE.
@@ -415,10 +415,10 @@ impl Vm {
                 op: crate::Op::Phone,
                 kind,
             }),
-            // 0x470A10: RINE shown and asked to close.
+            // 0x470A10: RINE shown beside the story, scrolled by `Phone(4)`.
             4 => {
                 if self.globals[vars::SW_PHONEANIM] != 0
-                    && self.engine_flag(engine::RINE_CLOSE)
+                    && self.engine_flag(engine::RINE_SCROLL)
                     && self.globals[engine::SW_MODE] == engine::RINE
                 {
                     (ctx.events)(VmEvent::Screen {
@@ -484,9 +484,10 @@ impl Vm {
             // 3 does nothing on PC.
             _ => self.eval_all(id, ins)?,
         }
-        // The game measures inside these instructions, and the scripts read the words on
-        // their next one (`macrosys2.scx` 0x80DB, 0x8133).
-        if matches!(kind, 10 | 46 | 48 | 49)
+        // The game resets the handset (1), clears RINE (40), and measures inside these
+        // instructions, and the scripts read the words on their next one (`macrosys2.scx`
+        // 0x80DB, 0x8133).
+        if matches!(kind, 1 | 10 | 40 | 46 | 48 | 49)
             && let Some(host) = ctx.native.as_deref_mut()
         {
             let call = NativeCall {

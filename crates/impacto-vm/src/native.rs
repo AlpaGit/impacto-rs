@@ -26,14 +26,17 @@ pub trait NativeHost {
     /// saves, settings and phone. Running frames from here is not allowed.
     fn native(&mut self, vm: &mut Vm, call: &NativeCall<'_>) -> Native;
 
-    /// Measures with the font what a phone instruction just changed, as the game does
-    /// inside it; the scripts read these words on their next instruction:
+    /// Updates the phone screen's own state and font-measured words right after a phone
+    /// instruction runs, as the game does inside it; the scripts read these words on their
+    /// next instruction:
+    /// - `Phone(1)`: resets the handset's offset and opacity (0x4705D0);
+    /// - `Phone(10)`, no expression: the text replies' lines, the first's into `$W[6650]`
+    ///   and `$W[6651]` (0x477040, 0x4772A0);
+    /// - `Phone(40)`: clears RINE's measured messages (0x4757A0);
     /// - `Phone(46, sender, kind, content)`: the message's height, the scroll range
     ///   `$W[6653]`, and `$W[6652]` while flag 2610 is set (0x473560);
     /// - `Phone(48, text)`: the input box's lines into `$W[6651]` (0x475000);
-    /// - `Phone(49, sender, kind)`: the scroll to that message into `$W[6654]` (0x4745E0);
-    /// - `Phone(10)`, no expression: the text replies' lines, the first's into `$W[6650]`
-    ///   and `$W[6651]` (0x477040, 0x4772A0).
+    /// - `Phone(49, sender, kind)`: the scroll to that message into `$W[6654]` (0x4745E0).
     ///
     /// The host measures the same way after its own calls that add messages or replies
     /// ([`Vm::phone_pick_reply`], [`Vm::phone_select_reply`],

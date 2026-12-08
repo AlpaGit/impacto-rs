@@ -255,6 +255,7 @@ impl crate::NativeHost for Layout {
 fn the_host_measures_inside_the_phone_instruction() {
     let mut a = Asm::default();
     a.label();
+    phone(&mut a, 1, &[]);
     phone(&mut a, 46, &[&e(2), &e(0), &e(5)]);
     // $W[1] = $W[6653], as macrosys2.scx scrolls right after.
     a.code.push(0xFE);
@@ -266,6 +267,7 @@ fn the_host_measures_inside_the_phone_instruction() {
         imm(6653),
     ]));
     phone(&mut a, 48, &[&e(9)]);
+    phone(&mut a, 40, &[]);
     a.ins(0x00, 0x06, &[]);
     let mut source = Source(vec![(6, a.script(&[]))]);
     let mut vm = Vm::new(&mut source, START, 1).unwrap();
@@ -273,7 +275,10 @@ fn the_host_measures_inside_the_phone_instruction() {
     vm.frame_with(&Input::default(), &mut source, &mut |_| {}, &mut layout)
         .unwrap();
     assert_eq!(vm.global(1), Some(10));
-    assert_eq!(layout.calls, [(46, 3), (48, 1)]);
+    assert_eq!(vm.global(6653), Some(0));
+    assert_eq!(vm.global(6606), Some(0xFFFF));
+    assert_eq!(vm.global(6605), Some(0x100));
+    assert_eq!(layout.calls, [(1, 0), (46, 3), (48, 1), (40, 0)]);
     assert_eq!(vm.phone().state.typing, Typing::Text(9));
 }
 

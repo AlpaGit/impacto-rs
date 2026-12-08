@@ -35,8 +35,8 @@ mod engine {
     pub const SF_HUDLOCK: usize = 1223;
     /// The HUD's phone button takes no clicks.
     pub const SF_HUDPHONELOCK: usize = 2607;
-    /// RINE asked to close (`Phone(4)`).
-    pub const SF_RINECLOSE: usize = 2609;
+    /// `Phone(4)` scrolls RINE while the story goes on beside the phone (0x470A1E).
+    pub const SF_RINESCROLL: usize = 2609;
     /// The auto and skip buttons work.
     pub const SF_PLAYMODEKEYS: usize = 1842;
     /// What the frame's input says: the line shown was read, advance, fast forward.
@@ -94,7 +94,7 @@ impl Vm {
         let phone_open = self.engine_flag(vars::SF_PHONEOPEN);
         let phone_use = self.engine_flag(vars::SF_PHONEUSE);
         let rine = self.globals[vars::SW_PHONEANIM] != 0
-            && self.engine_flag(SF_RINECLOSE)
+            && self.engine_flag(SF_RINESCROLL)
             && self.globals[SW_PHONEMODE] == 7;
         let advance_button = if !config.directions_advance() || rine {
             pad::CUSTOM[23]
@@ -137,7 +137,7 @@ impl Vm {
             self.input.pressed |= pad::CUSTOM[10];
         }
         if self.input.wheel > 0 {
-            let free = !phone_open || (!phone_use && !self.engine_flag(SF_RINECLOSE));
+            let free = !phone_open || (!phone_use && !self.engine_flag(SF_RINESCROLL));
             if free && self.globals[SW_NOWHEELBACKLOG] != 1 {
                 self.input.keys_pressed |= 1 << key::BACKLOG;
             }
@@ -146,9 +146,7 @@ impl Vm {
         if system_message != 0xFF {
             self.play_mode = 0;
         }
-        // TEMP: drop `Input::skip` once sg0-app sends Ctrl as keyboard action 0x32 (waits
-        // for: sg0-app's controls).
-        if self.input.keys_held & 1 << key::SKIP != 0 || self.input.skip {
+        if self.input.keys_held & 1 << key::SKIP != 0 {
             self.input.held |= pad::CUSTOM[7];
         }
 

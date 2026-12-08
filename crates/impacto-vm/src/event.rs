@@ -108,10 +108,6 @@ pub struct Input {
     /// ended, which ends it for the scripts. A movie the host cannot play: report one
     /// position, then `None`.
     pub movie: Option<MoviePosition>,
-    /// Fast forward is held, besides the pad's L1 and Ctrl ([`Vm::skipping`]).
-    ///
-    /// [`Vm::skipping`]: crate::Vm::skipping
-    pub skip: bool,
     /// The HUD's buttons under the pointer, [`hud`] bits, as the last HUD draw registered
     /// them (hit layer 6, `Game.exe` 0x4B1210): a click there presses the button instead of
     /// advancing.
