@@ -329,6 +329,9 @@ pub(crate) struct SystemBox {
 pub(crate) struct Page {
     /// A line is shown and waits for the player.
     pub(crate) waiting: bool,
+    /// Its last present code forwards it by itself (0x19, 0x1A: kinds 4 and 5 of the page,
+    /// 0x465BF0), so no wait icon turns.
+    pub(crate) forwards: bool,
 }
 
 /// Inputs and outputs of one frame, passed down to the instructions.

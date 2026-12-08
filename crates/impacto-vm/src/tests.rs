@@ -652,23 +652,44 @@ fn a_muted_speaker_says_the_line_without_a_voice() {
 }
 
 #[test]
-fn a_line_moves_its_speakers_mouth_until_it_ends() {
+fn a_waiting_line_moves_its_speakers_mouth_and_turns_the_wait_icon_until_it_ends() {
     let mut a = Asm::default();
     a.label();
     // Mes(character 32) on page 0, then MesMain.
     a.ins(0x01, 0x0C, &[&[0], &e(32), &w(0)])
         .ins(0x01, 0x0D, &[&[0]])
         .ins(0x00, 0x06, &[]);
-    let line = [MAYURI, &[0xFF]].concat();
+    let line = [MAYURI, &[0x03, 0xFF]].concat();
     let mut run = Run::new(vec![(6, a.script(&[&line]))]);
     run.frame(Input::default());
     assert_eq!(run.global(vars::SW_ANIME0CHANO), 32);
     assert_eq!(run.vm.flag(vars::SF_CHAANIME), Some(true));
+    assert_eq!(run.vm.flag(vars::SF_SHOWWAITICON), Some(true));
     run.frame(Input {
         advance: true,
         ..Input::default()
     });
     assert_eq!(run.vm.flag(vars::SF_CHAANIME), Some(false));
+    assert_eq!(run.vm.flag(vars::SF_SHOWWAITICON), Some(false));
+
+    // A line that goes on by itself (code 0x1A) turns no icon.
+    let line = [MAYURI, &[0x1A, 0xFF]].concat();
+    let mut run = Run::new(vec![(6, a.script(&[&line]))]);
+    run.frame(Input::default());
+    assert_eq!(run.vm.flag(vars::SF_SHOWWAITICON), Some(false));
+}
+
+#[test]
+fn exit_game_and_screen_change_reach_the_host() {
+    let mut a = Asm::default();
+    a.label();
+    // ScreenChange(), ExitGame(), Halt.
+    a.ins(0x10, 0x40, &[])
+        .ins(0x10, 0x41, &[])
+        .ins(0x00, 0x06, &[]);
+    let mut run = Run::new(vec![(6, a.script(&[]))]);
+    let events = run.frame(Input::default());
+    assert_eq!(events, ["ScreenChange", "Exit"]);
 }
 
 #[test]

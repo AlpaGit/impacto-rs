@@ -314,6 +314,12 @@ pub enum VmEvent<'a> {
     TipUnlocked {
         tip: u16,
     },
+    /// `ScreenChange` (10:40, `Game.exe` 0x483200): full screen and window swap places
+    /// (the system menu's item); the game flips 0x2EE5384 and applies it (0x4906F0).
+    ScreenChange,
+    /// `ExitGame` (10:41, 0x483220): the game closes its window (0x490550); the script
+    /// halts after it.
+    Exit,
     /// A screen of the game interface the presentation layer draws (system menu, save
     /// menu, backlog, phone, tips...): the instruction and its first operand.
     Screen {

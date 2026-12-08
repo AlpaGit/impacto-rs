@@ -438,6 +438,16 @@ impl Vm {
                 let script = self.thread_script(id)?;
                 let at = script.string(line).ok_or(Fault::BadString(line))?;
                 let text = Text::new(&script.bytes()[at as usize..]);
+                let mut forwards = false;
+                // A malformed text stops the scan; the host reports it as it draws the line.
+                for token in text.tokens().map_while(Result::ok) {
+                    use crate::text::Token::*;
+                    match token {
+                        Present | PresentClear | Present0x18 => forwards = false,
+                        AutoForwardSyncVoice | AutoForward => forwards = true,
+                        _ => {}
+                    }
+                }
                 (ctx.events)(VmEvent::Line(Line {
                     page,
                     script: script_id,
@@ -448,6 +458,7 @@ impl Vm {
                     animation,
                     text,
                 }));
+                self.pages[p].forwards = forwards;
                 self.unlock_line_tips(self.threads[id].buffer(), at, ctx)?;
             }
             MesMain => {
@@ -465,6 +476,12 @@ impl Vm {
                 if self.pages[page].waiting {
                     if !self.take_advance() {
                         self.set_engine_flag(vars::SF_PHONEKEY, phone);
+                        // 0x47CA0B: the wait icon turns while the line waits, unless it
+                        // forwards by itself. The game raises it once the text is all out,
+                        // which only the host's text display knows.
+                        if !self.pages[page].forwards {
+                            self.set_engine_flag(vars::SF_SHOWWAITICON + page, true);
+                        }
                         return Ok(Flow::Retry);
                     }
                     self.pages[page].waiting = false;
@@ -863,6 +880,8 @@ impl Vm {
                 *slot = Some((buffer as u8, base));
             }
 
+            ScreenChange => (ctx.events)(VmEvent::ScreenChange),
+            ExitGame => (ctx.events)(VmEvent::Exit),
             SetPlayMode => {
                 let mode = self.eval(id, o.expr()?)?;
                 self.op_set_play_mode(mode);
@@ -874,8 +893,7 @@ impl Vm {
             | SetNGmoji | SetRevMes | SysSel | LoadMovie | PlayMovieMemory | SFDpause
             | VoiceTableLoad | SNDloadStop | SysSeload | SetCutin | Presence | SetAchievement
             | SetPlayer | SignIn | UPLmenuUI | PadAct | SetPadCustom | PackFileAddBind
-            | SetX360SysMesPos | GlobalSystemMessage | AchChkTitle | DebugPrint | ScreenChange
-            | ExitGame => {
+            | SetX360SysMesPos | GlobalSystemMessage | AchChkTitle | DebugPrint => {
                 self.eval_all(id, ins)?;
                 tracing::trace!(op = %ins.op, "skipped");
             }

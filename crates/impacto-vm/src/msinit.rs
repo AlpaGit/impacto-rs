@@ -58,6 +58,10 @@ impl Vm {
         if kind == 0 {
             self.globals.fill(0);
         }
+        // Kind 0 runs on into kind 1, which also stops auto and skip (0x483FE0).
+        if matches!(kind, 0 | 1) {
+            self.play_mode = 0;
+        }
         for &(first, last, value) in r.words {
             self.globals[usize::from(first)..=usize::from(last)].fill(value);
         }
