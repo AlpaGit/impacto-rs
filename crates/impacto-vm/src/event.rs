@@ -108,12 +108,14 @@ pub struct Input {
     /// ended, which ends it for the scripts. A movie the host cannot play: report one
     /// position, then `None`.
     pub movie: Option<MoviePosition>,
-    /// Auto mode is on: the scripts' own waits (phone messages) go on by themselves
-    /// (`GetSystemStatus(10)`).
-    pub auto_mode: bool,
-    /// Fast forward is held: `Mwait` and `SkipWait` end at once, `GetSystemStatus(5)` says so
-    /// (the game's 0x2EE565C).
+    /// Fast forward is held, besides the pad's L1 and Ctrl ([`Vm::skipping`]).
+    ///
+    /// [`Vm::skipping`]: crate::Vm::skipping
     pub skip: bool,
+    /// The HUD's buttons under the pointer, [`hud`] bits, as the last HUD draw registered
+    /// them (hit layer 6, `Game.exe` 0x4B1210): a click there presses the button instead of
+    /// advancing.
+    pub hud_hover: u8,
     /// Keyboard actions held, bit `n` for action `n` of the game's key table (0x197A350,
     /// [`KEY_ACTIONS`] actions of up to 8 keys each; 0x46AFD0).
     pub keys_held: u128,
@@ -124,6 +126,16 @@ pub struct Input {
     pub mouse_pressed: u8,
     /// Mouse wheel notches this frame, positive away from the user (0x32FC7E0).
     pub wheel: i32,
+}
+
+/// Bits of [`Input::hud_hover`].
+pub mod hud {
+    /// SKIP (hit layer 6, index 0).
+    pub const SKIP: u8 = 1;
+    /// AUTO (6, 1).
+    pub const AUTO: u8 = 2;
+    /// The phone (6, 10).
+    pub const PHONE: u8 = 4;
 }
 
 /// Keyboard actions of the game's key table (0x197A350, 0x20 bytes each, 0x6400 bytes

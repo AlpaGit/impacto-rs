@@ -25,6 +25,7 @@ pub mod decode;
 mod event;
 mod exec;
 pub mod expr;
+mod input;
 mod movie;
 mod msinit;
 pub mod native;
@@ -40,7 +41,8 @@ mod vm;
 mod tests;
 
 pub use decode::{DecodeError, Disassembly, Instruction, Op, Operand, decode};
-pub use event::{Input, KEY_ACTIONS, Line, MoviePosition, VmEvent, pad};
+pub use event::{Input, KEY_ACTIONS, Line, MoviePosition, VmEvent, hud, pad};
+pub use input::play_mode;
 pub use native::{Native, NativeCall, NativeHost};
 pub use script::{Script, ScriptError, ScriptId};
 pub use text::{Text, TextError};

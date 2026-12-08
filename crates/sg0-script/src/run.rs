@@ -9,7 +9,7 @@ use std::path::Path;
 
 use anyhow::{Context, Result, bail};
 use impacto_vm::vars::{TITLE_MAIN, TITLE_PRESS_TO_START};
-use impacto_vm::{Input, MoviePosition, START_SCRIPT, Text, Vm, VmError, VmEvent, pad};
+use impacto_vm::{Input, MoviePosition, START_SCRIPT, Text, Vm, VmError, VmEvent, pad, play_mode};
 use sg0_movies::MovieId;
 
 use crate::archive::Scripts;
@@ -37,10 +37,11 @@ pub fn run(usrdir: &Path, options: &Options) -> Result<()> {
     let mut input = Input::default();
     let mut last_line_frame = 0u64;
     while player.lines < options.lines {
-        player.next = Input {
-            auto_mode: true,
-            ..Input::default()
-        };
+        player.next = Input::default();
+        // Auto mode stays on: the scripts' own waits (phone messages) go on by themselves.
+        // The scripts and the system messages stop it now and then; a player would turn it
+        // on again.
+        vm.set_play_mode(vm.play_mode() | play_mode::AUTO);
         let result = vm.frame(&input, &mut scripts, &mut |event| player.react(event));
         if let Some(e) = player.error.take() {
             return Err(e);

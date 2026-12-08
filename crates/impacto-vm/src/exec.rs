@@ -424,6 +424,12 @@ impl Vm {
                 self.globals[vars::SW_SCRIPTID + 2 * p] = script_id.0 as i32;
                 self.pages[p].waiting = true;
                 let read = self.line_read(script_id, line);
+                // 0x47C09D: unless the page's bit 6 says not, the frame's input is read again
+                // with the line's read mark, for the skip mode of read text.
+                if self.globals[vars::SW_MESWINDOWCONF0 + 10 * p] & 0x40 == 0 {
+                    self.line_read = read;
+                    self.read_message_input();
+                }
                 let voice = self.line_voice(page, operand, voice, ctx);
                 // Kind bit 3 queues the line for `MesSync` without moving mouths (0x47C58B).
                 if kind & 8 == 0 {
@@ -811,7 +817,7 @@ impl Vm {
                     1..=4 | 15 => 1,
                     11..=14 | 17 => 0,
                     5 => i32::from(self.message.skip),
-                    10 => i32::from(self.input.auto_mode),
+                    10 => i32::from(self.play_mode() & crate::play_mode::AUTO != 0),
                     // Past the game's table the answer is left as it was.
                     ..=-1 | 18.. => self.threads[id].words[word::SCR_PARAM],
                     // 0, 6 to 9 and 16 read engine state not modeled here.
@@ -857,14 +863,19 @@ impl Vm {
                 *slot = Some((buffer as u8, base));
             }
 
+            SetPlayMode => {
+                let mode = self.eval(id, o.expr()?)?;
+                self.op_set_play_mode(mode);
+            }
+
             // Effects for a renderer, platform services and bookkeeping that do not change
             // what the scripts do next.
             BGsetLink | BGeffectWave | CharaLayerLoad | CreateSurf | SetMesModeFormat
             | SetNGmoji | SetRevMes | SysSel | LoadMovie | PlayMovieMemory | SFDpause
-            | VoiceTableLoad | SNDloadStop | SysSeload | SetCutin | SetPlayMode | Presence
-            | SetAchievement | SetPlayer | SignIn | UPLmenuUI | PadAct | SetPadCustom
-            | PackFileAddBind | SetX360SysMesPos | GlobalSystemMessage | AchChkTitle
-            | DebugPrint | ScreenChange | ExitGame => {
+            | VoiceTableLoad | SNDloadStop | SysSeload | SetCutin | Presence | SetAchievement
+            | SetPlayer | SignIn | UPLmenuUI | PadAct | SetPadCustom | PackFileAddBind
+            | SetX360SysMesPos | GlobalSystemMessage | AchChkTitle | DebugPrint | ScreenChange
+            | ExitGame => {
                 self.eval_all(id, ins)?;
                 tracing::trace!(op = %ins.op, "skipped");
             }

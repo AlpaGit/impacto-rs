@@ -101,7 +101,7 @@ impl Default for MessageInput {
 
 /// The game's rate words: none (the counter holds), fast forward, default auto speed.
 pub(crate) const NO_RATE: u32 = 0xFFFF_1000;
-const FAST_RATE: u32 = 0x3FFF_0000;
+pub(crate) const FAST_RATE: u32 = 0x3FFF_0000;
 
 /// A thread the frame draws ([`Vm::draw_list`]).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -398,6 +398,11 @@ pub struct Vm {
     /// `SetTextTable`'s tables: a script buffer and the string number entry 0 names
     /// (0x2EE6FEC, 0x2EE7014); none until a script sets one.
     pub(crate) text_tables: [Option<(u8, u16)>; TEXT_TABLES],
+    /// The auto and skip modes (0x2EE56D8, [`Vm::play_mode`]).
+    pub(crate) play_mode: u32,
+    /// The line `Mes` showed last was read before (0x2EE56E0): the skip mode of read text
+    /// goes past it.
+    pub(crate) line_read: bool,
 }
 
 /// Text tables of `SetTextTable` (0x2EE6FEC to 0x2EE7014).
@@ -448,6 +453,8 @@ impl Vm {
             movie_shown: false,
             movie_cancel: [false; 2],
             text_tables: [None; TEXT_TABLES],
+            play_mode: 0,
+            line_read: false,
         };
         for (slot, id) in vm.free.iter_mut().rev().zip(0u8..) {
             *slot = id;
@@ -483,34 +490,6 @@ impl Vm {
     /// settings ([`Vm::config`]).
     pub fn set_auto_speed(&mut self, speed: u16) {
         self.saves.system.config.set_auto_speed(speed);
-    }
-
-    /// The game's per-frame message input (`Game.exe` 0x489E10), for the waits that read it:
-    /// cleared each frame, filled only while messages may advance (`SW_GAMESTATE` bit 0 set
-    /// and bit 2 clear, no global system message, interface shown).
-    fn message_input(&self) -> MessageInput {
-        let mut m = MessageInput::default();
-        let open = self.globals[vars::SW_GAMESTATE] & 5 == 1
-            && self.globals[vars::SW_GLOBALSYSMES] == 0xFF
-            && !self.engine_flag(vars::SF_UIHIDDEN);
-        if !open {
-            return m;
-        }
-        if self.input.auto_mode {
-            m.rate = u32::from(self.saves.system.config.auto_speed());
-        }
-        // Fast forward (0x48A3FC) and the advance button or a click (0x48A507) both end
-        // waits at once.
-        if self.input.skip {
-            m.skip = true;
-            m.advance = true;
-            m.rate = FAST_RATE;
-        }
-        if self.input.advance {
-            m.advance = true;
-            m.rate = FAST_RATE;
-        }
-        m
     }
 
     /// The phone's data, for the phone screens.
@@ -710,7 +689,7 @@ impl Vm {
         F: FnMut(VmEvent<'_>),
     {
         self.input = *input;
-        self.message = self.message_input();
+        self.read_message_input();
         self.tick_play_time();
         self.follow_movie();
         let mut ctx = Ctx {
@@ -1076,12 +1055,22 @@ impl Vm {
                 what: "keyboard action",
                 index: action,
             })?;
-        if !pressed {
-            return Ok(self.input.keys_held & bit != 0);
-        }
+        Ok(if pressed {
+            let down = self.input.keys_pressed & bit != 0;
+            self.input.keys_pressed &= !bit;
+            down
+        } else {
+            self.input.keys_held & bit != 0
+        })
+    }
+
+    /// Whether keyboard action `action`, below [`KEY_ACTIONS`](crate::KEY_ACTIONS), was
+    /// pressed this frame; it is taken (0x46B010).
+    pub(crate) fn take_key(&mut self, action: usize) -> bool {
+        let bit = 1u128 << action;
         let down = self.input.keys_pressed & bit != 0;
         self.input.keys_pressed &= !bit;
-        Ok(down)
+        down
     }
 }
 

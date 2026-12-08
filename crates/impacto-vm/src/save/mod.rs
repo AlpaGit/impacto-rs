@@ -247,6 +247,24 @@ impl ConfigBytes {
     pub fn cuts_voices(&self) -> bool {
         self.0[config::EXTRA + 1] == 1
     }
+
+    /// 0x2EE7690: what the skip mode skips, 0 read text and 1 all; the play mode keeps it
+    /// plus one ([`Vm::play_mode`](crate::Vm::play_mode)).
+    pub fn skip_kind(&self) -> u8 {
+        self.0[config::OPTIONS + 1]
+    }
+
+    /// 0x2EE76D0: the directions also advance messages (0x489E7E: custom button 40
+    /// instead of 23).
+    pub fn directions_advance(&self) -> bool {
+        self.0[config::EXTRA + 5] != 0
+    }
+
+    /// 0x2EE76BC, which flag 1920 follows each frame (0x489E3F).
+    pub fn word_76bc(&self) -> u32 {
+        let at = config::WORD_76BC;
+        u32::from_le_bytes([self.0[at], self.0[at + 1], self.0[at + 2], self.0[at + 3]])
+    }
 }
 
 /// Blobs changed since the host last asked: the system data, and a bit per slot.

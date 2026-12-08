@@ -474,18 +474,64 @@ fn a_key_wait_ends_on_advance_or_after_its_auto_time() {
         ..Input::default()
     });
     assert_eq!(run.global(1), 1);
-    // In auto mode 180 frames of counter last 60 frames at the default speed.
-    let mut run = Run::new(vec![(6, script)]);
-    let auto = Input {
-        auto_mode: true,
+    // X turns auto mode on where the scripts allow it (flag 1842): 180 frames of counter
+    // then last 60 frames at the default speed.
+    let mut b = Asm::default();
+    b.label();
+    b.set_global(vars::SW_GAMESTATE as i32, 1)
+        .set_global(vars::SW_GLOBALSYSMES as i32, 0xFF);
+    b.ins(0x00, 0x12, &[&e(1842)])
+        .ins(0x00, 0x4C, &[&[0], &e(0)])
+        .ins(0x00, 0x4C, &[&[1]]);
+    b.set_global(1, 1).ins(0x00, 0x00, &[]);
+    let mut run = Run::new(vec![(6, b.script(&[]))]);
+    run.frame(Input::default());
+    run.frame(Input {
+        pressed: pad::X,
         ..Input::default()
-    };
-    for _ in 0..60 {
-        run.frame(auto);
+    });
+    assert_eq!(run.vm.play_mode(), crate::play_mode::AUTO);
+    for _ in 2..60 {
+        run.frame(Input::default());
     }
     assert_eq!(run.global(1), 0);
-    run.frame(auto);
+    run.frame(Input::default());
     assert_eq!(run.global(1), 1);
+}
+
+#[test]
+fn the_hud_buttons_and_the_mouse_drive_auto_and_skip() {
+    let mut a = Asm::default();
+    a.label();
+    a.set_global(vars::SW_GAMESTATE as i32, 1)
+        .set_global(vars::SW_GLOBALSYSMES as i32, 0xFF);
+    a.ins(0x00, 0x12, &[&e(1842)]);
+    let top = a.label();
+    // Wait(1), Jump(top).
+    a.ins(0x00, 0x05, &[&e(1)]).ins(0x00, 0x07, &[&w(top)]);
+    let mut run = Run::new(vec![(6, a.script(&[]))]);
+    run.frame(Input::default());
+    // A click on SKIP starts the skip mode of read text and advances nothing.
+    run.frame(Input {
+        mouse_pressed: 1,
+        hud_hover: crate::hud::SKIP,
+        ..Input::default()
+    });
+    assert_eq!(run.vm.play_mode(), 1);
+    assert_eq!(run.vm.flag(1233), Some(false));
+    // The secondary button presses START, which opens the system menu.
+    run.frame(Input {
+        mouse_pressed: 2,
+        ..Input::default()
+    });
+    assert_ne!(run.vm.input_mut().pressed & pad::CUSTOM[10], 0);
+    // Ctrl held skips and stops the mode.
+    run.frame(Input {
+        keys_held: 1 << 0x32,
+        ..Input::default()
+    });
+    assert!(run.vm.skipping());
+    assert_eq!(run.vm.play_mode(), 0);
 }
 
 #[test]
