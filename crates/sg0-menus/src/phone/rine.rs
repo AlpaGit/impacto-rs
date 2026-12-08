@@ -164,10 +164,11 @@ impl InputBox {
 }
 
 impl PhoneScreen {
-    /// `NativeHost::phone_layout`: measures what the script's phone instruction `call`
-    /// changed, as the game does inside it: a message (`Phone(46)`, 0x473560), the input
-    /// box's lines (`Phone(48)`, 0x475000), the scroll to a message (`Phone(49)`, 0x4745E0)
-    /// or the first reply's lines (`Phone(10)`, 0x4772A0).
+    /// `NativeHost::phone_layout`: updates this side for what the script's phone instruction
+    /// `call` changed, as the game does inside it: handset reset (`Phone(1)`, 0x4705D0),
+    /// clearing the list (`Phone(40)`, 0x4757A0), a message (`Phone(46)`, 0x473560), the
+    /// input box's lines (`Phone(48)`, 0x475000), the scroll to a message (`Phone(49)`,
+    /// 0x4745E0) or the first reply's lines (`Phone(10)`, 0x4772A0).
     pub fn measure(
         &mut self,
         vars: &mut impl ScriptVars,
@@ -176,6 +177,8 @@ impl PhoneScreen {
         call: &NativeCall<'_>,
     ) {
         match (call.kind, call.args) {
+            (1, _) => self.reset(),
+            (40, _) => self.laid.clear(),
             (46, _) => self.sync_messages(vars, phone, strings),
             (48, &[text, ..]) => {
                 let lines = text_lines(&phone.tables, strings, text);
@@ -188,7 +191,7 @@ impl PhoneScreen {
     }
 
     /// Measures what the VM changed for `request`: the reply now typed out, or the messages
-    /// added.
+    /// added (and any reply round a step opens).
     pub fn measure_after(
         &mut self,
         vars: &mut impl ScriptVars,
@@ -198,8 +201,10 @@ impl PhoneScreen {
     ) {
         match request {
             PhoneRequest::Select(_) => reply_lines(vars, phone, strings),
-            PhoneRequest::Pick(_) | PhoneRequest::Step { .. } => {
+            PhoneRequest::Pick(_) => self.sync_messages(vars, phone, strings),
+            PhoneRequest::Step { .. } => {
                 self.sync_messages(vars, phone, strings);
+                reply_lines(vars, phone, strings);
             }
         }
     }
@@ -961,5 +966,86 @@ mod tests {
         let mut input = MenuInput::default();
         let request = update_conversation(&mut screen, &mut vars, &phone, &mut input, &[]);
         assert_eq!(request, Some(PhoneRequest::Step { accept: false }));
+    }
+
+    fn phone_call(kind: u8) -> NativeCall<'static> {
+        NativeCall {
+            op: impacto_vm::Op::Phone,
+            kind,
+            bytes: &[],
+            args: &[],
+            string: None,
+            thread: 0,
+        }
+    }
+
+    #[test]
+    fn phone_1_resets_handset_offset_and_alpha_for_instant_open() {
+        let phone = Phone::default();
+        let strings = Glyphs::of(&[]);
+        let mut screen = PhoneScreen::new(Language::English);
+        let mut vars = Vars::new();
+        // Non-Okabe handset sliding out leaves a large offset and low alpha.
+        vars.set_work(sw::HANDSET, 1);
+        vars.set_work(sw::SLIDE, 1);
+        vars.set_work(sw::MODE, 0);
+        let mut out = DrawList::with_capacity(64);
+        screen.draw(&mut vars, &phone, &strings, &mut out);
+
+        // Phone(1) resets the handset state before Okabe's phone opens straight to slide 29.
+        screen.measure(&mut vars, &phone, &strings, &phone_call(1));
+        vars.set_work(sw::HANDSET, 0);
+        vars.set_work(sw::SLIDE, 29);
+        out.clear();
+        screen.draw(&mut vars, &phone, &strings, &mut out);
+        let body = out.cmds().iter().find_map(|cmd| match *cmd {
+            DrawCmd::Sprite {
+                surface: Surface::PHONE,
+                dst,
+                alpha,
+                ..
+            } => Some(([dst.x, dst.y], alpha)),
+            _ => None,
+        });
+        assert_eq!(body, Some(([1266.0, -102.0], 256)));
+    }
+
+    #[test]
+    fn phone_40_clears_cached_layouts_before_same_frame_replacement() {
+        let mut phone = Phone::default();
+        let strings = Glyphs::of(&[]);
+        let mut screen = PhoneScreen::new(Language::English);
+        let mut vars = Vars::new();
+
+        phone.state.messages.push(gap(120));
+        screen.measure(&mut vars, &phone, &strings, &phone_call(46));
+        assert_eq!(vars.work(SW_SCROLL_MAX), 120 * 6 - VIEW);
+
+        phone.state.messages.clear();
+        screen.measure(&mut vars, &phone, &strings, &phone_call(40));
+        phone.state.messages.push(gap(100));
+        screen.measure(&mut vars, &phone, &strings, &phone_call(46));
+        assert_eq!(vars.work(SW_SCROLL_MAX), 100 * 6 - VIEW);
+    }
+
+    #[test]
+    fn measure_after_step_measures_a_new_text_reply_round() {
+        let mut phone = Phone::default();
+        phone.state.typing = Typing::Text(0);
+        // Twenty wide glyphs exceed the 330-pixel wrap width at size 30 (two lines).
+        let text: Vec<u16> = vec![0x80; 20];
+        let strings = Glyphs::of(&[&text]);
+        let mut screen = PhoneScreen::new(Language::English);
+        let mut vars = Vars::new();
+        vars.set_work(sw::CONVERSATION, 2);
+
+        screen.measure_after(
+            &mut vars,
+            &phone,
+            &strings,
+            PhoneRequest::Step { accept: true },
+        );
+        assert_eq!(vars.work(SW_TYPED), 2);
+        assert_eq!(vars.work(SW_TYPED_ALL), 2);
     }
 }
