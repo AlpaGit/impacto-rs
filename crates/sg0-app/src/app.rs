@@ -473,9 +473,8 @@ impl<L: Loader> App<L> {
         self.redraw_needed()
     }
 
-    /// The platform plays the movies (the web page, with a pack that has them); without
-    /// one each movie ends as it starts.
-    #[cfg(target_arch = "wasm32")]
+    /// The platform plays the movies (the web page or native `sg0-movie-native`, when converted
+    /// MP4s are available); without one each movie ends as it starts.
     pub fn set_movie_player(&mut self, on: bool) {
         self.movie_player = on;
         if let Some(State::Running(game)) = &mut self.state {
@@ -484,7 +483,6 @@ impl<L: Loader> App<L> {
     }
 
     /// What the movie player should do since the last call.
-    #[cfg(target_arch = "wasm32")]
     pub fn take_movie(&mut self) -> Option<crate::movie::MovieCommand> {
         match &mut self.state {
             Some(State::Running(game)) => game.scene.movies.take_command(),
@@ -492,7 +490,16 @@ impl<L: Loader> App<L> {
         }
     }
 
-    /// The movie player shows a frame of the movie started with `serial`, `seconds` into
+    /// Current linear movie volume gain from the scripts' config.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn movie_gain(&self) -> f32 {
+        match &self.state {
+            Some(State::Running(game)) => game.scene.movies.gain(),
+            _ => 0.5,
+        }
+    }
+
+    /// The web movie player shows a frame of the movie started with `serial`, `seconds` into
     /// it. One of a movie stopped since is left out.
     #[cfg(target_arch = "wasm32")]
     pub fn movie_frame(&mut self, serial: u32, source: wgpu::ExternalImageSource, seconds: f64) {
@@ -500,14 +507,38 @@ impl<L: Loader> App<L> {
             && game.scene.movies.wants(serial)
         {
             let movies = &mut game.scene.movies;
-            let (texture, width, height) = self.renderer.external_frame(movies.texture(), source);
-            movies.frame_shown(texture, width, height, seconds);
+            let (texture, _, _) = self.renderer.external_frame(movies.texture(), source);
+            movies.frame_shown(texture, seconds);
+            self.dirty = true;
+        }
+    }
+
+    /// The native movie player decoded an NV12 frame of the movie started with `serial`,
+    /// `seconds` into it. Uploads both planes directly (`R8Unorm` + `Rg8Unorm`) and reuses
+    /// GPU textures when dimensions match.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn movie_frame_nv12(
+        &mut self,
+        serial: u32,
+        width: u32,
+        height: u32,
+        y: &[u8],
+        uv: &[u8],
+        seconds: f64,
+    ) {
+        if let Some(State::Running(game)) = &mut self.state
+            && game.scene.movies.wants(serial)
+        {
+            let movies = &mut game.scene.movies;
+            let (y_tex, uv_tex) =
+                self.renderer
+                    .upload_nv12(movies.nv12_textures(), width, height, y, uv);
+            movies.frame_shown_nv12(y_tex, uv_tex, seconds);
             self.dirty = true;
         }
     }
 
     /// The movie player reached the end of the file, or could not play it.
-    #[cfg(target_arch = "wasm32")]
     pub fn movie_ended(&mut self, failed: bool) {
         if let Some(State::Running(game)) = &mut self.state {
             if failed {

@@ -37,6 +37,7 @@ pollster = "1"
 # Pure-Rust TLS + gzip HTTP client for native pack streaming (PC and Android): ring +
 # webpki-roots avoid OpenSSL and CMake/NASM when cross-compiling for aarch64-linux-android.
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+sg0-movie-native = { path = "../sg0-movie-native" }
 ureq = { version = "3", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots", "gzip"] }
 
 # The local time stamped on save slots.

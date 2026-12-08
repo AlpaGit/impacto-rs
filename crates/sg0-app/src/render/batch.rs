@@ -144,10 +144,28 @@ pub enum Blend {
     Add,
     /// Through a mask texture whose red channel is the alpha: the movies with alpha, whose
     /// web pack files carry it as grey under the picture.
+    #[cfg_attr(
+        not(target_arch = "wasm32"),
+        allow(dead_code, reason = "constructed by web RGBA alpha-stacked movies")
+    )]
     MaskedLuma(TextureId),
     /// Bilinearly warped quadrilateral ([`QuadBatch::warped`]), alpha-blended: `Game.exe`
     /// 0x46F630's 9 x 16 tessellated grid for the turning phone handset.
     Warped,
+    /// BT.709 limited-range NV12 video: `texture` is the Y plane (`R8Unorm`), payload is the
+    /// interleaved UV plane (`Rg8Unorm`).
+    #[cfg_attr(
+        target_arch = "wasm32",
+        allow(dead_code, reason = "constructed by native NV12 movies")
+    )]
+    MovieNv12(TextureId),
+    /// Alpha-stacked BT.709 limited-range NV12 video (`imv005..imv007`): top half is RGB,
+    /// bottom half is limited-range luma alpha.
+    #[cfg_attr(
+        target_arch = "wasm32",
+        allow(dead_code, reason = "constructed by native NV12 movies")
+    )]
+    MovieNv12Alpha(TextureId),
 }
 
 impl Blend {
@@ -155,6 +173,14 @@ impl Blend {
     pub fn mask(self) -> Option<TextureId> {
         match self {
             Self::Masked(mask) | Self::MaskedAdd(mask) | Self::MaskedLuma(mask) => Some(mask),
+            _ => None,
+        }
+    }
+
+    /// The interleaved UV plane texture of NV12 video modes (drawn via [`QuadBatch::quads`]).
+    pub fn nv12_uv(self) -> Option<TextureId> {
+        match self {
+            Self::MovieNv12(uv) | Self::MovieNv12Alpha(uv) => Some(uv),
             _ => None,
         }
     }

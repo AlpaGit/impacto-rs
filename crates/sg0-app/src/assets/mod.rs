@@ -45,6 +45,7 @@ impl Archive {
     pub const CHARA: Self = Self("chara");
     pub const MANUAL: Self = Self("manual");
     pub const MASK: Self = Self("mask");
+    pub const MOVIE: Self = Self("movie");
     pub const SCRIPT: Self = Self("script");
     pub const SE: Self = Self("se");
     pub const SYSTEM: Self = Self("system");
@@ -112,6 +113,29 @@ pub trait Source {
         id: FileId,
         buf: Vec<u8>,
     ) -> impl Future<Output = Result<Vec<u8>>>;
+}
+
+impl<S: Source> Source for std::sync::Arc<S> {
+    fn languages(&self) -> impl Future<Output = Result<Vec<LanguageInfo>>> {
+        (**self).languages()
+    }
+
+    fn set_language(&self, code: Option<&str>) {
+        (**self).set_language(code);
+    }
+
+    fn index(&self, archive: Archive) -> impl Future<Output = Result<Vec<EntryInfo>>> {
+        (**self).index(archive)
+    }
+
+    fn read(
+        &self,
+        archive: Archive,
+        id: FileId,
+        buf: Vec<u8>,
+    ) -> impl Future<Output = Result<Vec<u8>>> {
+        (**self).read(archive, id, buf)
+    }
 }
 
 /// A rectangle of pixels: x, y, width, height.

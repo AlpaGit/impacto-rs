@@ -101,7 +101,7 @@ pub struct Renderer {
     device: wgpu::Device,
     queue: wgpu::Queue,
     /// One pipeline per [`Blend`] mode, in [`Self::pipeline`]'s order.
-    pipelines: [wgpu::RenderPipeline; 11],
+    pipelines: [wgpu::RenderPipeline; 13],
     bind_layout: wgpu::BindGroupLayout,
     /// [`TexInfo`] for premultiplied textures, then for straight ones; shared by every bind
     /// group.
@@ -338,6 +338,40 @@ impl Renderer {
             multiview_mask: None,
             cache: None,
         });
+        let nv12_pipeline = |fragment| {
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some(fragment),
+                layout: Some(&masked_layout),
+                vertex: wgpu::VertexState {
+                    module: &shader,
+                    entry_point: Some("vs_main"),
+                    compilation_options: compilation_options.clone(),
+                    buffers: &[Some(wgpu::VertexBufferLayout {
+                        array_stride: size_of::<Quad>() as wgpu::BufferAddress,
+                        step_mode: wgpu::VertexStepMode::Instance,
+                        attributes: &quad_attributes,
+                    })],
+                },
+                primitive: wgpu::PrimitiveState {
+                    topology: wgpu::PrimitiveTopology::TriangleStrip,
+                    ..Default::default()
+                },
+                depth_stencil: None,
+                multisample: wgpu::MultisampleState::default(),
+                fragment: Some(wgpu::FragmentState {
+                    module: &shader,
+                    entry_point: Some(fragment),
+                    compilation_options: compilation_options.clone(),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: target,
+                        blend: premultiplied,
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                }),
+                multiview_mask: None,
+                cache: None,
+            })
+        };
         let pipelines = [
             pipeline(None, "fs_main", false),
             pipeline(premultiplied, "fs_main", false),
@@ -350,6 +384,8 @@ impl Renderer {
             pipeline(additive, "fs_masked", true),
             pipeline(premultiplied, "fs_masked_luma", true),
             warped_pipeline,
+            nv12_pipeline("fs_movie_nv12"),
+            nv12_pipeline("fs_movie_nv12_alpha"),
         ];
         let sampler = |filter| {
             device.create_sampler(&wgpu::SamplerDescriptor {
@@ -399,6 +435,8 @@ impl Renderer {
             Blend::MaskedAdd(_) => 8,
             Blend::MaskedLuma(_) => 9,
             Blend::Warped => 10,
+            Blend::MovieNv12(_) => 11,
+            Blend::MovieNv12Alpha(_) => 12,
         }
     }
 
@@ -536,6 +574,92 @@ impl Renderer {
             );
         }
         (id, width, height)
+    }
+
+    /// Uploads a tightly packed NV12 video frame (`y`: `width * height` bytes in `R8Unorm`,
+    /// `uv`: `width * (height / 2)` bytes of interleaved `[U, V]` in `Rg8Unorm`). Reuses the
+    /// GPU textures in `reuse` when their dimensions match, avoiding per-frame allocations.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn upload_nv12(
+        &mut self,
+        reuse: Option<(TextureId, TextureId)>,
+        width: u32,
+        height: u32,
+        y: &[u8],
+        uv: &[u8],
+    ) -> (TextureId, TextureId) {
+        let y_size = wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        };
+        let uv_size = wgpu::Extent3d {
+            width: width / 2,
+            height: height / 2,
+            depth_or_array_layers: 1,
+        };
+        let (y_id, uv_id) = match reuse {
+            Some((y_id, uv_id))
+                if self.textures[y_id.0 as usize].as_ref().is_some_and(|t| {
+                    t.texture.size() == y_size && t.texture.format() == wgpu::TextureFormat::R8Unorm
+                }) && self.textures[uv_id.0 as usize].as_ref().is_some_and(|t| {
+                    t.texture.size() == uv_size
+                        && t.texture.format() == wgpu::TextureFormat::Rg8Unorm
+                }) =>
+            {
+                (y_id, uv_id)
+            }
+            _ => {
+                if let Some((y_id, uv_id)) = reuse {
+                    self.remove(y_id);
+                    self.remove(uv_id);
+                }
+                let make = |label, size, format| {
+                    self.device.create_texture(&wgpu::TextureDescriptor {
+                        label: Some(label),
+                        size,
+                        mip_level_count: 1,
+                        sample_count: 1,
+                        dimension: wgpu::TextureDimension::D2,
+                        format,
+                        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                        view_formats: &[],
+                        texture_binding_view_dimension: None,
+                    })
+                };
+                let y_tex = make("movie-y", y_size, wgpu::TextureFormat::R8Unorm);
+                let uv_tex = make("movie-uv", uv_size, wgpu::TextureFormat::Rg8Unorm);
+                (
+                    self.insert(y_tex, Filter::Linear, false),
+                    self.insert(uv_tex, Filter::Linear, false),
+                )
+            }
+        };
+        if let Some(t) = &self.textures[y_id.0 as usize] {
+            self.queue.write_texture(
+                t.texture.as_image_copy(),
+                y,
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(width),
+                    rows_per_image: None,
+                },
+                y_size,
+            );
+        }
+        if let Some(t) = &self.textures[uv_id.0 as usize] {
+            self.queue.write_texture(
+                t.texture.as_image_copy(),
+                uv,
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(uv_size.width * 2),
+                    rows_per_image: None,
+                },
+                uv_size,
+            );
+        }
+        (y_id, uv_id)
     }
 
     /// A coverage texture (one byte per pixel, as [`Blend::Text`] reads it), empty until
@@ -906,6 +1030,9 @@ impl Renderer {
                 let (instances, vertices) = if let Some(mask) = draw.blend.mask() {
                     render.set_bind_group(1, self.bind_group(mask), &[]);
                     (&self.masked, 4)
+                } else if let Some(uv) = draw.blend.nv12_uv() {
+                    render.set_bind_group(1, self.bind_group(uv), &[]);
+                    (&self.instances, 4)
                 } else if draw.blend == Blend::Warped {
                     (&self.warped, WARPED_VERTICES)
                 } else {
@@ -975,5 +1102,85 @@ impl Readback {
             }
             _ => Some(None),
         }
+    }
+}
+
+#[cfg(all(test, not(any(target_os = "android", target_arch = "wasm32"))))]
+mod tests {
+    use super::*;
+
+    fn readback_target(renderer: &mut Renderer, target: TextureId) -> Vec<u8> {
+        let rb = renderer.read_back(target);
+        loop {
+            renderer.poll();
+            if let Some(pixels) = rb.take() {
+                return pixels.expect("readback succeeded");
+            }
+        }
+    }
+
+    #[test]
+    fn nv12_and_nv12_alpha_shaders_render_bt709_limited_range_colors_and_mask() {
+        let instance =
+            wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
+        let Ok((_adapter, device, queue)) = pollster::block_on(request_device(&instance, None))
+        else {
+            return;
+        };
+        let mut renderer = Renderer::new(device, queue, wgpu::TextureFormat::Rgba8Unorm);
+        let target = renderer.create_target(8, 8);
+
+        // BT.709 limited-range white (Y=235, U=128, V=128) -> (255, 255, 255, 255).
+        let y_white = vec![235u8; 4 * 4];
+        let uv_neutral = vec![128u8; 4 * 2];
+        let (y_tex, uv_tex) = renderer.upload_nv12(None, 4, 4, &y_white, &uv_neutral);
+
+        let mut batch = QuadBatch::with_capacity(4);
+        batch.begin_target(target, Some([0, 0, 0, 255]));
+        batch.push(
+            y_tex,
+            Blend::MovieNv12(uv_tex),
+            Quad::rect(
+                [0.0, 0.0, DESIGN_WIDTH as f32, DESIGN_HEIGHT as f32],
+                [0.0, 0.0, 1.0, 1.0],
+                [255; 4],
+            ),
+        );
+        batch.end_target();
+        renderer.draw_targets(&batch);
+        let px = readback_target(&mut renderer, target);
+        assert!(
+            px[0] >= 253 && px[1] >= 253 && px[2] >= 253 && px[3] == 255,
+            "expected white, got {:?}",
+            &px[..4]
+        );
+
+        // Alpha-stacked NV12: top half white (Y=235), bottom half transparent (Y=16 -> alpha 0).
+        // Drawn over a green background (0, 200, 0, 255), the output must stay pure green!
+        let mut y_stacked = vec![235u8; 4 * 4];
+        y_stacked.extend(std::iter::repeat_n(16u8, 4 * 4));
+        let uv_stacked = vec![128u8; 4 * 4];
+        let (y_tex, uv_tex) =
+            renderer.upload_nv12(Some((y_tex, uv_tex)), 4, 8, &y_stacked, &uv_stacked);
+
+        batch.clear();
+        batch.begin_target(target, Some([0, 200, 0, 255]));
+        batch.push(
+            y_tex,
+            Blend::MovieNv12Alpha(uv_tex),
+            Quad::rect(
+                [0.0, 0.0, DESIGN_WIDTH as f32, DESIGN_HEIGHT as f32],
+                [0.0, 0.0, 1.0, 1.0],
+                [255; 4],
+            ),
+        );
+        batch.end_target();
+        renderer.draw_targets(&batch);
+        let px = readback_target(&mut renderer, target);
+        assert!(
+            px[0] <= 2 && px[1] >= 198 && px[2] <= 2,
+            "Y=16 alpha half must leave background untouched, got {:?}",
+            &px[..4]
+        );
     }
 }

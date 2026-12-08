@@ -156,6 +156,38 @@ fn fs_masked_luma(in: MaskedVaryings) -> @location(0) vec4f {
     return texel(in.uv) * in.color * alpha;
 }
 
+// BT.709 limited-range NV12 video (group 0 = Y plane R8Unorm, group 1 = UV plane Rg8Unorm).
+fn nv12_bt709_limited(uv: vec2f) -> vec3f {
+    let y = (textureSample(tex, tex_sampler, uv).r - 16.0 / 255.0) * (255.0 / 219.0);
+    let cbcr = (textureSample(mask, mask_sampler, uv).rg - vec2f(128.0 / 255.0)) * (255.0 / 224.0);
+    let r = y + 1.5748 * cbcr.y;
+    let g = y - 0.187324 * cbcr.x - 0.468124 * cbcr.y;
+    let b = y + 1.8556 * cbcr.x;
+    return saturate(vec3f(r, g, b));
+}
+
+@fragment
+fn fs_movie_nv12(in: Varyings) -> @location(0) vec4f {
+    let rgb = nv12_bt709_limited(in.uv);
+    return vec4f(rgb * in.color.rgb * in.color.a, in.color.a);
+}
+
+// Alpha-stacked NV12 (imv005..imv007): top half (0..0.5) is straight RGB, bottom half
+// (0.5..1.0) is TV limited-range luma alpha (Y=16 -> 0.0, Y=235 -> 1.0). Clamp each half
+// half a texel inside the 0.5 seam so bilinear filtering never bleeds between RGB and alpha.
+@fragment
+fn fs_movie_nv12_alpha(in: Varyings) -> @location(0) vec4f {
+    let half_y_texel = 0.5 / f32(textureDimensions(tex).y);
+    let half_uv_texel = 0.5 / f32(textureDimensions(mask).y);
+    let rgb_y = clamp(in.uv.y * 0.5, 0.0, 0.5 - half_uv_texel);
+    let alpha_y = clamp(0.5 + in.uv.y * 0.5, 0.5 + half_y_texel, 1.0);
+    let rgb = nv12_bt709_limited(vec2f(in.uv.x, rgb_y));
+    let a_y = textureSample(tex, tex_sampler, vec2f(in.uv.x, alpha_y)).r;
+    let mask_a = saturate((a_y - 16.0 / 255.0) * (255.0 / 219.0));
+    let a = mask_a * in.color.a;
+    return vec4f(rgb * in.color.rgb * a, a);
+}
+
 // Bilinearly warped quad (Game.exe 0x46F630): a 9 x 16 grid of cells (2 triangles each,
 // 864 vertices total) interpolated between tl, bl, tr, br.
 @vertex

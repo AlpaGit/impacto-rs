@@ -93,6 +93,43 @@ impl PackSource {
         self.cache.as_ref().map(|dir| dir.join(rel))
     }
 
+    /// Reads the pack's `movie` archive index when present, returning `id -> (file, size)`.
+    /// Returns `Ok(None)` if the pack has no converted movies.
+    ///
+    /// # Errors
+    /// The manifest or movie index cannot be fetched or parsed.
+    pub fn movie_entries(&self) -> Result<Option<HashMap<u8, (String, u64)>>> {
+        let manifest = self.manifest()?;
+        if !manifest
+            .archives
+            .iter()
+            .any(|a| a.archive == Archive::MOVIE.0)
+        {
+            return Ok(None);
+        }
+        let index = self.index_of(Archive::MOVIE)?;
+        let mut entries = HashMap::with_capacity(index.len());
+        for entry in index.iter() {
+            if let Ok(id) = u8::try_from(entry.id.0) {
+                // Built once at startup for at most 33 movies.
+                entries.insert(id, (entry.file.clone(), entry.size));
+            }
+        }
+        Ok(Some(entries))
+    }
+
+    /// Returns a local cached file when the movie is already on disk, or its direct HTTP(S)
+    /// URL for progressive streaming without waiting for a full download.
+    pub fn movie_source(&self, file: &str, size: u64) -> sg0_movie_native::MovieSource {
+        let rel = format!("{}/{file}", Archive::MOVIE.0);
+        if let Some(path) = self.cache_path(&rel)
+            && fs::metadata(&path).is_ok_and(|meta| meta.len() == size)
+        {
+            return sg0_movie_native::MovieSource::File(path);
+        }
+        sg0_movie_native::MovieSource::Url(format!("{}{rel}", self.base))
+    }
+
     fn manifest(&self) -> Result<Arc<Manifest>> {
         let mut slot = self
             .manifest

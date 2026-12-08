@@ -5,11 +5,16 @@
 //! the screen is redrawn only when a frame changed it (a fade, text appearing, a new
 //! background). While a line waits to be read, the GPU does nothing.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
+use sg0_movie_native::{
+    AudioControl, DEFAULT_AUDIO_SAMPLE_RATE, MoviePlayer, MovieSource, OpenOptions, PollStatus,
+};
+use sg0_movies::MovieId;
 use winit::application::ApplicationHandler;
 use winit::event::{
     ElementState, MouseButton, MouseScrollDelta, StartCause, TouchPhase as WinitTouchPhase,
@@ -25,6 +30,7 @@ use crate::assets::file::FileSource;
 use crate::assets::pack_http::PackSource;
 use crate::assets::thread::ThreadLoader;
 use crate::controls::{Button, TouchPhase};
+use crate::movie::MovieCommand;
 use crate::render;
 use crate::scene::{Display, HostRequest};
 
@@ -44,16 +50,128 @@ pub enum DataSource {
     Pack { url: String, cache: Option<PathBuf> },
 }
 
+/// Resolves a game movie id (`sg0_movies::MovieId`) to a local MP4 file or progressive HTTP(S)
+/// URL from a web pack.
+enum MovieCatalog {
+    Pack {
+        source: Arc<PackSource>,
+        entries: HashMap<u8, (String, u64)>,
+    },
+    Local(HashMap<u8, PathBuf>),
+}
+
+impl MovieCatalog {
+    fn resolve(&self, id: u8) -> Option<MovieSource> {
+        match self {
+            Self::Pack { source, entries } => {
+                let (file, size) = entries.get(&id)?;
+                Some(source.movie_source(file, *size))
+            }
+            Self::Local(files) => files.get(&id).cloned().map(MovieSource::File),
+        }
+    }
+}
+
+/// Scans `<usrdir>/movie/` and `<usrdir>/../movie/` for converted `.mp4` files matching the
+/// names in `sg0_movies`'s table (e.g. `intro.mp4`, `op.mp4`, `imv005.mp4`).
+fn scan_local_movies(usrdir: &Path) -> Option<MovieCatalog> {
+    let mut dirs = vec![usrdir.join("movie")];
+    if let Some(parent) = usrdir.parent() {
+        dirs.push(parent.join("movie"));
+    }
+    let mut files = HashMap::new();
+    for id in 0..=37i32 {
+        let Some(movie) = MovieId::new(id) else {
+            continue;
+        };
+        let filename = format!("{}.mp4", movie.name());
+        if let Some(found) = dirs.iter().map(|d| d.join(&filename)).find(|p| p.is_file()) {
+            files.insert(movie.get(), found);
+        }
+    }
+    if files.is_empty() {
+        None
+    } else {
+        tracing::info!(count = files.len(), "local MP4 movies found");
+        Some(MovieCatalog::Local(files))
+    }
+}
+
+/// Currently decoding native movie on PC or Android.
+struct ActiveMovie {
+    serial: u32,
+    player: MoviePlayer,
+    gain: f32,
+}
+
+struct SpawnedSource {
+    loader: ThreadLoader,
+    movie_catalog: Option<MovieCatalog>,
+    movie_catalog_rx: Option<mpsc::Receiver<Option<MovieCatalog>>>,
+}
+
 impl DataSource {
-    /// Starts background loading thread(s) for this source.
+    /// Starts background loading thread(s) for this source (used by desktop offline capture).
     ///
     /// # Errors
     /// Invalid pack URL, or a worker thread cannot be started.
+    #[cfg(not(target_os = "android"))]
     pub fn spawn(self, deliver: impl Fn(Loaded) + Send + Sync + 'static) -> Result<ThreadLoader> {
         match self {
             Self::Local(usrdir) => ThreadLoader::spawn(FileSource::new(usrdir), deliver),
             Self::Pack { url, cache } => {
                 ThreadLoader::spawn_pool(PackSource::new(url, cache)?, PACK_WORKERS, deliver)
+            }
+        }
+    }
+
+    /// Starts background loading thread(s) and resolves the optional converted MP4 movie catalog
+    /// without blocking startup.
+    fn spawn_with_movies(
+        self,
+        deliver: impl Fn(Loaded) + Send + Sync + 'static,
+    ) -> Result<SpawnedSource> {
+        match self {
+            Self::Local(usrdir) => {
+                let movie_catalog = scan_local_movies(&usrdir);
+                let loader = ThreadLoader::spawn(FileSource::new(usrdir), deliver)?;
+                Ok(SpawnedSource {
+                    loader,
+                    movie_catalog,
+                    movie_catalog_rx: None,
+                })
+            }
+            Self::Pack { url, cache } => {
+                // Arc: shared by the worker pool and the one-shot movie catalog lookup so
+                // `manifest.txt` and the TLS pool are reused.
+                let pack = Arc::new(PackSource::new(url, cache)?);
+                let loader = ThreadLoader::spawn_pool(Arc::clone(&pack), PACK_WORKERS, deliver)?;
+                let (tx, rx) = mpsc::channel();
+                let pack_bg = Arc::clone(&pack);
+                let _ = std::thread::Builder::new()
+                    .name("movie-index".into())
+                    .spawn(move || {
+                        let catalog = match pack_bg.movie_entries() {
+                            Ok(Some(entries)) if !entries.is_empty() => {
+                                tracing::info!(count = entries.len(), "pack MP4 movies available");
+                                Some(MovieCatalog::Pack {
+                                    source: pack_bg,
+                                    entries,
+                                })
+                            }
+                            Ok(_) => None,
+                            Err(error) => {
+                                tracing::warn!(%error, "cannot read pack movie index");
+                                None
+                            }
+                        };
+                        let _ = tx.send(catalog);
+                    });
+                Ok(SpawnedSource {
+                    loader,
+                    movie_catalog: None,
+                    movie_catalog_rx: Some(rx),
+                })
             }
         }
     }
@@ -78,22 +196,41 @@ pub fn run(
 ) -> Result<()> {
     event_loop.set_control_flow(ControlFlow::Wait);
     let proxy = event_loop.create_proxy();
-    let loader = source.spawn(move |loaded| {
+    let SpawnedSource {
+        loader,
+        movie_catalog,
+        movie_catalog_rx,
+    } = source.spawn_with_movies(move |loaded| {
         // Fails only once the event loop is gone, when results no longer matter.
         let _ = proxy.send_event(loaded);
     })?;
-    // The game plays silent rather than not at all without a sound device.
-    let (output, sound) = match sg0_audio::Output::start() {
-        Ok((output, controller)) => (Some(output), Some(controller)),
-        Err(error) => {
-            tracing::warn!(%error, "no sound");
-            (None, None)
-        }
-    };
+    // The game plays silent rather than not at all without a sound device. Movie audio mixes
+    // into the same cpal stream via `Output::start_with` (zero locks on the audio thread).
+    let (output, sound, movie_audio, movie_sample_rate) =
+        match sg0_audio::Output::start_with(|rate| {
+            let (ctrl, mut tap) = sg0_movie_native::audio_channel();
+            ((ctrl, rate), move |stereo: &mut [f32]| {
+                tap.mix_interleaved(stereo);
+            })
+        }) {
+            Ok((output, controller, (movie_audio, rate))) => {
+                (Some(output), Some(controller), Some(movie_audio), rate)
+            }
+            Err(error) => {
+                tracing::warn!(%error, "no sound");
+                (None, None, None, DEFAULT_AUDIO_SAMPLE_RATE)
+            }
+        };
     let mut shell = Shell {
         instance: wgpu::Instance::new(
             wgpu::InstanceDescriptor::new_without_display_handle_from_env(),
         ),
+        // Drop order: stop movie decoder thread before clearing its audio tap and closing cpal.
+        movie_player: None,
+        movie_audio,
+        movie_sample_rate,
+        movie_catalog,
+        movie_catalog_rx,
         output,
         sound_paused: false,
         saves: saves.clone(),
@@ -128,6 +265,13 @@ struct Pending {
 
 struct Shell {
     instance: wgpu::Instance,
+    /// Active native MP4 decoder; declared before `movie_audio` and `output` for clean teardown.
+    movie_player: Option<ActiveMovie>,
+    /// Sends movie PCM streams into the shared cpal output stream.
+    movie_audio: Option<AudioControl>,
+    movie_sample_rate: u32,
+    movie_catalog: Option<MovieCatalog>,
+    movie_catalog_rx: Option<mpsc::Receiver<Option<MovieCatalog>>>,
     /// Plays while it lives; kept on the event loop's thread, which created it.
     output: Option<sg0_audio::Output>,
     /// The output was paused in the background; it plays from the start, so only a resume
@@ -177,7 +321,7 @@ impl Shell {
                 let p = self.pending.take().context("the app was started twice")?;
                 let language = p.language.or_else(|| read_language(&p.saves));
                 let store = Box::new(DirStore::new(p.saves));
-                let app = App::new(
+                let mut app = App::new(
                     device,
                     queue,
                     format,
@@ -188,6 +332,9 @@ impl Shell {
                     Some(store),
                     language,
                 );
+                if self.movie_catalog.is_some() {
+                    app.set_movie_player(true);
+                }
                 (&*self.app.insert(app), *self.format.insert(format))
             }
         };
@@ -275,11 +422,123 @@ impl Shell {
         };
         let due = (start.elapsed().as_nanos() / FRAME.as_nanos()) as u64;
         if due > *done {
+            // Check whether the background pack movie catalog resolved.
+            if let Some(rx) = &self.movie_catalog_rx {
+                match rx.try_recv() {
+                    Ok(catalog) => {
+                        self.movie_catalog_rx = None;
+                        if catalog.is_some() {
+                            self.movie_catalog = catalog;
+                            app.set_movie_player(true);
+                        }
+                    }
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        self.movie_catalog_rx = None;
+                    }
+                    Err(mpsc::TryRecvError::Empty) => {}
+                }
+            }
+            // Poll the active native movie decoder before stepping the VM so its current
+            // presentation timestamp and NV12 frame are ready for this tick.
+            if let Some(active) = &mut self.movie_player {
+                let gain = app.movie_gain();
+                if (gain - active.gain).abs() > 1e-4 {
+                    active.gain = gain;
+                    active.player.set_gain(gain);
+                    if let Some(ctrl) = &mut self.movie_audio {
+                        ctrl.set_gain(gain);
+                    }
+                }
+                match active.player.poll_frame() {
+                    PollStatus::Loading | PollStatus::KeepFrame => {}
+                    PollStatus::NewFrame => {
+                        if let Some(frame) = active.player.current_frame() {
+                            app.movie_frame_nv12(
+                                active.serial,
+                                frame.width,
+                                frame.height,
+                                &frame.y,
+                                &frame.uv,
+                                frame.pts_seconds(),
+                            );
+                        }
+                    }
+                    PollStatus::Ended => {
+                        app.movie_ended(false);
+                        if let Some(ctrl) = &mut self.movie_audio {
+                            ctrl.clear();
+                        }
+                        self.movie_player = None;
+                    }
+                    PollStatus::Failed => {
+                        tracing::warn!(
+                            error = active.player.error().unwrap_or("unknown"),
+                            "native movie playback failed"
+                        );
+                        app.movie_ended(true);
+                        if let Some(ctrl) = &mut self.movie_audio {
+                            ctrl.clear();
+                        }
+                        self.movie_player = None;
+                    }
+                }
+            }
             // The app caps the catch-up after a stall; the clock forgets what it skipped.
             let frames = u32::try_from(due - *done).unwrap_or(u32::MAX);
             *done = due;
             if app.tick(frames) {
                 window.request_redraw();
+            }
+            if let Some(cmd) = app.take_movie() {
+                match cmd {
+                    MovieCommand::Stop => {
+                        if let Some(ctrl) = &mut self.movie_audio {
+                            ctrl.clear();
+                        }
+                        self.movie_player = None;
+                    }
+                    MovieCommand::Play {
+                        id,
+                        looping,
+                        gain,
+                        serial,
+                    } => {
+                        if let Some(ctrl) = &mut self.movie_audio {
+                            ctrl.clear();
+                        }
+                        self.movie_player = None;
+                        let source = self.movie_catalog.as_ref().and_then(|c| c.resolve(id));
+                        match source {
+                            Some(source) => {
+                                let opts = OpenOptions {
+                                    looping,
+                                    audio_sample_rate: self.movie_sample_rate,
+                                    decode_audio: self.movie_audio.is_some(),
+                                };
+                                match MoviePlayer::open(source, opts) {
+                                    Ok(mut player) => {
+                                        player.set_gain(gain);
+                                        if let (Some(ctrl), Some(audio)) =
+                                            (&mut self.movie_audio, player.take_audio())
+                                        {
+                                            let _ = ctrl.attach(audio, gain);
+                                        }
+                                        self.movie_player = Some(ActiveMovie {
+                                            serial,
+                                            player,
+                                            gain,
+                                        });
+                                    }
+                                    Err(error) => {
+                                        tracing::warn!(id, %error, "cannot open native movie");
+                                        app.movie_ended(true);
+                                    }
+                                }
+                            }
+                            None => app.movie_ended(true),
+                        }
+                    }
+                }
             }
             // Android is always full screen, in the device's size.
             let windowed = !cfg!(target_os = "android");
@@ -381,6 +640,9 @@ impl ApplicationHandler<Loaded> for Shell {
                 Err(error) => tracing::warn!(%error, "the sound could not play again"),
             }
         }
+        if let Some(active) = &mut self.movie_player {
+            active.player.set_paused(false);
+        }
         if let Err(error) = self.start(event_loop) {
             self.error = Some(error);
             event_loop.exit();
@@ -391,6 +653,9 @@ impl ApplicationHandler<Loaded> for Shell {
         self.surface = None;
         // The game pauses in the background, as on the original, and so does its sound.
         self.clock = None;
+        if let Some(active) = &mut self.movie_player {
+            active.player.set_paused(true);
+        }
         if let (false, Some(output)) = (self.sound_paused, &self.output) {
             match output.pause() {
                 Ok(()) => self.sound_paused = true,

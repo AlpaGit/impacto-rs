@@ -1885,6 +1885,7 @@ dependencies = [
  "rustls",
  "sg0-audio",
  "sg0-menus",
+ "sg0-movie-native",
  "sg0-movies",
  "thiserror 2.0.21",
  "tracing",

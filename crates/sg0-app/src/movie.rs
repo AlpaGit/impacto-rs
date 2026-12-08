@@ -9,7 +9,9 @@ use impacto_vm::save::config;
 use impacto_vm::{MoviePosition, Vm};
 use sg0_movies::{MovieId, MovieInfo, PlayMode, gain, vars};
 
-use crate::render::{Blend, Fade, Quad, QuadBatch, TextureId};
+#[cfg(target_arch = "wasm32")]
+use crate::render::Fade;
+use crate::render::{Blend, Quad, QuadBatch, TextureId};
 
 /// The movie of player channel 0 plays (`Game.exe` 0x73B).
 const SF_MOVIEPLAY: usize = 1851;
@@ -43,13 +45,23 @@ enum State {
     },
 }
 
+#[derive(Debug, Clone, Copy)]
+enum MovieFrame {
+    /// Web `<video>` frame copied into an RGBA texture (`ExternalImageSource`).
+    #[cfg(target_arch = "wasm32")]
+    Rgba(TextureId),
+    /// Native hardware-decoded NV12 frame: Y (`R8Unorm`) + interleaved UV (`Rg8Unorm`).
+    #[cfg(not(target_arch = "wasm32"))]
+    Nv12 { y: TextureId, uv: TextureId },
+}
+
 #[derive(Debug)]
 struct Movie {
     info: MovieInfo,
     mode: PlayMode,
     state: State,
-    /// The last frame shown, and its size.
-    frame: Option<(TextureId, u32, u32)>,
+    /// The last frame shown, and its GPU texture(s).
+    frame: Option<MovieFrame>,
 }
 
 /// Where the scripts put the movie, read after each frame.
@@ -117,7 +129,17 @@ impl Movies {
     /// `VmEvent::MovieStop`, or a new movie: the player stops, its frame goes.
     pub fn stop(&mut self, freed: &mut Vec<TextureId>) {
         if let Some(movie) = self.current.take() {
-            freed.extend(movie.frame.map(|(texture, ..)| texture));
+            if let Some(frame) = movie.frame {
+                match frame {
+                    #[cfg(target_arch = "wasm32")]
+                    MovieFrame::Rgba(texture) => freed.push(texture),
+                    #[cfg(not(target_arch = "wasm32"))]
+                    MovieFrame::Nv12 { y, uv } => {
+                        freed.push(y);
+                        freed.push(uv);
+                    }
+                }
+            }
             if self.player && !matches!(movie.state, State::StandIn { .. }) {
                 self.command = Some(MovieCommand::Stop);
             }
@@ -125,24 +147,33 @@ impl Movies {
     }
 
     /// What the platform's player should do since the last call.
-    #[cfg_attr(
-        not(target_arch = "wasm32"),
-        allow(dead_code, reason = "only the web page plays movies")
-    )]
     pub fn take_command(&mut self) -> Option<MovieCommand> {
         self.command.take()
     }
 
-    /// The texture of the frame shown, for the next frame to reuse.
+    /// Current linear movie volume gain from the scripts' config (for live volume updates).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn gain(&self) -> f32 {
+        self.place.gain
+    }
+
+    /// The texture of the frame shown, for the next web frame to reuse.
+    #[cfg(target_arch = "wasm32")]
     pub fn texture(&self) -> Option<TextureId> {
-        self.current.as_ref()?.frame.map(|(texture, ..)| texture)
+        match self.current.as_ref()?.frame? {
+            MovieFrame::Rgba(texture) => Some(texture),
+        }
+    }
+
+    /// The NV12 plane textures of the frame shown, for the next native frame to reuse.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn nv12_textures(&self) -> Option<(TextureId, TextureId)> {
+        match self.current.as_ref()?.frame? {
+            MovieFrame::Nv12 { y, uv } => Some((y, uv)),
+        }
     }
 
     /// A frame of the movie started with `serial` is wanted: it still plays.
-    #[cfg_attr(
-        not(target_arch = "wasm32"),
-        allow(dead_code, reason = "only the web page plays movies")
-    )]
     pub fn wants(&self, serial: u32) -> bool {
         serial == self.serial
             && self
@@ -151,16 +182,23 @@ impl Movies {
                 .is_some_and(|m| matches!(m.state, State::Waiting | State::Playing(_)))
     }
 
-    /// The player shows a frame, `seconds` into the movie, now in `texture`.
-    #[cfg_attr(
-        not(target_arch = "wasm32"),
-        allow(dead_code, reason = "only the web page plays movies")
-    )]
-    pub fn frame_shown(&mut self, texture: TextureId, width: u32, height: u32, seconds: f64) {
+    /// The web player shows a frame, `seconds` into the movie, now in `texture`.
+    #[cfg(target_arch = "wasm32")]
+    pub fn frame_shown(&mut self, texture: TextureId, seconds: f64) {
+        self.record_frame(MovieFrame::Rgba(texture), seconds);
+    }
+
+    /// The native player shows an NV12 frame, `seconds` into the movie, now in `(y, uv)`.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn frame_shown_nv12(&mut self, y: TextureId, uv: TextureId, seconds: f64) {
+        self.record_frame(MovieFrame::Nv12 { y, uv }, seconds);
+    }
+
+    fn record_frame(&mut self, frame: MovieFrame, seconds: f64) {
         let Some(movie) = &mut self.current else {
             return;
         };
-        movie.frame = Some((texture, width, height));
+        movie.frame = Some(frame);
         if matches!(movie.state, State::Waiting | State::Playing(_)) {
             let shown = movie.info.frame_at(seconds);
             movie.state = match movie.info.position(shown, movie.mode.looping) {
@@ -174,10 +212,6 @@ impl Movies {
     }
 
     /// The player reached the end of the file.
-    #[cfg_attr(
-        not(target_arch = "wasm32"),
-        allow(dead_code, reason = "only the web page plays movies")
-    )]
     pub fn ended(&mut self) {
         if let Some(movie) = &mut self.current {
             movie.state = State::Over;
@@ -185,10 +219,6 @@ impl Movies {
     }
 
     /// The player could not play it: the stand-in ends it.
-    #[cfg_attr(
-        not(target_arch = "wasm32"),
-        allow(dead_code, reason = "only the web page plays movies")
-    )]
     pub fn failed(&mut self) {
         if let Some(movie) = &mut self.current
             && movie.state == State::Waiting
@@ -230,7 +260,7 @@ impl Movies {
     /// for each layer after its backgrounds and characters): the first pair of
     /// [`vars::LAYERS`] at that layer with an opacity.
     pub fn layers(&self) -> impl Iterator<Item = (i32, u8)> + '_ {
-        let shown = self.place.playing && self.texture().is_some();
+        let shown = self.place.playing && self.current.as_ref().is_some_and(|m| m.frame.is_some());
         let pairs = &self.place.layers;
         pairs
             .iter()
@@ -255,30 +285,44 @@ impl Movies {
         let Some(movie) = &self.current else {
             return;
         };
-        let Some((texture, ..)) = movie.frame else {
+        let Some(frame) = movie.frame else {
             return;
         };
         let color = [255, 255, 255, alpha];
-        if movie.info.alpha {
-            let picture = [0.0, 0.0, 1.0, 0.5];
-            let mask = [0.0, 0.5, 1.0, 0.5];
-            let fade = Fade {
-                scale: 1.0,
-                offset: 0.0,
-            };
-            let quad = Quad::rect(SCREEN, picture, color);
-            batch.push_masked(texture, Blend::MaskedLuma(texture), quad, mask, fade);
-        } else {
-            let blend = if alpha == 255 {
-                Blend::Opaque
-            } else {
-                Blend::Alpha
-            };
-            batch.push(
-                texture,
-                blend,
-                Quad::rect(SCREEN, [0.0, 0.0, 1.0, 1.0], color),
-            );
+        match frame {
+            #[cfg(target_arch = "wasm32")]
+            MovieFrame::Rgba(texture) => {
+                if movie.info.alpha {
+                    let picture = [0.0, 0.0, 1.0, 0.5];
+                    let mask = [0.0, 0.5, 1.0, 0.5];
+                    let fade = Fade {
+                        scale: 1.0,
+                        offset: 0.0,
+                    };
+                    let quad = Quad::rect(SCREEN, picture, color);
+                    batch.push_masked(texture, Blend::MaskedLuma(texture), quad, mask, fade);
+                } else {
+                    let blend = if alpha == 255 {
+                        Blend::Opaque
+                    } else {
+                        Blend::Alpha
+                    };
+                    batch.push(
+                        texture,
+                        blend,
+                        Quad::rect(SCREEN, [0.0, 0.0, 1.0, 1.0], color),
+                    );
+                }
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            MovieFrame::Nv12 { y, uv } => {
+                let blend = if movie.info.alpha {
+                    Blend::MovieNv12Alpha(uv)
+                } else {
+                    Blend::MovieNv12(uv)
+                };
+                batch.push(y, blend, Quad::rect(SCREEN, [0.0, 0.0, 1.0, 1.0], color));
+            }
         }
     }
 }
@@ -311,17 +355,17 @@ mod tests {
         ));
         assert!(movies.wants(1));
         assert_eq!(movies.position(), None);
-        movies.frame_shown(TextureId(3), 1920, 1080, 0.0);
+        movies.frame_shown_nv12(TextureId(3), TextureId(4), 0.0);
         assert_eq!(
             movies.position().map(|p| (p.frame, p.frames)),
             Some((1, 180))
         );
         // The last frame is decoded, never shown: the movie is over at 178.
-        movies.frame_shown(TextureId(3), 1920, 1080, 178.0 / 30.0);
+        movies.frame_shown_nv12(TextureId(3), TextureId(4), 178.0 / 30.0);
         assert_eq!(movies.position(), None);
         let mut freed = Vec::new();
         movies.stop(&mut freed);
-        assert_eq!(freed, [TextureId(3)]);
+        assert_eq!(freed, [TextureId(3), TextureId(4)]);
         assert_eq!(movies.take_command(), Some(MovieCommand::Stop));
     }
 

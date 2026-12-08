@@ -222,9 +222,11 @@ sg0 verify  <USRDIR>                           # decompress every archive and ve
    release, vertical drag scroll, two-finger right-click tap, pinch zoom, and Android Back).
    The app reads no pad yet, so help's controller page shows an XInput pad with
    `Game.exe`'s default button mapping.
-7. **Movies (`sg0-movies`, `sg0-movie-convert`)**: `Game.exe` movie table, VM integration,
-   32-bit `.bk2` to `.mp4` converter, and web `<video>` playback (regular and alpha-stacked
-   overlay movies, 30 fps position sync, `SoundCut`, and movie volume) are complete.
+7. **Movies (`sg0-movies`, `sg0-movie-convert`, `sg0-movie-native`)**: `Game.exe` movie table,
+   VM integration, 32-bit `.bk2` to `.mp4` converter, web `<video>` playback, and native
+   hardware-accelerated MP4 (H.264 + AAC) playback on Windows (Media Foundation) and Android
+   (`libmediandk.so`) with zero-copy NV12 / NV12-alpha WGSL shaders, progressive HTTP(S) pack
+   streaming, shared `cpal` audio mixing, 30 fps position sync, `SoundCut`, and movie volume.
 8. **Android**: arm64 APK builds and boots with 48 kHz audio, touch input, and either local
    `USRDIR/` archives or remote HTTP(S) web pack streaming (`pack_url.txt` or build-time
    `SG0_PACK_URL`) with a persistent offline disk cache (`pack-cache/`) and 4 parallel loader
