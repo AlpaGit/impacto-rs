@@ -147,6 +147,7 @@ fn system_data_round_trips_byte_for_byte() {
         advance: true,
         ..Input::default()
     });
+    game.frame(Input::default());
     let image = game.vm.system_bytes().to_vec();
     assert!(game.vm.take_dirty().system);
 

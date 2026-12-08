@@ -335,6 +335,10 @@ pub(crate) struct SystemBox {
 pub(crate) struct Page {
     /// A line is shown and waits for the player.
     pub(crate) waiting: bool,
+    /// Frame on which `Mes` started the waiting line: unless fast-forwarding (`message.skip`),
+    /// `MesMain` waits at least one frame (`Game.exe` 0x47C620 state 1, Showing), so an
+    /// advance press that ended an earlier wait cannot skip a new line.
+    pub(crate) started_frame: u64,
     /// Its last present code forwards it by itself (0x19, 0x1A: kinds 4 and 5 of the page,
     /// 0x465BF0), after this wait of its own; no wait icon turns.
     pub(crate) forward: Option<u32>,

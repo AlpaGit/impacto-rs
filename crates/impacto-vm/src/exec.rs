@@ -424,6 +424,7 @@ impl Vm {
                 self.globals[vars::SW_LINEID + 2 * p] = i32::from(line);
                 self.globals[vars::SW_SCRIPTID + 2 * p] = script_id.0 as i32;
                 self.pages[p].waiting = true;
+                self.pages[p].started_frame = self.frame;
                 let read = self.line_read(script_id, line);
                 // The line for the backlog (0x47C113, 0x47C2C5): its voice operand, and the
                 // speaker of its voice, the animation operand when there is one, capped at 31.
@@ -501,7 +502,13 @@ impl Vm {
                     .is_some_and(|host| host.handles(Op::Phone, 2));
                 self.set_engine_flag(vars::SF_PHONEKEY, false);
                 if self.pages[page].waiting {
-                    if !self.line_ends(page) {
+                    // 0x47C620: on the frame `Mes` starts a line its glyphs begin fading in
+                    // (state 1, Showing) unless fast-forwarding (`message.skip` jumps straight
+                    // to state 2, 0x47C73E), so a press that ended an earlier wait cannot skip
+                    // a brand-new line.
+                    let showing =
+                        self.pages[page].started_frame == self.frame && !self.message.skip;
+                    if showing || !self.line_ends(page) {
                         self.set_engine_flag(vars::SF_PHONEKEY, phone);
                         // 0x47CA0B: the wait icon turns while the line waits, unless it
                         // forwards by itself. The game raises it once the text is all out,
@@ -535,6 +542,10 @@ impl Vm {
                     } else {
                         self.commit_backlog(page, ctx);
                     }
+                    // 0x47C620 (0x47CC08, 0x47CCB1, 0x47CCFA): ending a line yields the frame
+                    // so the next `Mes` runs on the following frame with fresh input (and
+                    // fast-forward advances at most one line per frame).
+                    return Ok(Flow::Block);
                 }
             }
             MessWindow => {

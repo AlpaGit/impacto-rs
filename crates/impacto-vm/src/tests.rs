@@ -202,6 +202,8 @@ fn a_line_waits_for_the_player() {
         ..Input::default()
     };
     run.frame(advance);
+    assert_eq!(run.global(5), 0);
+    run.frame(Input::default());
     assert_eq!(run.global(5), 1);
 }
 
@@ -649,6 +651,7 @@ fn a_muted_speaker_says_the_line_without_a_voice() {
             ..Input::default()
         },
     );
+    frame(&mut run, Input::default());
     assert_eq!(voices, [Some(77), None]);
 }
 
@@ -964,6 +967,8 @@ fn a_line_ends_on_the_advance_button_or_when_auto_mode_has_waited_it_out() {
         pressed: pad::A,
         ..Input::default()
     });
+    assert_eq!(run.global(1), 0);
+    run.frame(Input::default());
     assert_eq!(run.global(1), 1);
 
     // Six glyphs wait the shortest, 0x1A400: 140 frames at the default speed, then as
@@ -980,6 +985,8 @@ fn a_line_ends_on_the_advance_button_or_when_auto_mode_has_waited_it_out() {
         ..Input::default()
     });
     assert_eq!(run.global(1), 0, "the wait is out, the voice is not");
+    run.frame(Input::default());
+    assert_eq!(run.global(1), 0);
     run.frame(Input::default());
     assert_eq!(run.global(1), 1);
 }
@@ -1015,10 +1022,11 @@ fn a_forwarding_line_waits_its_own_time_then_goes_on() {
     a.ins(0x01, 0x0C, &[&[0], &e(0), &w(0)])
         .ins(0x01, 0x0D, &[&[0]]);
     a.set_global(1, 1).ins(0x00, 0x06, &[]);
-    // Code 0x19 with a wait of 0x900: three frames at the default auto speed.
+    // Code 0x19 with a wait of 0x900: one Showing frame, then three wait frames at the
+    // default auto speed, yielding the frame on end.
     let line = [MAYURI, &[0x19, 0x09, 0x00, 0xFF]].concat();
     let mut run = Run::new(vec![(6, a.script(&[&line]))]);
-    for _ in 0..2 {
+    for _ in 0..4 {
         run.frame(Input::default());
     }
     assert_eq!(run.global(1), 0);
@@ -1062,13 +1070,14 @@ fn lines_enter_the_backlog_when_their_page_is_committed() {
         backlog(run.frame(advance)).is_empty(),
         "the page keeps line 0"
     );
+    assert!(backlog(run.frame(Input::default())).is_empty());
     assert_eq!(
         backlog(run.frame(advance)),
-        [
-            "backlog Mayuri Some(7)",
-            "backlog Okarin None",
-            "backlog Mayuri None"
-        ]
+        ["backlog Mayuri Some(7)", "backlog Okarin None"]
+    );
+    assert_eq!(
+        backlog(run.frame(Input::default())),
+        ["backlog Mayuri None"]
     );
 }
 
@@ -1121,4 +1130,86 @@ fn reload_scripts_keeps_pending_strings_valid_and_stays_atomic_on_error() {
         .filter(|e| e.starts_with("backlog"))
         .collect();
     assert_eq!(backlog, ["backlog Okarin None"]);
+}
+
+#[test]
+fn one_press_ends_one_line_at_a_time_and_skip_advances_one_per_frame() {
+    let mut a = Asm::default();
+    a.label();
+    // Back-to-back Mes + MesMain with no Wait between them, as SG0_00_01 has.
+    a.set_global(vars::SW_GAMESTATE as i32, 1)
+        .set_global(vars::SW_GLOBALSYSMES as i32, 0xFF);
+    a.ins(0x00, 0x12, &[&e(1842)])
+        .ins(0x01, 0x0C, &[&[0], &e(0), &w(0)])
+        .ins(0x01, 0x0D, &[&[0]])
+        .ins(0x01, 0x0C, &[&[0], &e(0), &w(1)])
+        .ins(0x01, 0x0D, &[&[0]]);
+    a.set_global(1, 1).ins(0x00, 0x06, &[]);
+    let first = [MAYURI, &[0x03, 0xFF]].concat();
+    let second = [OKARIN, &[0x03, 0xFF]].concat();
+    let script = a.script(&[&first, &second]);
+
+    // One click ends line 1 and leaves line 2 waiting until a second press (pad::A).
+    let mut run = Run::new(vec![(6, script.clone())]);
+    assert_eq!(run.frame(Input::default()), ["line : Mayuri"]);
+    assert_eq!(
+        run.frame(Input {
+            mouse_pressed: 1,
+            ..Input::default()
+        }),
+        ["backlog Mayuri None"]
+    );
+    assert_eq!(run.frame(Input::default()), ["line : Okarin"]);
+    assert!(run.frame(Input::default()).is_empty());
+    assert_eq!(run.global(1), 0);
+    assert_eq!(
+        run.frame(Input {
+            pressed: pad::A,
+            ..Input::default()
+        }),
+        ["backlog Okarin None"]
+    );
+    assert_eq!(run.global(1), 0);
+    run.frame(Input::default());
+    assert_eq!(run.global(1), 1);
+
+    // Fast-forward (Ctrl held, action 0x32) advances cleanly at one line per frame.
+    let mut run = Run::new(vec![(6, script)]);
+    let skip = Input {
+        keys_held: 1 << 0x32,
+        ..Input::default()
+    };
+    assert_eq!(run.frame(skip), ["line : Mayuri", "backlog Mayuri None"]);
+    assert_eq!(run.global(1), 0);
+    assert_eq!(run.frame(skip), ["line : Okarin", "backlog Okarin None"]);
+    assert_eq!(run.global(1), 0);
+    run.frame(skip);
+    assert_eq!(run.global(1), 1);
+
+    // A click that ends KeyWait(1) does not also skip a brand-new line on the same frame.
+    let mut b = Asm::default();
+    b.label();
+    b.set_global(vars::SW_GAMESTATE as i32, 1)
+        .set_global(vars::SW_GLOBALSYSMES as i32, 0xFF);
+    b.ins(0x00, 0x12, &[&e(1842)])
+        .ins(0x00, 0x4C, &[&[0], &e(10)])
+        .ins(0x00, 0x4C, &[&[1]])
+        .ins(0x01, 0x0C, &[&[0], &e(0), &w(0)])
+        .ins(0x01, 0x0D, &[&[0]]);
+    b.set_global(1, 1).ins(0x00, 0x06, &[]);
+    let mut run = Run::new(vec![(6, b.script(&[&first]))]);
+    assert!(run.frame(Input::default()).is_empty());
+    assert_eq!(
+        run.frame(Input {
+            mouse_pressed: 1,
+            ..Input::default()
+        }),
+        ["line : Mayuri"]
+    );
+    run.frame(Input::default());
+    assert_eq!(
+        run.global(1),
+        0,
+        "the new line stays waiting for its own press"
+    );
 }
