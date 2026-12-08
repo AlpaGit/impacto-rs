@@ -4,7 +4,7 @@
 //! label 96)` of `_system.scx` gives, in 1280x720 units (scaled here to 1920x1080).
 
 use impacto_vm::save::{SaveKind, StorageRequest};
-use impacto_vm::{DrawItem, Input, MAX_THREADS, MoviePosition, Text, Vm, VmEvent, pad, vars};
+use impacto_vm::{DrawItem, Input, MAX_THREADS, Text, Vm, VmEvent, pad, vars};
 use sg0_menus::backlog::LineVoice;
 use sg0_menus::extras::MusicStatus;
 use sg0_menus::script::{SW_SYSMENUSHOW, SW_SYSMESALPHA};
@@ -18,6 +18,7 @@ use crate::font::{Font, Placed};
 use crate::hud::{self, Hud};
 use crate::layout::{DESIGN_HEIGHT, DESIGN_WIDTH};
 use crate::menu::{Backgrounds, Painter, Surfaces};
+use crate::movie::Movies;
 use crate::render::{Blend, Fade, Quad, QuadBatch, TextureId};
 use crate::screens::Screens;
 use crate::screens::{MusicRequest, RevRequest};
@@ -29,6 +30,8 @@ const LAYERS: usize = 8;
 /// Draw layers `Game.exe`'s scene walks (0x43F790): backgrounds and characters whose
 /// `PRI` or `PRI2` is one of them are drawn, in this order.
 const DRAW_LAYERS: std::ops::RangeInclusive<i32> = 0..=100;
+/// Layers the movie may be drawn at in a frame ([`sg0_movies::vars::LAYERS`]).
+const MOVIE_LAYERS: usize = 4;
 const WHITE: [u8; 4] = [255; 4];
 const HIGHLIGHT: [u8; 4] = [255, 230, 120, 255];
 
@@ -75,6 +78,8 @@ enum Mask {
 enum Item {
     Background(usize),
     Character(usize),
+    /// The movie at this opacity, after the layer's backgrounds and characters.
+    Movie(u8),
 }
 
 #[derive(Default, Clone, Copy, PartialEq)]
@@ -134,6 +139,7 @@ pub struct Scene<L> {
     pub hud: Hud,
     /// Lines that entered the backlog this frame, for the screens to lay out.
     pub backlog: BacklogQueue,
+    pub movies: Movies,
     /// The game's mouse mode and the pointer, which the HUD's buttons follow.
     pub mouse: (bool, Option<[f32; 2]>),
     /// Textures dropped this frame, freed by the owner of the renderer.
@@ -168,6 +174,7 @@ impl<L: Loader> Scene<L> {
             request: None,
             hud: Hud::default(),
             backlog: BacklogQueue::default(),
+            movies: Movies::default(),
             mouse: (false, None),
             freed: Vec::new(),
             pending: 0,
@@ -197,13 +204,8 @@ impl<L: Loader> Scene<L> {
                 tracing::info!(script = line.script.0, line = line.line, "line");
             }
             VmEvent::Choices(choices) => self.offer(choices),
-            // Movies do not play yet: report each one as over.
-            VmEvent::Movie { .. } => {
-                self.next.movie = Some(MoviePosition {
-                    frame: 1,
-                    frames: 1,
-                });
-            }
+            VmEvent::Movie { id, mode, .. } => self.movies.start(id, mode, &mut self.freed),
+            VmEvent::MovieStop => self.movies.stop(&mut self.freed),
             // The window fades with the open flag the VM sets (see `Dialogue::frame`).
             VmEvent::Storage(request) => self.storage = Some(request),
             VmEvent::Exit => self.request = Some(HostRequest::Exit),
@@ -430,6 +432,7 @@ impl<L: Loader> Scene<L> {
             layer.surface = vm.global(vars::SW_BG1SURF + slot).unwrap_or(-1);
         }
         // `Game.exe` 0x43F790 skips every character while this flag and this bit are set.
+        self.movies.follow(vm);
         let hidden = vm.flag(vars::SF_UIHIDDEN).unwrap_or(false)
             && vm.global(vars::SW_GAMESTATE).unwrap_or(0) & 2 != 0;
         let lips = match &mut self.sound {
@@ -615,6 +618,9 @@ impl<L: Loader> Scene<L> {
                         capturing = false;
                     }
                     self.paint(screens.menus(), batch, blocks);
+                    if screens.draws_extras() && self.movies.draws_over_extras() {
+                        self.movies.draw(batch, 255);
+                    }
                 }
                 DRAW_MESSAGE_BOX => self.paint(screens.message_box(), batch, blocks),
                 DRAW_HUD => {
@@ -721,7 +727,8 @@ impl<L: Loader> Scene<L> {
     pub fn compose_layers(&mut self, batch: &mut QuadBatch) {
         // Backgrounds then characters, each slot at `PRI` then `PRI2`, layer by layer; at
         // most 26 entries, sorted without allocating.
-        let mut items = [(i32::MAX, Item::Background(0), 0u8); 2 * (LAYERS + chara::SLOTS)];
+        let mut items =
+            [(i32::MAX, Item::Background(0), 0u8); 2 * (LAYERS + chara::SLOTS) + MOVIE_LAYERS];
         let mut count = 0;
         let mut add = |layers: [i32; 2], item: Item| {
             for (which, layer) in (0u8..).zip(layers) {
@@ -741,12 +748,19 @@ impl<L: Loader> Scene<L> {
                 add(character.params.layers, Item::Character(slot));
             }
         }
+        for (layer, alpha) in self.movies.layers() {
+            if DRAW_LAYERS.contains(&layer) {
+                items[count] = (layer, Item::Movie(alpha), 0);
+                count += 1;
+            }
+        }
         let items = &mut items[..count];
         items.sort_unstable();
         for &(_, item, _) in items.iter() {
             match item {
                 Item::Background(slot) => self.draw_background(batch, &self.layers[slot]),
                 Item::Character(slot) => self.characters[slot].compose(batch),
+                Item::Movie(alpha) => self.movies.draw(batch, alpha),
             }
         }
     }

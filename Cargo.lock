@@ -1796,6 +1796,7 @@ dependencies = [
  "pollster",
  "sg0-audio",
  "sg0-menus",
+ "sg0-movies",
  "thiserror 2.0.21",
  "tracing",
  "tracing-subscriber",

@@ -147,3 +147,11 @@ fn fs_masked(in: MaskedVaryings) -> @location(0) vec4f {
     // Premultiplied: scaling alpha scales the whole colour.
     return texel(in.uv) * in.color * alpha;
 }
+
+// As fs_masked, the mask's alpha read from its red channel (grey).
+@fragment
+fn fs_masked_luma(in: MaskedVaryings) -> @location(0) vec4f {
+    let m = textureSample(mask, mask_sampler, in.mask_uv).r;
+    let alpha = saturate(m * in.fade.x + in.fade.y);
+    return texel(in.uv) * in.color * alpha;
+}

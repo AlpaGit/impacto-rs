@@ -94,6 +94,8 @@ pub struct Screens {
     request: Option<HostRequest>,
     /// The system menu was drawn this frame: it shows the frame under it in its monitor.
     shows_scene: bool,
+    /// The extras were drawn this frame: the gallery's movie goes over them.
+    shows_extras: bool,
     /// This frame's input for the menus; the steps clear what they act on.
     input: MenuInput,
     /// What the menus and the message box drew this frame; their hit rectangles are what
@@ -138,6 +140,7 @@ impl Default for Screens {
             },
             request: None,
             shows_scene: false,
+            shows_extras: false,
             input: MenuInput::default(),
             menus: DrawList::with_capacity(LIST_CAPACITY),
             message_box: DrawList::with_capacity(SYSMES_CAPACITY),
@@ -180,6 +183,12 @@ impl Screens {
         self.display = display;
     }
 
+    /// The extras were drawn this frame (`Game.exe` 0x42BF10, which ends with the gallery's
+    /// movie).
+    pub fn draws_extras(&self) -> bool {
+        self.shows_extras
+    }
+
     /// The display the options asked for since the last call.
     pub fn take_request(&mut self) -> Option<HostRequest> {
         self.request.take()
@@ -191,6 +200,7 @@ impl Screens {
     pub fn draw_menus(&mut self, vm: &mut Vm) {
         self.menus.clear();
         self.shows_scene = false;
+        self.shows_extras = false;
         let shown = read_word(vm, SW_SYSMENUSHOW);
         let count = read_word(vm, SW_SYSMENUCT);
         let title = read_flag(vm, SF_TITLE);
@@ -256,6 +266,7 @@ impl Screens {
                     backgrounds: &self.backgrounds,
                 };
                 self.extras.draw(&vars, &data, &Texts(vm), &mut self.menus);
+                self.shows_extras = true;
             }
             // The extras' own screens 9 and 10 (`MovieMode`, `SoundMenu`) are never opened:
             // `_Startup_win.scx` jumps over them to `Album`.

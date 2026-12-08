@@ -128,13 +128,16 @@ pub enum Blend {
     /// Added to what is under it, scaled by its alpha (`Game.exe`'s blend mode 2: the
     /// menus' emblems and glowing buttons).
     Add,
+    /// Through a mask texture whose red channel is the alpha: the movies with alpha, whose
+    /// web pack files carry it as grey under the picture.
+    MaskedLuma(TextureId),
 }
 
 impl Blend {
     /// The mask of the masked modes, whose quads are in [`QuadBatch::masked`].
     pub fn mask(self) -> Option<TextureId> {
         match self {
-            Self::Masked(mask) | Self::MaskedAdd(mask) => Some(mask),
+            Self::Masked(mask) | Self::MaskedAdd(mask) | Self::MaskedLuma(mask) => Some(mask),
             _ => None,
         }
     }

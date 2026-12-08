@@ -16,6 +16,7 @@ mod hud;
 mod layout;
 mod menu;
 mod message_layout;
+mod movie;
 pub mod platform;
 mod render;
 mod scene;

@@ -9,6 +9,8 @@ let app = null;
 let size = null;
 let pumpQueued = false;
 let running = false;
+// The page found the pack's movies before the engine was up.
+let movies = false;
 
 // Tells the page once that the startup files are in and the game runs (or has stopped on a
 // message, which it draws itself). Until then the engine draws the loading progress.
@@ -48,6 +50,8 @@ function step(now) {
     report();
     const request = app.takeRequest();
     if (request) self.postMessage({ type: 'host', request });
+    const movie = app.takeMovie();
+    if (movie) self.postMessage({ type: 'movie', ...movie });
   }
   nextFrame(step);
 }
@@ -62,6 +66,7 @@ self.addEventListener('message', async ({ data }) => {
           data.canvas, data.pack ?? undefined, data.files ?? undefined,
           data.webgl, data.width, data.height, wake, seed);
         if (size) app.resize(size.width, size.height);
+        if (movies) app.setMoviePlayer(true);
         wake();
         nextFrame(step);
         self.postMessage({ type: 'ready', backend: app.backend() });
@@ -71,6 +76,18 @@ self.addEventListener('message', async ({ data }) => {
       break;
     case 'key':
       app?.key(data.code, data.down);
+      break;
+    case 'movies':
+      if (app) app.setMoviePlayer(true);
+      else movies = true;
+      break;
+    case 'movieFrame':
+      // The GPU has copied the frame when the call returns: its memory can go.
+      app?.movieFrame(data.serial, data.frame, data.time);
+      data.frame.close();
+      break;
+    case 'movieEnded':
+      app?.movieEnded(data.failed);
       break;
     case 'point':
       app?.point(data.x, data.y);

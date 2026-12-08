@@ -176,6 +176,28 @@ impl Sound {
                 }
             }
             VmEvent::SoundPause(paused) => self.controller.pause_sound(paused),
+            // A movie starts (0x47DDCB): the voices stop dead, and the effects unless the
+            // scripts keep them; their files on the way are dropped.
+            VmEvent::SoundCut { effects } => {
+                for n in 0..3u8 {
+                    self.waiting[Wait::Voice { n, looped: false }.slot()] = None;
+                    if let Some(voice) = Channel::voice(n) {
+                        self.controller.cut(voice);
+                    }
+                    if effects {
+                        let effect = Wait::Se {
+                            n,
+                            looped: false,
+                            prepare: false,
+                            fade: 0,
+                        };
+                        self.waiting[effect.slot()] = None;
+                        if let Some(se) = Channel::se(n) {
+                            self.controller.cut(se);
+                        }
+                    }
+                }
+            }
             VmEvent::SoundReset => {
                 self.waiting = [None; 8];
                 self.controller.reset();

@@ -27,6 +27,7 @@ impacto-vm = { path = "../impacto-vm" }
 sg0-audio = { path = "../sg0-audio" }
 # The game's glyph widths, shared with the menus so that both space text alike.
 sg0-menus = { path = "../sg0-menus" }
+sg0-movies = { path = "../sg0-movies" }
 thiserror.workspace = true
 tracing = "0.1"
 wgpu = { version = "31", default-features = false, features = ["std", "wgsl"] }
@@ -70,7 +71,7 @@ log = "0.4"
 tracing = { version = "0.1", features = ["log"] }
 wasm-bindgen = "=0.2.130"
 wasm-bindgen-futures = "0.4"
-web-sys = { version = "0.3", features = ["Blob", "DomException", "File", "IdbDatabase", "IdbFactory", "IdbObjectStore", "IdbOpenDbRequest", "IdbRequest", "IdbTransaction", "IdbTransactionMode", "OffscreenCanvas", "RequestCache", "RequestInit", "Response", "WorkerGlobalScope", "console"] }
+web-sys = { version = "0.3", features = ["Blob", "DomException", "File", "IdbDatabase", "IdbFactory", "IdbObjectStore", "IdbOpenDbRequest", "IdbRequest", "IdbTransaction", "IdbTransactionMode", "OffscreenCanvas", "RequestCache", "RequestInit", "Response", "WorkerGlobalScope", "console", "ImageBitmap", "VideoFrame"] }
 wgpu = { version = "31", default-features = false, features = ["webgpu", "webgl"] }
 
 [dev-dependencies]

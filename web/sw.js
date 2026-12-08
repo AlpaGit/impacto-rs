@@ -14,6 +14,8 @@ self.addEventListener('activate', (event) => event.waitUntil(self.clients.claim(
 self.addEventListener('fetch', (event) => {
   const request = event.request;
   if (request.method !== 'GET' || !request.url.startsWith(PACK)) return;
+  // Movies stream in ranges, which the cache cannot hold: straight to the network.
+  if (request.headers.has('range')) return;
   event.respondWith(request.url.endsWith('/manifest.txt')
     ? networkFirst(event, request)
     : cacheFirst(event, request));

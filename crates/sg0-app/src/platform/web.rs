@@ -21,6 +21,7 @@ use crate::assets::http::PackSource;
 use crate::assets::range::{RangeRead, RangeSource};
 use crate::assets::{Archive, EntryInfo, FileId, Loaded, Loader, Request, RgbaImage, Source};
 use crate::controls::Button;
+use crate::movie::MovieCommand;
 use crate::render;
 use crate::scene::{Display, HostRequest};
 
@@ -201,6 +202,61 @@ impl WebApp {
             HostRequest::Display(_) => "fullscreen-off",
         };
         Some(request.to_owned())
+    }
+
+    /// The page plays the pack's movies (it found their index).
+    #[wasm_bindgen(js_name = setMoviePlayer)]
+    pub fn set_movie_player(&mut self, on: bool) {
+        self.app.set_movie_player(on);
+    }
+
+    /// What the page's movie player should do since the last call: `{ play, loop, gain,
+    /// serial }` (the movie's id in the pack), `{ stop: true }`, or nothing.
+    #[wasm_bindgen(js_name = takeMovie)]
+    pub fn take_movie(&mut self) -> Option<js_sys::Object> {
+        let command = js_sys::Object::new();
+        let set = |key: &str, value: JsValue| {
+            // Setting a property of a plain object cannot fail.
+            let _ = js_sys::Reflect::set(&command, &JsValue::from_str(key), &value);
+        };
+        match self.app.take_movie()? {
+            MovieCommand::Play {
+                id,
+                looping,
+                gain,
+                serial,
+            } => {
+                set("play", JsValue::from(id));
+                set("loop", JsValue::from(looping));
+                set("gain", JsValue::from(gain));
+                set("serial", JsValue::from(serial));
+            }
+            MovieCommand::Stop => set("stop", JsValue::TRUE),
+        }
+        Some(command)
+    }
+
+    /// A frame, a `VideoFrame` or an `ImageBitmap`, of the movie `serial` names, `seconds`
+    /// into it. The page closes it after the call: the GPU has copied it by then.
+    #[wasm_bindgen(js_name = movieFrame)]
+    pub fn movie_frame(&mut self, serial: u32, frame: JsValue, seconds: f64) {
+        let source = match frame.dyn_into::<web_sys::VideoFrame>() {
+            Ok(frame) => wgpu::ExternalImageSource::VideoFrame(frame),
+            Err(other) => match other.dyn_into::<web_sys::ImageBitmap>() {
+                Ok(bitmap) => wgpu::ExternalImageSource::ImageBitmap(bitmap),
+                Err(_) => {
+                    tracing::warn!("movie frame of an unknown kind");
+                    return;
+                }
+            },
+        };
+        self.app.movie_frame(serial, source, seconds);
+    }
+
+    /// The page's movie ended (`failed`: it could not play it).
+    #[wasm_bindgen(js_name = movieEnded)]
+    pub fn movie_ended(&mut self, failed: bool) {
+        self.app.movie_ended(failed);
     }
 
     /// A key went down or up; `code` is the event's `code` ("KeyW", "Enter").

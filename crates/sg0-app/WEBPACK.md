@@ -31,7 +31,9 @@ qu'un paquet en cours de mise à jour reste cohérent.
 L'icône de la page vient du `Game.exe` de l'utilisateur, jamais de ce dépôt :
 `python tools/extract-icon.py <dossier-du-jeu> <dossier-du-paquet>` l'écrit dans le paquet.
 
-- `<archive>` est le nom du `.mpk` sans extension, en minuscules (`bg`, `system`, `voice`...).
+- `<archive>` est le nom du `.mpk` sans extension, en minuscules (`bg`, `system`, `voice`...),
+  ou `movie` pour les vidéos converties par `sg0-movie-convert` (les 33 fichiers `.bk2`,
+  indexés par leur numéro dans la table de `Game.exe`, voir `sg0-movies`).
 - `<hash>` est le XXH3 128 bits du contenu du fichier, en 32 chiffres hexadécimaux
   minuscules. Un nom désigne donc toujours le même contenu : ces fichiers peuvent être mis en
   cache pour toujours (`Cache-Control: immutable`), et deux entrées identiques n'en font
@@ -84,6 +86,8 @@ sg0-pack-index 1
 | Format | Contenu |
 |---|---|
 | `orig` | les octets de l'entrée tels que le jeu les a, après décompression MPK |
+| `mp4` | vidéo MP4 H.264 4:2:0 (BT.709, plage limitée) à la cadence du Bink, AAC 48 kHz stéréo si la vidéo a du son, `moov` en tête (`-movflags +faststart`) |
+| `mp4-alpha` | comme `mp4`, deux fois plus haut : l'image droite en haut, son canal alpha en niveaux de gris en bas (`imv005` à `imv007`) |
 
 Le champ `format` permet un encodage différent par entrée : un réencodage plus léger
 (WebP, textures GPU ASTC ou ETC2...) ajoutera ses propres valeurs, avec des mesures. Un
@@ -105,6 +109,8 @@ python web/serve.py --pack <dossier-du-paquet>  # http://127.0.0.1:8080/
 construite de la branche suivie.
 
 Les deux envoient la copie `.gz` d'une entrée quand elle existe et que le navigateur accepte
-gzip. Un autre serveur fait de même avec sa fonction de fichiers précompressés :
-`gzip_static on;` pour nginx, `file_server { precompressed gzip }` pour Caddy. Sans elle, le
-jeu marche aussi, il télécharge seulement plus.
+gzip, et répondent aux requêtes par plages d'octets (`Range` / `206 Partial Content`) dont
+`<video>` a besoin pour streamer les vidéos. Un autre serveur fait de même avec sa fonction de
+fichiers précompressés (`gzip_static on;` pour nginx, `file_server { precompressed gzip }` pour
+Caddy) et les plages d'octets activées (elles le sont par défaut sur nginx et Caddy). Sans
+précompression, le jeu marche aussi, il télécharge seulement plus.

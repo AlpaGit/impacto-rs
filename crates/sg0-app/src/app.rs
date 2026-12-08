@@ -101,6 +101,8 @@ pub struct App<L> {
     /// Where the save data is kept; `None` keeps it in memory (offline capture).
     store: Option<Box<dyn SaveStore>>,
     thumbnails: Thumbnails,
+    /// The platform plays the movies ([`Self::set_movie_player`]).
+    movie_player: bool,
     dirty: bool,
 }
 
@@ -150,6 +152,7 @@ impl<L: Loader> App<L> {
             controls: Controls::default(),
             store,
             thumbnails: Thumbnails::default(),
+            movie_player: false,
             dirty: true,
         };
         app.compose();
@@ -241,6 +244,7 @@ impl<L: Loader> App<L> {
                     vm.set_local_time(store.now());
                 }
                 let mut input = std::mem::take(&mut scene.next);
+                input.movie = scene.movies.position();
                 let pad = self.controls.frame();
                 input.held |= pad.held;
                 input.pressed |= pad.pressed;
@@ -372,6 +376,51 @@ impl<L: Loader> App<L> {
             self.dirty |= game.scene.accept();
         }
         self.redraw_needed()
+    }
+
+    /// The platform plays the movies (the web page, with a pack that has them); without
+    /// one each movie ends as it starts.
+    #[cfg(target_arch = "wasm32")]
+    pub fn set_movie_player(&mut self, on: bool) {
+        self.movie_player = on;
+        if let Some(State::Running(game)) = &mut self.state {
+            game.scene.movies.player = on;
+        }
+    }
+
+    /// What the movie player should do since the last call.
+    #[cfg(target_arch = "wasm32")]
+    pub fn take_movie(&mut self) -> Option<crate::movie::MovieCommand> {
+        match &mut self.state {
+            Some(State::Running(game)) => game.scene.movies.take_command(),
+            _ => None,
+        }
+    }
+
+    /// The movie player shows a frame of the movie started with `serial`, `seconds` into
+    /// it. One of a movie stopped since is left out.
+    #[cfg(target_arch = "wasm32")]
+    pub fn movie_frame(&mut self, serial: u32, source: wgpu::ExternalImageSource, seconds: f64) {
+        if let Some(State::Running(game)) = &mut self.state
+            && game.scene.movies.wants(serial)
+        {
+            let movies = &mut game.scene.movies;
+            let (texture, width, height) = self.renderer.external_frame(movies.texture(), source);
+            movies.frame_shown(texture, width, height, seconds);
+            self.dirty = true;
+        }
+    }
+
+    /// The movie player reached the end of the file, or could not play it.
+    #[cfg(target_arch = "wasm32")]
+    pub fn movie_ended(&mut self, failed: bool) {
+        if let Some(State::Running(game)) = &mut self.state {
+            if failed {
+                game.scene.movies.failed();
+            } else {
+                game.scene.movies.ended();
+            }
+        }
     }
 
     /// What the scripts asked of the platform since the last call: quit, or swap full
@@ -615,6 +664,7 @@ impl<L: Loader> App<L> {
                         self.dirty = true;
                         let sound = self.sound.take().map(Sound::new);
                         let mut scene = Scene::new(loader, font, self.debug, sound);
+                        scene.movies.player = self.movie_player;
                         if let (Some(_), Some(id)) = (&scene.sound, startup.wavtable) {
                             scene.loader.request(Request::Bytes(Archive::SYSTEM, id));
                             scene.pending += 1;

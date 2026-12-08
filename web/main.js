@@ -59,13 +59,153 @@ if (params.has('folder')) {
   });
 } else {
   const pack = new URL(params.get('pack') ?? 'pack/', location.href).href;
-  serviceWorker(pack).then(() => start({ pack }));
+  serviceWorker(pack).then(() => {
+    start({ pack });
+    loadMovies(pack);
+  });
 }
+
+// Movies: the pack's `movie` archive (WEBPACK.md), played by a <video> kept out of sight.
+// Each frame it shows goes to the engine, which draws it among the scene's layers; the video
+// plays the sound itself, at the game's movie volume. Without the archive (a picked folder
+// holds Bink files) the engine ends each movie as it starts.
+let movieUrls = null;
+async function loadMovies(pack) {
+  try {
+    const manifestResp = await fetch(new URL('manifest.txt', pack), { cache: 'no-cache' });
+    if (!manifestResp.ok) return;
+    const manifest = await manifestResp.text();
+    const entry = manifest.split('\n').find((line) => line.startsWith('movie '));
+    if (!entry) return;
+    const indexUrl = new URL(entry.slice('movie '.length).trim(), pack);
+    const indexResp = await fetch(indexUrl);
+    if (!indexResp.ok) return;
+    const index = await indexResp.text();
+    // After its header line: id, size, format, file, original name, tab separated.
+    const urls = new Map();
+    for (const row of index.split('\n').slice(1)) {
+      const [id, , , file] = row.split('\t');
+      if (file) urls.set(Number(id), new URL(file, indexUrl).href);
+    }
+    movieUrls = urls;
+    worker.postMessage({ type: 'movies' });
+  } catch (error) {
+    console.warn('no movies:', error);
+  }
+}
+
+const video = document.createElement('video');
+video.crossOrigin = 'anonymous';
+video.playsInline = true;
+video.preload = 'auto';
+let moviePlaying = false;
+// The engine's number for the movie playing, which its frames carry back.
+let movieSerial = 0;
+let movieFrameHandle = null;
+let lastMovieTime = -1;
+
+function movieEnded(failed) {
+  if (moviePlaying) worker.postMessage({ type: 'movieEnded', failed });
+}
+
+function sendMovieFrame(time) {
+  if (!moviePlaying || video.readyState < 2 || video.videoWidth === 0) return;
+  // A VideoFrame goes to the GPU without a copy; browsers without it get an ImageBitmap.
+  if (typeof VideoFrame === 'function') {
+    const frame = new VideoFrame(video, { timestamp: Math.round(time * 1e6) });
+    worker.postMessage({ type: 'movieFrame', serial: movieSerial, frame, time }, [frame]);
+  } else {
+    const serial = movieSerial;
+    createImageBitmap(video).then((frame) => {
+      worker.postMessage({ type: 'movieFrame', serial, frame, time }, [frame]);
+    });
+  }
+}
+
+// One call per frame the video presents, with its time in the movie.
+function watchMovieFrames(serial) {
+  if (!moviePlaying || serial !== movieSerial) return;
+  if ('requestVideoFrameCallback' in video) {
+    movieFrameHandle = video.requestVideoFrameCallback((now, meta) => {
+      movieFrameHandle = null;
+      if (!moviePlaying || serial !== movieSerial) return;
+      sendMovieFrame(meta.mediaTime);
+      watchMovieFrames(serial);
+    });
+  } else {
+    movieFrameHandle = requestAnimationFrame(() => {
+      movieFrameHandle = null;
+      if (!moviePlaying || serial !== movieSerial) return;
+      if (video.currentTime !== lastMovieTime && video.readyState >= 2) {
+        lastMovieTime = video.currentTime;
+        sendMovieFrame(lastMovieTime);
+      }
+      watchMovieFrames(serial);
+    });
+  }
+}
+
+function playMovie({ play, loop, gain, serial }) {
+  stopMovie();
+  const url = movieUrls?.get(play);
+  movieSerial = serial;
+  moviePlaying = true;
+  lastMovieTime = -1;
+  if (!url) {
+    movieEnded(true);
+    moviePlaying = false;
+    return;
+  }
+  video.muted = false;
+  video.src = url;
+  video.loop = loop;
+  video.volume = Math.min(1, gain);
+  video.play().catch((error) => {
+    // Before the player's first gesture, browsers allow muted playback only: play muted and
+    // unmute on the first click or key (in startAudio).
+    if (error?.name === 'NotAllowedError' && !video.muted) {
+      video.muted = true;
+      return video.play();
+    }
+    throw error;
+  }).catch((error) => {
+    console.warn('movie:', error);
+    movieEnded(true);
+    stopMovie();
+  });
+  watchMovieFrames(serial);
+}
+
+function stopMovie() {
+  if (!moviePlaying) return;
+  moviePlaying = false;
+  if (movieFrameHandle !== null) {
+    if ('cancelVideoFrameCallback' in video) video.cancelVideoFrameCallback(movieFrameHandle);
+    else cancelAnimationFrame(movieFrameHandle);
+    movieFrameHandle = null;
+  }
+  video.pause();
+  video.removeAttribute('src');
+  video.load();
+}
+
+video.addEventListener('ended', () => movieEnded(false));
+video.addEventListener('error', () => {
+  movieEnded(true);
+  stopMovie();
+});
+// The game stops while the page is hidden; so does its movie.
+document.addEventListener('visibilitychange', () => {
+  if (!moviePlaying) return;
+  if (document.hidden) video.pause();
+  else video.play().catch((error) => console.warn('movie:', error));
+});
 
 // Browsers start audio only after a gesture: the first click or key opens the AudioContext
 // and its worklet, which then pulls the game's sound from the worker.
 let audio = null;
 function startAudio() {
+  if (moviePlaying && video.muted) video.muted = false;
   if (audio) return;
   try {
     // The rate the engine mixes at (AUDIO_RATE in platform/web.rs).
@@ -140,6 +280,11 @@ new ResizeObserver(() => {
 }).observe(canvas);
 
 worker.addEventListener('message', ({ data }) => {
+  if (data.type === 'movie') {
+    if (data.stop) stopMovie();
+    else playMovie(data);
+    return;
+  }
   // What the game asks of the page: to quit, or to swap full screen and window.
   if (data.type === 'host') {
     if (data.request === 'exit') {

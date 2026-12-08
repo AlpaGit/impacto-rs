@@ -97,7 +97,7 @@ pub struct Renderer {
     device: wgpu::Device,
     queue: wgpu::Queue,
     /// One pipeline per [`Blend`] mode, in [`Self::pipeline`]'s order.
-    pipelines: [wgpu::RenderPipeline; 9],
+    pipelines: [wgpu::RenderPipeline; 10],
     bind_layout: wgpu::BindGroupLayout,
     /// [`TexInfo`] for premultiplied textures, then for straight ones; shared by every bind
     /// group.
@@ -305,6 +305,7 @@ impl Renderer {
             pipeline(premultiplied, "fs_masked", true),
             pipeline(additive, "fs_main", false),
             pipeline(additive, "fs_masked", true),
+            pipeline(premultiplied, "fs_masked_luma", true),
         ];
         let sampler = |filter| {
             device.create_sampler(&wgpu::SamplerDescriptor {
@@ -350,6 +351,7 @@ impl Renderer {
             Blend::Masked(_) => 6,
             Blend::Add => 7,
             Blend::MaskedAdd(_) => 8,
+            Blend::MaskedLuma(_) => 9,
         }
     }
 
@@ -423,6 +425,70 @@ impl Renderer {
             rgba,
         );
         self.insert(texture, filter, false)
+    }
+
+    /// Copies a frame the page decoded (a movie's) into a texture, `reuse` when it has the
+    /// frame's size. The GPU copies it; nothing goes through memory.
+    #[cfg(target_arch = "wasm32")]
+    pub fn external_frame(
+        &mut self,
+        reuse: Option<TextureId>,
+        source: wgpu::ExternalImageSource,
+    ) -> (TextureId, u32, u32) {
+        let (width, height) = (source.width(), source.height());
+        let size = wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        };
+        let id = match reuse {
+            Some(id)
+                if self.textures[id.0 as usize]
+                    .as_ref()
+                    .is_some_and(|t| t.texture.size() == size) =>
+            {
+                id
+            }
+            _ => {
+                if let Some(id) = reuse {
+                    self.remove(id);
+                }
+                let texture = self.device.create_texture(&wgpu::TextureDescriptor {
+                    label: Some("movie"),
+                    size,
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: self.texture_format,
+                    // The copy writes it as a render target would.
+                    usage: wgpu::TextureUsages::TEXTURE_BINDING
+                        | wgpu::TextureUsages::COPY_DST
+                        | wgpu::TextureUsages::RENDER_ATTACHMENT,
+                    view_formats: &[],
+                    texture_binding_view_dimension: None,
+                });
+                self.insert(texture, Filter::Linear, false)
+            }
+        };
+        if let Some(t) = &self.textures[id.0 as usize] {
+            self.queue.copy_external_image_to_texture(
+                &wgpu::CopyExternalImageSourceInfo {
+                    source,
+                    origin: wgpu::Origin2d::ZERO,
+                    flip_y: false,
+                },
+                wgpu::CopyExternalImageDestInfo {
+                    texture: &t.texture,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                    color_space: wgpu::PredefinedColorSpace::Srgb,
+                    premultiplied_alpha: true,
+                },
+                size,
+            );
+        }
+        (id, width, height)
     }
 
     /// A coverage texture (one byte per pixel, as [`Blend::Text`] reads it), empty until
