@@ -78,6 +78,8 @@ const SF_OPEN: usize = 2600;
 const SF_THIRD_APP: usize = 2602;
 const SF_CLOSE_KEEP: usize = 2603;
 const SF_CLOSE: usize = 2604;
+/// `Phone(4)` scrolls RINE while the story goes on beside the phone.
+const SF_RINE_SCROLL: usize = 2609;
 /// A RINE message came in.
 const SF_NEW_MESSAGE: usize = 2741;
 /// Special screens in place of the home screen.
@@ -227,6 +229,15 @@ impl PhoneScreen {
             input.middle_click = false;
         }
         request
+    }
+
+    /// `Phone(4)` (`Game.exe` 0x470A10): scrolls RINE while the phone stays open beside the
+    /// story (`$W[6601]` non-zero, flag 2609 set, mode 7), without taking cancel or close
+    /// keys.
+    pub fn scroll_rine(&self, vars: &mut impl ScriptVars, input: &mut MenuInput) {
+        if vars.work(sw::SLIDE) != 0 && vars.flag(SF_RINE_SCROLL) && vars.work(sw::MODE) == 7 {
+            rine::update_view(vars, input, false);
+        }
     }
 
     /// `Game.exe` 0x46B870 then 0x46BC00: the screen first drawn into a texture when it
@@ -408,11 +419,11 @@ fn phone_text(tables: &PhoneTables, n: u16) -> StrRef {
     }
 }
 
-/// L2 and R2 together, a key (the keyboard's action 62, `Game.exe` 0x46B010) or the middle
-/// button put the phone away, from any screen; the press is used up.
+/// L2 or R2 (`pad::CUSTOM[22]`, 0xC00) or the middle button put the phone away, from any
+/// screen; the press is used up. `Game.exe` also polls keyboard action 0x3E (0x46B010),
+/// which `0x46B0C0` never binds, so it is always false.
 fn close_keys(vars: &mut impl ScriptVars, input: &mut MenuInput) -> bool {
-    // TEMP: also take keyboard action 62 once MenuInput carries the keyboard actions (waits for: sg0-app to fill a new MenuInput::keys_pressed)
-    if input.pressed & pad::CUSTOM[22] != pad::CUSTOM[22] && !input.middle_click {
+    if input.pressed & pad::CUSTOM[22] == 0 && !input.middle_click {
         return false;
     }
     for flag in [2617, SF_CLOSE_KEEP, SF_CLOSE] {
@@ -620,5 +631,72 @@ mod tests {
         // Home: back is the right click, which puts the phone away at once (0x4712A0).
         tap(&mut screen, &mut vars, &phone, (LAYER_BACK, 0));
         assert!(vars.flag(SF_CLOSE));
+    }
+
+    #[test]
+    fn phone_4_scrolls_rine_only_when_open_in_rine_with_flag_2609() {
+        let screen = PhoneScreen::new(Language::English);
+        let mut vars = Vars::new();
+        vars.set_work(6652, 100);
+        vars.set_work(6653, 300);
+
+        // Missing any of slide != 0, flag 2609, or mode 7 does nothing.
+        let mut down = MenuInput {
+            wheel: -1,
+            ..MenuInput::default()
+        };
+        screen.scroll_rine(&mut vars, &mut down);
+        assert_eq!(vars.work(6652), 100);
+
+        vars.set_work(sw::SLIDE, 29);
+        vars.set_work(sw::MODE, 7);
+        screen.scroll_rine(&mut vars, &mut down);
+        assert_eq!(vars.work(6652), 100);
+
+        vars.set_flag(SF_RINE_SCROLL, true);
+        vars.set_work(sw::MODE, 1);
+        screen.scroll_rine(&mut vars, &mut down);
+        assert_eq!(vars.work(6652), 100);
+
+        // All three set: wheel and held directions scroll, cancel/close keys are ignored.
+        vars.set_work(sw::MODE, 7);
+        let mut input = MenuInput {
+            wheel: -1,
+            pressed: pad::B | pad::L2,
+            right_click: true,
+            ..MenuInput::default()
+        };
+        screen.scroll_rine(&mut vars, &mut input);
+        assert_eq!(vars.work(6652), 136);
+        assert_eq!(vars.work(sw::MODE), 7);
+        assert!(!vars.flag(SF_CLOSE));
+        assert_eq!(input.pressed, pad::B | pad::L2);
+
+        let mut up = MenuInput {
+            held: pad::UP,
+            ..MenuInput::default()
+        };
+        screen.scroll_rine(&mut vars, &mut up);
+        assert_eq!(vars.work(6652), 124);
+    }
+
+    #[test]
+    fn either_l2_or_r2_closes_the_phone_and_consumes_its_bit() {
+        let phone = Phone::default();
+        let mut screen = PhoneScreen::new(Language::English);
+        for key in [pad::L2, pad::R2] {
+            let mut vars = Vars::new();
+            vars.set_work(sw::SLIDE, 29);
+            vars.set_work(sw::MODE, 1);
+            let mut input = MenuInput {
+                pressed: key,
+                ..MenuInput::default()
+            };
+            screen.update(&mut vars, &phone, &mut Silent, &mut input, &[]);
+            assert!(vars.flag(SF_CLOSE));
+            assert!(vars.flag(SF_CLOSE_KEEP));
+            assert!(vars.flag(2617));
+            assert_eq!(input.pressed & pad::CUSTOM[22], 0);
+        }
     }
 }

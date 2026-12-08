@@ -28,10 +28,11 @@ const SF_RINGING: usize = 2630;
 const SLIDE: i32 = 15;
 const ROWS: usize = 2;
 
-/// The phone's ringing channel (`Game.exe` channel `[0xDDE0F0]`, which the ringtone picker
-/// writes directly).
+/// The phone's ringing channel (`Game.exe` channel `[0xDDE0F0]`, the secondary BGM channel,
+/// playing from `bgm.mpk`; while flag 2630 is set, `0x487A50` ducks the active BGM channel
+/// `[0xDDE0EC]` to 40%).
 pub trait PhoneSound {
-    /// Rings sound `id` of the ringtone table, looping.
+    /// Rings track `id` of `bgm.mpk` (from the ringtone table), looping.
     fn ring(&mut self, id: u16);
     fn stop_ring(&mut self);
 }
