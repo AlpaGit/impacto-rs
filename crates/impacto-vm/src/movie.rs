@@ -62,6 +62,11 @@ impl Vm {
         self.set_engine_flag(vars::SF_MOVIECANCEL + channel, false);
         self.movie_channel = Some(channel);
         self.movie_shown = false;
+        // Before the first decoded frame, `Game.exe` 0x42F0A0 returns 0 and 0x42EBB0 returns
+        // 0x7FFFFFFF; clear any previous movie's counts immediately so scripts never read stale
+        // totals.
+        self.globals[vars::SW_MOVIEFRAME] = 0;
+        self.globals[vars::SW_MOVIETOTALFRAME] = i32::MAX;
         (ctx.events)(VmEvent::Movie {
             id: movie,
             // Modes in use are below 40, views below 11.

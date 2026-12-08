@@ -328,6 +328,7 @@ fn movies_follow_the_player() {
     run.frame(Input::default());
     assert_eq!(run.vm.flag(vars::SF_MOVIE_DRAWWAIT), Some(true));
     assert_eq!(run.global(vars::SW_MOVIEFRAME), 0);
+    assert_eq!(run.global(vars::SW_MOVIETOTALFRAME), i32::MAX);
     assert_eq!(run.vm.flag(vars::SF_MOVIEPLAY), Some(true));
     let playing = Input {
         movie: Some(MoviePosition {
@@ -1212,4 +1213,76 @@ fn one_press_ends_one_line_at_a_time_and_skip_advances_one_per_frame() {
         0,
         "the new line stays waiting for its own press"
     );
+}
+
+#[test]
+fn a_loading_movie_does_not_cut_off_the_startup_intro_loop() {
+    let mut a = Asm::default();
+    // Seed stale counts from an earlier finished movie, then mirror `_Startup_win.scx` 0xcfa:
+    //   PlayMovie(1, 0, 32, 1)
+    //   label 1: Wait(1); MovieMain(3); If($W[6345] <= $W[6343] + 6, label 2);
+    //            FlagOnJump(1, SF_MOVIEPLAY, label 1)
+    //   label 2: $W[1] = 1; Halt
+    a.label();
+    a.set_global(vars::SW_MOVIEFRAME as i32, 120)
+        .set_global(vars::SW_MOVIETOTALFRAME as i32, 120)
+        .ins(0x01, 0x22, &[&[1], &[0], &e(32), &e(1)]);
+    let loop_label = a.label();
+    let fade_label = loop_label + 1;
+    let near_end = expr(&[
+        op(0x28, 9),
+        imm(vars::SW_MOVIETOTALFRAME as i32),
+        op(0x0E, 4),
+        op(0x28, 9),
+        imm(vars::SW_MOVIEFRAME as i32),
+        op(0x03, 6),
+        imm(6),
+    ]);
+    a.ins(0x00, 0x05, &[&e(1)])
+        .ins(0x01, 0x23, &[&[3]])
+        .ins(0x00, 0x0A, &[&[1], &near_end, &w(fade_label)])
+        .ins(
+            0x00,
+            0x10,
+            &[&[1], &e(vars::SF_MOVIEPLAY as i32), &w(loop_label)],
+        );
+    assert_eq!(a.label(), fade_label);
+    a.set_global(1, 1).ins(0x00, 0x06, &[]);
+
+    let mut run = Run::new(vec![(6, a.script(&[]))]);
+    // PlayMovie clears any stale frame/total immediately to 0 and i32::MAX (Game.exe 0x42F0A0/0x42EBB0).
+    run.frame(Input::default());
+    assert_eq!(run.global(vars::SW_MOVIEFRAME), 0);
+    assert_eq!(run.global(vars::SW_MOVIETOTALFRAME), i32::MAX);
+    assert_eq!(run.vm.flag(vars::SF_MOVIE_DRAWWAIT), Some(true));
+
+    // Many loading frames with no decoded frame yet must never trip `total <= frame + 6`.
+    for _ in 0..10 {
+        run.frame(Input::default());
+        assert_eq!(run.vm.flag(vars::SF_MOVIE_DRAWWAIT), Some(true));
+        assert_eq!(run.vm.flag(vars::SF_MOVIEPLAY), Some(true));
+        assert_eq!(run.global(vars::SW_MOVIEFRAME), 0);
+        assert_eq!(run.global(vars::SW_MOVIETOTALFRAME), i32::MAX);
+        assert_eq!(run.global(1), 0, "intro cut off while still loading");
+    }
+
+    // First decoded frame clears DRAWWAIT and fills the real total; still before fade window.
+    let at = |frame| Input {
+        movie: Some(MoviePosition { frame, frames: 300 }),
+        ..Input::default()
+    };
+    run.frame(at(0));
+    assert_eq!(run.vm.flag(vars::SF_MOVIE_DRAWWAIT), Some(false));
+    assert_eq!(run.global(vars::SW_MOVIETOTALFRAME), 300);
+    assert_eq!(run.global(1), 0);
+
+    // One frame before the 6-frame fade window: still in the loop.
+    run.frame(at(293));
+    run.frame(at(293));
+    assert_eq!(run.global(1), 0);
+
+    // Reaching `frames - 6` (294 + 6 >= 300) jumps to the fade-out label.
+    run.frame(at(294));
+    run.frame(at(294));
+    assert_eq!(run.global(1), 1);
 }

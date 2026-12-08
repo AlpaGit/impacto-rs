@@ -824,8 +824,12 @@ impl Vm {
                 self.set_engine_flag(vars::SF_MOVIEPLAY + channel, false);
                 self.movie_channel = None;
             }
-            // Still loading: the game's frame word reads its first frame, 0.
-            None => self.globals[vars::SW_MOVIEFRAME] = 0,
+            // Still loading: `Game.exe` 0x42F0A0 returns 0 and 0x42EBB0 returns 0x7FFFFFFF
+            // until the player reaches state 5 (playing).
+            None => {
+                self.globals[vars::SW_MOVIEFRAME] = 0;
+                self.globals[vars::SW_MOVIETOTALFRAME] = i32::MAX;
+            }
         }
     }
 
