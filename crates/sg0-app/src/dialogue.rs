@@ -147,15 +147,6 @@ impl Dialogue {
         self.waits = true;
     }
 
-    /// A system message: shown whole at once.
-    pub fn message(&mut self, font: &Font, text: Text<'_>) {
-        font.layout(text, TEXT_ORIGIN, TEXT, &mut self.line);
-        self.alphas.clear();
-        self.alphas.resize(self.line.len(), 255);
-        self.name.clear();
-        self.name_units = 0;
-    }
-
     /// The window closed: its line goes.
     pub fn clear(&mut self) {
         self.line.clear();

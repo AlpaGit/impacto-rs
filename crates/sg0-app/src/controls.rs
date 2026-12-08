@@ -169,11 +169,17 @@ pub struct Controls {
     repeat: PadRepeat,
 }
 
-/// One frame of input: the pad as the scripts read it and what the menus read.
+/// One frame of input: the pad, the keyboard actions and the mouse as the scripts read them,
+/// and what the menus read.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Frame {
     pub held: u32,
     pub pressed: u32,
+    /// Keyboard actions held and pressed, a bit each (`Game.exe` 0x46AFD0, 0x46B010).
+    pub keys_held: u64,
+    pub keys_pressed: u64,
+    /// Mouse buttons pressed, [`Button`] bits (0x32FC7A0).
+    pub mouse_pressed: u8,
     pub menu: MenuInput,
 }
 
@@ -239,6 +245,7 @@ impl Controls {
         }
         let (repeated, fast) = self.repeat.frame(held);
         let primary = 1 << Button::Primary as u8;
+        let (keys_held, keys_pressed, mouse_pressed) = (self.held, self.went_down, self.clicked);
         let menu = MenuInput {
             held,
             pressed,
@@ -259,6 +266,9 @@ impl Controls {
         Frame {
             held,
             pressed,
+            keys_held,
+            keys_pressed,
+            mouse_pressed,
             menu,
         }
     }

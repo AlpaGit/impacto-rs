@@ -14,6 +14,7 @@ use crate::font::{Font, Placed};
 use crate::layout::{DESIGN_HEIGHT, DESIGN_WIDTH};
 use crate::menu::{Painter, Surfaces};
 use crate::render::{Blend, Fade, Quad, QuadBatch, TextureId};
+use crate::screens::Screens;
 use crate::sound::Sound;
 use crate::text;
 
@@ -109,8 +110,6 @@ pub struct Scene<L> {
     fill_alpha: i32,
     choices: Vec<Choice>,
     selected: usize,
-    /// The VM waits for a click without a line (a system message).
-    message_waits: bool,
     /// Input for the next VM frame.
     pub next: Input,
     /// The scripts wait for this from the save data's store.
@@ -140,7 +139,6 @@ impl<L: Loader> Scene<L> {
             fill_alpha: 0,
             choices: Vec::new(),
             selected: 0,
-            message_waits: false,
             next: Input::default(),
             storage: None,
             freed: Vec::new(),
@@ -171,16 +169,6 @@ impl<L: Loader> Scene<L> {
                 tracing::info!(script = line.script.0, line = line.line, "line");
             }
             VmEvent::Choices(choices) => self.offer(choices),
-            VmEvent::SystemMessage { messages, choices } => {
-                if let Some(first) = messages.first() {
-                    self.dialogue.message(&self.font, *first);
-                }
-                if choices.is_empty() {
-                    self.message_waits = true;
-                } else {
-                    self.offer(choices);
-                }
-            }
             // Movies do not play yet: report each one as over.
             VmEvent::Movie { .. } => {
                 self.next.movie = Some(MoviePosition {
@@ -419,9 +407,18 @@ impl<L: Loader> Scene<L> {
 
     /// A thread of the frame draws the menus (draw type 10).
     pub fn draws_menus(&self) -> bool {
+        self.draws_kind(DRAW_MENUS)
+    }
+
+    /// A thread of the frame draws the message box (draw type 11).
+    pub fn draws_message_box(&self) -> bool {
+        self.draws_kind(DRAW_MESSAGE_BOX)
+    }
+
+    fn draws_kind(&self, kind: i32) -> bool {
         self.draws[..self.draw_count]
             .iter()
-            .any(|item| item.kind == DRAW_MENUS)
+            .any(|item| item.kind == kind)
     }
 
     /// Starts loading mask `id` unless it is there or on its way.
@@ -451,7 +448,6 @@ impl<L: Loader> Scene<L> {
         if !self.choices.is_empty() {
             self.next.answer = Some(self.selected as i32);
             self.choices.clear();
-            self.message_waits = false;
             return true;
         }
         if self.dialogue.show_all() {
@@ -462,7 +458,6 @@ impl<L: Loader> Scene<L> {
         self.next.advance = true;
         self.next.pressed |= pad::A;
         self.dialogue.waits = false;
-        self.message_waits = false;
         false
     }
 
@@ -493,20 +488,16 @@ impl<L: Loader> Scene<L> {
         true
     }
 
-    /// Draws the scene; `blocks`: sheets may load as BC blocks.
-    /// What each drawn thread shows, in the draw list's order (`Game.exe` 0x48BE50); the
-    /// menus drew `menus` this frame. When they show the scene (`scene_shown`), what is drawn
-    /// before them goes into [`Surface::SCENE`] instead of the screen: the game draws every
-    /// frame into that target (8), which the system menu's monitor reads (0x456F70).
-    pub fn compose(
-        &mut self,
-        batch: &mut QuadBatch,
-        blocks: bool,
-        menus: &DrawList,
-        scene_shown: bool,
-    ) {
+    /// What each drawn thread shows, in the draw list's order (`Game.exe` 0x48BE50), with
+    /// what the `screens` drew this frame; `blocks`: sheets may load as BC blocks. When the
+    /// system menu shows the scene, what is drawn before the menus goes into
+    /// [`Surface::SCENE`] instead of the screen: the game draws every frame into that
+    /// target (8), which the menu's monitor reads (0x456F70).
+    pub fn compose(&mut self, batch: &mut QuadBatch, blocks: bool, screens: &Screens) {
         let mut capturing = false;
-        if scene_shown && let Some(target) = self.surfaces.target(Surface::SCENE) {
+        if screens.shows_scene()
+            && let Some(target) = self.surfaces.target(Surface::SCENE)
+        {
             batch.begin_target(target, Some([0, 0, 0, 255]));
             capturing = true;
         }
@@ -529,27 +520,33 @@ impl<L: Loader> Scene<L> {
                         batch.end_target();
                         capturing = false;
                     }
-                    let (loader, pending) = (&mut self.loader, &mut self.pending);
-                    let mut painter = Painter {
-                        surfaces: &mut self.surfaces,
-                        blocks,
-                        request: |request| {
-                            *pending += 1;
-                            loader.request(request);
-                        },
-                        white: self.debug.texture,
-                        white_uv: self.debug.white_uv(),
-                    };
-                    painter.draw(menus, batch);
+                    self.paint(screens.menus(), batch, blocks);
                 }
-                // TEMP: message pages (4), 0x48ADB0 (6), system messages (11), 0x4514F0 (21),
-                // 0x448E00 (30), 0x430690 (31) (waits for: each of those screens ported)
+                DRAW_MESSAGE_BOX => self.paint(screens.message_box(), batch, blocks),
+                // TEMP: message pages (4), 0x48ADB0 (6), 0x4514F0 (21), 0x448E00 (30),
+                // 0x430690 (31) (waits for: each of those ported)
                 _ => {}
             }
         }
         if capturing {
             batch.end_target();
         }
+    }
+
+    /// Adds what a screen drew to `batch`.
+    fn paint(&mut self, list: &DrawList, batch: &mut QuadBatch, blocks: bool) {
+        let (loader, pending) = (&mut self.loader, &mut self.pending);
+        let mut painter = Painter {
+            surfaces: &mut self.surfaces,
+            blocks,
+            request: |request| {
+                *pending += 1;
+                loader.request(request);
+            },
+            white: self.debug.texture,
+            white_uv: self.debug.white_uv(),
+        };
+        painter.draw(list, batch);
     }
 
     /// Backgrounds and characters of draw type 1 (`Game.exe` 0x43F790).
@@ -711,6 +708,7 @@ const DRAW_WINDOW: i32 = 0;
 const DRAW_SCENE: i32 = 1;
 const DRAW_FILL: i32 = 3;
 const DRAW_MENUS: i32 = 10;
+const DRAW_MESSAGE_BOX: i32 = 11;
 /// Hides the scene's layers (`Game.exe` 0x48BE50); our name.
 const SF_LAYERS_HIDDEN: usize = 1264;
 /// Opacity of the fills of draw type 3 (`Game.exe` 0x48BE50); our name.

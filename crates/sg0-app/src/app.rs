@@ -229,6 +229,10 @@ impl<L: Loader> App<L> {
                 let pad = self.controls.frame();
                 input.held |= pad.held;
                 input.pressed |= pad.pressed;
+                input.keys_held = pad.keys_held.into();
+                input.keys_pressed = pad.keys_pressed.into();
+                input.mouse_pressed = pad.mouse_pressed;
+                input.wheel = pad.menu.wheel;
                 input.skip |= self.controls.held(Action::SKIP);
                 screens.set_input(pad.menu);
                 let result = vm.frame_with(
@@ -254,7 +258,11 @@ impl<L: Loader> App<L> {
                 self.dirty |= scene.follow(vm);
                 // The menus animate every frame they are drawn.
                 if scene.draws_menus() {
-                    screens.draw(vm);
+                    screens.draw_menus(vm);
+                    self.dirty = true;
+                }
+                if scene.draws_message_box() {
+                    screens.draw_message_box(vm);
                     self.dirty = true;
                 }
             }
@@ -606,13 +614,7 @@ impl<L: Loader> App<L> {
         let blocks = self.renderer.supports_bc();
         if let Some(State::Running(game)) = &mut self.state {
             let scene = &mut game.scene;
-            let screens = &game.screens;
-            scene.compose(
-                &mut self.batch,
-                blocks,
-                screens.list(),
-                screens.shows_scene(),
-            );
+            scene.compose(&mut self.batch, blocks, &game.screens);
             // Render targets the menus drew into for the first time, there from the next
             // frame on.
             while let Some(surface) = scene.surfaces.wanted_target() {

@@ -373,13 +373,6 @@ impl ApplicationHandler<Loaded> for Shell {
                     return;
                 };
                 let down = event.state == ElementState::Pressed;
-                // TEMP: Escape is the game's keyboard action 60, which `_Startup_win.scx` tests
-                // with KeyboardOnJump (waits for: keyboard actions in the VM's input); until
-                // then it closes the window.
-                if code == KeyCode::Escape && down {
-                    event_loop.exit();
-                    return;
-                }
                 if let (Some(app), Some(name)) = (&mut self.app, code_name(code)) {
                     let changed = app.key(name, down);
                     self.changed(changed);
