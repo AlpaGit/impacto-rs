@@ -1951,6 +1951,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "sg0-movie-native"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "png",
+ "rtrb",
+ "sg0-movies",
+ "thiserror 2.0.21",
+ "tracing",
+]
+
+[[package]]
 name = "sg0-movies"
 version = "0.1.0"
 

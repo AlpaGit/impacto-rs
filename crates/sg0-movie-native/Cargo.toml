@@ -1,0 +1,21 @@
+[package]
+name = "sg0-movie-native"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Hardware-accelerated native MP4 (H.264 + AAC) playback for STEINS;GATE 0 on Windows and Android"
+
+[dependencies]
+# Lock-free SPSC ring buffer for zero-allocation audio delivery to the real-time audio callback.
+rtrb = "0.3.2"
+sg0-movies = { path = "../sg0-movies" }
+thiserror.workspace = true
+tracing = "0.1"
+
+[target.'cfg(target_os = "android")'.dependencies]
+libc = "0.2"
+
+[dev-dependencies]
+# Saving decoded NV12 test frames to PNG for visual inspection.
+png = "0.18"
